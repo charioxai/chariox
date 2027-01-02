@@ -97,7 +97,7 @@ test("row 1710: an empty text removes the instructions, and an older machine sho
   await view.submit()
   assert.deepEqual(view.state.saved, [""])
   assert.match(view.note(), /^Removed by you · /)
-  assert.equal((await open(t, { protocol: 1060 })).row(), null)
+  assert.ok((await open(t, { protocol: 1060 })).row() === null)
 })
 
 test("row 1710: a load that fails says so and can be tried again", async t => {
@@ -109,13 +109,13 @@ test("row 1710: a load that fails says so and can be tried again", async t => {
   await act(async () => view.retry()!.click())
   assert.equal(view.field().value, byPlanner.text)
   assert.equal(view.field().readOnly, false)
-  assert.equal(view.retry(), null)
+  assert.ok(view.retry() === null)
 })
 
 test("row 1710: the text loads by itself when the machine connects", async t => {
   const view = await open(t, { connected: false })
   assert.match(view.note(), /^This machine is not connected/)
-  assert.equal(view.retry(), null, "trying again would not help")
+  assert.ok(view.retry() === null, "trying again would not help")
   await view.connect()
   assert.equal(view.field().value, byPlanner.text)
   assert.equal(view.row()!.querySelector("strong")!.textContent, "Answer in French.")

@@ -134,11 +134,7 @@ test("row 2995: open AssistantThread keeps Working while a turn runs with an ope
     workingWithCard.doc.querySelector(".agent-head .agent-dot.working"),
     "working assistant with an open card must show Working dot",
   )
-  assert.equal(
-    workingWithCard.doc.querySelector(".agent-head .agent-dot.waiting"),
-    null,
-    "working assistant with an open card must not be overridden to Waiting",
-  )
+  assert.ok(workingWithCard.doc.querySelector(".agent-head .agent-dot.waiting") === null, "working assistant with an open card must not be overridden to Waiting")
   assert.match(
     workingWithCard.doc.body.textContent ?? "",
     /Proceed with cleanup\?/,
@@ -172,11 +168,7 @@ test("row 2995: open AssistantThread keeps Working while a turn runs with an ope
   await idleWithHelperCard.kernel.pushResources()
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 120)) })
 
-  assert.equal(
-    idleWithHelperCard.doc.querySelector(".agent-head .agent-dot.waiting"),
-    null,
-    "a helper's card displayed at the root assistant must not mark an idle root Waiting",
-  )
+  assert.ok(idleWithHelperCard.doc.querySelector(".agent-head .agent-dot.waiting") === null, "a helper's card displayed at the root assistant must not mark an idle root Waiting")
   assert.match(
     idleWithHelperCard.doc.body.textContent ?? "",
     /Helper asks which branch\?/,
@@ -215,11 +207,7 @@ test("row 2995: open AssistantThread keeps Working while a turn runs with an ope
   await idleWithHelperQuestion.kernel.pushResources()
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 120)) })
 
-  assert.equal(
-    idleWithHelperQuestion.doc.querySelector(".agent-head .agent-dot.waiting"),
-    null,
-    "a helper's own question card (agent_id=helper, related_agent_id=null, shown_in_agent_id=root) must not mark an idle root Waiting",
-  )
+  assert.ok(idleWithHelperQuestion.doc.querySelector(".agent-head .agent-dot.waiting") === null, "a helper's own question card (agent_id=helper, related_agent_id=null, shown_in_agent_id=root) must not mark an idle root Waiting")
   assert.match(
     idleWithHelperQuestion.doc.body.textContent ?? "",
     /Fern · Orchard: Which fruit grows here\?/,

@@ -92,7 +92,7 @@ test("row 1394: a sheet its owner only hides leaves with its Back bar in place",
   await hide()
   assert.equal(layer.dataset.leaving, ""); assert.ok(sheet.firstElementChild?.matches(".phone-sheet-controls"))
   layer.dispatchEvent(new window.Event("animationend"))
-  assert.equal(sheet.querySelector(".phone-sheet-controls"), null); assert.deepEqual([layer.dataset.leaving, layer.dataset.hasPhoneSheet, sheet.dataset.phoneSheet], [undefined, undefined, undefined])
+  assert.ok(sheet.querySelector(".phone-sheet-controls") === null); assert.deepEqual([layer.dataset.leaving, layer.dataset.hasPhoneSheet, sheet.dataset.phoneSheet], [undefined, undefined, undefined])
 })
 
 test("row 1394: a dialog leaves in the phone look it had, also when its owner takes away all it stood in", async t => {
@@ -103,7 +103,7 @@ test("row 1394: a dialog leaves in the phone look it had, also when its owner ta
   assert.equal(dialog.dataset.hasPhoneSheet, "true")
   const closing = close(); dialog.remove(); owner.remove(); await closing
   t.after(() => dialog.remove())
-  assert.equal(dialog.parentElement, document.body); assert.equal(dialog.dataset.leaving, ""); assert.equal(dialog.inert, true)
+  assert.ok(dialog.parentElement === document.body); assert.equal(dialog.dataset.leaving, ""); assert.equal(dialog.inert, true)
   assert.equal(dialog.dataset.hasPhoneSheet, "true"); assert.equal(sheet.dataset.phoneSheet, "")
   dialog.dispatchEvent(new window.Event("animationend")); assert.equal(dialog.isConnected, false)
 })
@@ -116,7 +116,7 @@ test("row 1394: the Start panel moves out above its shade, and only once", async
   const panel = shell.querySelector("[data-phone-start-panel]")!, shade = shell.querySelector(".phone-agents-backdrop")!
   await show(false)
   const left = [...shell.querySelectorAll("[data-leaving]")]
-  assert.deepEqual(left, [shade, panel]); assert.ok(left.every(part => (part as HTMLElement).inert && part.getAttribute("aria-hidden") === "true"))
+  assert.ok(left.length === 2 && left[0] === shade && left[1] === panel); assert.ok(left.every(part => (part as HTMLElement).inert && part.getAttribute("aria-hidden") === "true"))
   await show(true); assert.equal(shell.querySelectorAll("[data-phone-start-panel]:not([data-leaving])").length, 1, "Start opens again while the old one leaves")
   for (const part of left) part.dispatchEvent(new window.Event("animationend"))
   assert.equal(shell.querySelectorAll("[data-leaving]").length, 0); assert.equal(shell.querySelectorAll("[data-phone-start-panel]").length, 1)

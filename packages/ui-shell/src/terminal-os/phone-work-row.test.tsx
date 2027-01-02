@@ -68,7 +68,7 @@ test("row 1780: phone queued row shows trailing chevron, 44px touch targets, and
     const rowBtn = host.querySelector<HTMLButtonElement>('.pane-work-status button.work-copy[data-action="inspect-work"]')
     assert.ok(rowBtn, "phone queued row renders inspect button")
     assert.ok(rowBtn.querySelector("svg.icon-chevron"), "phone queued row shows trailing chevron press affordance")
-    assert.equal(host.querySelector(".pane-work-status .work-actions"), null, "phone queued row keeps actions inside the sheet")
+    assert.ok(host.querySelector(".pane-work-status .work-actions") === null, "phone queued row keeps actions inside the sheet")
 
     await act(async () => { rowBtn.click() })
     const detail = document.body.querySelector<HTMLElement>("[data-work-detail]")
@@ -88,7 +88,7 @@ test("row 1780: phone queued row shows trailing chevron, 44px touch targets, and
     })
     const desktopBtn = host.querySelector<HTMLButtonElement>('.pane-work-status button.work-copy[data-action="edit-queued-prompt"]')
     assert.ok(desktopBtn, "desktop queued row keeps direct edit button")
-    assert.equal(desktopBtn.querySelector("svg.icon-chevron"), null, "desktop queued row does not add phone chevron")
+    assert.ok(desktopBtn.querySelector("svg.icon-chevron") === null, "desktop queued row does not add phone chevron")
     assert.ok(host.querySelector('.pane-work-status .work-actions button[data-action="send-queued-prompt"]'), "desktop keeps inline Steer button")
   } finally {
     restore()
@@ -161,15 +161,15 @@ test("row 1781: phone Steer closes sheet at once, hides Queued while Sending…,
     await act(async () => { steerBtn.click() })
 
     // Sheet closes at once so the conversation and Stop stay unobstructed.
-    assert.equal(document.body.querySelector("[data-work-detail]"), null, "Steer closes the phone detail sheet immediately")
+    assert.ok(document.body.querySelector("[data-work-detail]") === null, "Steer closes the phone detail sheet immediately")
 
     // Row shows Sending… with "Queued" (.work-kind) and trailing chevron removed (one state at a time).
     const sendingRow = host.querySelector<HTMLElement>('.pane-work-status[data-banner-id="queue:p-1"]')
     assert.ok(sendingRow, "steered prompt stays visible as a row while sending")
     assert.equal(sendingRow.getAttribute("data-sending"), "true")
-    assert.equal(sendingRow.querySelector(".work-kind"), null, "Queued label is omitted while row says Sending…")
-    assert.equal(sendingRow.querySelector("svg.icon-chevron"), null, "chevron is omitted while sending")
-    assert.equal(sendingRow.querySelector('button[data-action="inspect-work"]'), null, "row cannot reopen an empty sheet while sending")
+    assert.ok(sendingRow.querySelector(".work-kind") === null, "Queued label is omitted while row says Sending…")
+    assert.ok(sendingRow.querySelector("svg.icon-chevron") === null, "chevron is omitted while sending")
+    assert.ok(sendingRow.querySelector('button[data-action="inspect-work"]') === null, "row cannot reopen an empty sheet while sending")
     assert.match(sendingRow.textContent ?? "", /Sending…/)
     assert.doesNotMatch(sendingRow.textContent ?? "", /\bQueued\b/)
 
@@ -184,8 +184,8 @@ test("row 1781: phone Steer closes sheet at once, hides Queued while Sending…,
     const refusedRow = host.querySelector<HTMLElement>('.pane-work-status[data-banner-id="queue:p-1"]')
     assert.ok(refusedRow, "refused prompt stays visible as a row")
     assert.equal(refusedRow.getAttribute("data-steer-refused"), "true")
-    assert.equal(refusedRow.querySelector(".work-kind"), null, "Queued label stays hidden during the refusal sentence")
-    assert.equal(refusedRow.querySelector('button[data-action="inspect-work"]'), null, "sheet actions stay held back during the refusal sentence")
+    assert.ok(refusedRow.querySelector(".work-kind") === null, "Queued label stays hidden during the refusal sentence")
+    assert.ok(refusedRow.querySelector('button[data-action="inspect-work"]') === null, "sheet actions stay held back during the refusal sentence")
     const note = refusedRow.querySelector<HTMLElement>("[data-steer-refusal-note]")
     assert.ok(note, "row renders the plain refusal sentence")
     assert.equal(note.textContent, "Couldn’t send now; it stays in the queue.")
@@ -255,10 +255,10 @@ test("row 1781: rejected steer shows plain refusal sentence on the row before re
       await Promise.resolve()
     })
 
-    assert.equal(document.body.querySelector("[data-work-detail]"), null, "sheet stays closed after refused steer")
+    assert.ok(document.body.querySelector("[data-work-detail]") === null, "sheet stays closed after refused steer")
     const refusedRow = host.querySelector<HTMLElement>('.pane-work-status[data-banner-id="queue:p-1"]')
     assert.equal(refusedRow?.getAttribute("data-steer-refused"), "true")
-    assert.equal(refusedRow?.querySelector(".work-kind"), null)
+    assert.ok(refusedRow?.querySelector(".work-kind") === null)
     assert.equal(
       refusedRow?.querySelector("[data-steer-refusal-note]")?.textContent,
       "Delivery wasn’t confirmed; it stays in the queue.",

@@ -38,7 +38,7 @@ test("Room > Collaborators shows a plain message when loading or empty and clear
   assert.equal(empty.textContent?.trim(), "No collaborators yet.")
 
   const filledHost = await renderCollaborators(t, ["Ada", "Ben"], true)
-  assert.equal(filledHost.querySelector("[data-collaborators-empty]"), null)
-  assert.equal(filledHost.querySelector("[data-collaborators-loading]"), null)
+  assert.ok(filledHost.querySelector("[data-collaborators-empty]") === null)
+  assert.ok(filledHost.querySelector("[data-collaborators-loading]") === null)
   assert.deepEqual([...filledHost.querySelectorAll(".status-row span:last-child")].map(el => el.textContent), ["Ada", "Ben"])
 })

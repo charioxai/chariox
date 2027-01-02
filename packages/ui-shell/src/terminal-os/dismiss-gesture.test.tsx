@@ -274,7 +274,7 @@ test("Row 2278: useMenuKeys outside touch tap over fast-touch-tap Calendar tile 
     cal.dispatchEvent(te)
     assert.equal(te.defaultPrevented, true, "outside touch tap must cancel compatibility click on touchend")
   })
-  assert.equal(menu(), null, "menu must close at touchend")
+  assert.ok(menu() === null, "menu must close at touchend")
   assert.equal(closes, 1)
   assert.equal(calOpens, 0, "Calendar tile with useFastTouchTap must never open on menu-dismiss touch")
 
@@ -293,7 +293,7 @@ test("Row 2278: useMenuKeys outside touch tap over fast-touch-tap Calendar tile 
     cal.dispatchEvent(makeMouse(window, "mouseup", 40, 40))
     cal.dispatchEvent(makeMouse(window, "click", 40, 40))
   })
-  assert.equal(menu(), null, "menu must close at click")
+  assert.ok(menu() === null, "menu must close at click")
   assert.equal(closes, 2)
   assert.equal(calOpens, 0, "Calendar must never open on non-cancelable outside touch tap")
 })
@@ -371,8 +371,8 @@ test("Row 2278: sibling useOutsidePressDismiss menus both close on outside touch
   })
   assert.equal(closedA, 1, "first open menu must close")
   assert.equal(closedB, 1, "sibling open menu must also close, not be stranded by stopImmediatePropagation")
-  assert.equal(shellEl.querySelector('[data-menu-id="a"]'), null)
-  assert.equal(shellEl.querySelector('[data-menu-id="b"]'), null)
+  assert.ok(shellEl.querySelector('[data-menu-id="a"]') === null)
+  assert.ok(shellEl.querySelector('[data-menu-id="b"]') === null)
   assert.equal(calOpens, 0, "Calendar tile behind sibling menus must never open")
 })
 

@@ -29,7 +29,7 @@ test("a message closes by itself after its reading time", async t => {
   let closed = 0
   const at = await page(t, <Toast message={words} onDismiss={() => { closed++ }} />)
   await at.pass(7000); assert.ok(at.toast())
-  await at.pass(1000); assert.equal(at.toast(), null); assert.equal(closed, 1)
+  await at.pass(1000); assert.ok(at.toast() === null); assert.equal(closed, 1)
 })
 
 test("a message behind a panel or on a hidden page waits until it can be seen", async t => {
@@ -40,7 +40,7 @@ test("a message behind a panel or on a hidden page waits until it can be seen", 
   await at.pass(60_000); assert.ok(at.toast(), "nor on a hidden page")
   at.screen.hidden = false
   await at.pass(7000); assert.ok(at.toast(), "its whole reading time is left")
-  await at.pass(1000); assert.equal(at.toast(), null)
+  await at.pass(1000); assert.ok(at.toast() === null)
 })
 
 test("the keyboard on a download's message holds it open, and the next one comes when it closes", async t => {
@@ -56,5 +56,5 @@ test("the keyboard on a download's message holds it open, and the next one comes
   await at.pass(60_000); assert.match(at.toast()!.textContent!, /one\.pdf/)
   await act(async () => { (document.activeElement as HTMLElement).blur() })
   await at.pass(7000); assert.match(at.toast()!.textContent!, /two\.pdf/)
-  await at.pass(7000); assert.equal(at.toast(), null)
+  await at.pass(7000); assert.ok(at.toast() === null)
 })

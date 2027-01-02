@@ -12,6 +12,7 @@ import type {
 } from "./kernel-types.js"
 import { applyShellCommandResult, createDefaultShellContext, parseShellCommand } from "./shell-core.js"
 import { executeShellCommand } from "./shell-executor.js"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 import {
   daemonHealth,
   fakeClient,
@@ -403,17 +404,15 @@ test("executeShellCommand renders attached session runtime context before kernel
       return { DaemonHealth: { projection: daemonHealth() } }
     }
     assert.deepEqual(request, { GetSessionState: { session_id: "session-1" } })
-    return {
-      SessionState: {
-        session: makeSession({
-          id: "session-1",
-          host_daemon_id: "home-kernel-1",
-          host_machine_id: "home-machine-1",
-          owner_user_id: "user-1",
-        }),
-        agent_activity: {},
-      },
-    }
+    return recordedSessionStateReply({
+      replaceSession: makeSession({
+        id: "session-1",
+        host_daemon_id: "home-kernel-1",
+        host_machine_id: "home-machine-1",
+        owner_user_id: "user-1",
+      }),
+      agent_activity: {},
+    })
   })
 
   const result = await executeShellCommand(parseShellCommand("kernel health"), context, { client: fake.client })
@@ -459,55 +458,53 @@ test("executeShellCommand renders shell-local context and pwd", async () => {
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return {
-        SessionState: {
-          session: makeSession({
-            host_daemon_id: "home-kernel-1",
-            host_machine_id: "home-machine-1",
-            owner_user_id: "user-1",
-            workspace_live_sync_mode: "managed",
-            active_provider_run_id: "session-run-1",
-            agents: [makeAgent({
-              id: "agent-1",
-              agent_ref: "agent-1",
-              remote_execution: {
-                worker_kernel_id: "slice-kernel",
-                worker_machine_id: "slice-machine",
-                execution_lease_id: "lease-1",
-                leased_agent_id: "leased-agent-1",
-                active_worker_provider_run_id: "worker-run-1",
-              },
-              extension_grants: [
-                { kind: "script", name: "deploy" },
-                              ],
-              remote_extension_manifest_sync: {
-                state: "stale",
-                manifest_hash: "abcdef1234567890",
-                last_error: "worker behind",
-              },
-            })],
-            prompt_states: {
-              "agent-1": {
-                active_prompt: {
-                  id: "prompt-1",
-                  source_attachment_id: "attach-1",
-                  target_agent_id: "agent-1",
-                  prompt: "hi",
-                  status: "Running",
-                },
-                queued_prompts: [],
-              },
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          host_daemon_id: "home-kernel-1",
+          host_machine_id: "home-machine-1",
+          owner_user_id: "user-1",
+          workspace_live_sync_mode: "managed",
+          active_provider_run_id: "session-run-1",
+          agents: [makeAgent({
+            id: "agent-1",
+            agent_ref: "agent-1",
+            remote_execution: {
+              worker_kernel_id: "slice-kernel",
+              worker_machine_id: "slice-machine",
+              execution_lease_id: "lease-1",
+              leased_agent_id: "leased-agent-1",
+              active_worker_provider_run_id: "worker-run-1",
             },
-          }),
-          agent_activity: {
+            extension_grants: [
+              { kind: "script", name: "deploy" },
+            ],
+            remote_extension_manifest_sync: {
+              state: "stale",
+              manifest_hash: "abcdef1234567890",
+              last_error: "worker behind",
+            },
+          })],
+          prompt_states: {
             "agent-1": {
-              status: "working",
-              prompt_status: "running",
-              busy: true,
+              active_prompt: {
+                id: "prompt-1",
+                source_attachment_id: "attach-1",
+                target_agent_id: "agent-1",
+                prompt: "hi",
+                status: "Running",
+              },
+              queued_prompts: [],
             },
           },
+        }),
+        agent_activity: {
+          "agent-1": {
+            status: "working",
+            prompt_status: "running",
+            busy: true,
+          },
         },
-      }
+      })
     }
     if ("ListSlices" in request) {
       return {
@@ -570,37 +567,35 @@ test("executeShellCommand context uses projected idle over stale legacy prompt s
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return {
-        SessionState: {
-          session: makeSession({
-            agents: [makeAgent({
-              id: "agent-1",
-              agent_ref: "agent-1",
-              state: "Working",
-              is_processing: true,
-            })],
-            prompt_states: {
-              "agent-1": {
-                active_prompt: {
-                  id: "prompt-1",
-                  source_attachment_id: "attach-1",
-                  target_agent_id: "agent-1",
-                  prompt: "stale",
-                  status: "Running",
-                },
-                queued_prompts: [],
-              },
-            },
-          }),
-          agent_activity: {
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          agents: [makeAgent({
+            id: "agent-1",
+            agent_ref: "agent-1",
+            state: "Working",
+            is_processing: true,
+          })],
+          prompt_states: {
             "agent-1": {
-              status: "idle",
-              prompt_status: "none",
-              busy: false,
+              active_prompt: {
+                id: "prompt-1",
+                source_attachment_id: "attach-1",
+                target_agent_id: "agent-1",
+                prompt: "stale",
+                status: "Running",
+              },
+              queued_prompts: [],
             },
           },
+        }),
+        agent_activity: {
+          "agent-1": {
+            status: "idle",
+            prompt_status: "none",
+            busy: false,
+          },
         },
-      }
+      })
     }
     return {}
   })
@@ -622,31 +617,29 @@ test("executeShellCommand context uses projected idle over stale remote worker s
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return {
-        SessionState: {
-          session: makeSession({
-            agents: [makeAgent({
-              id: "agent-remote",
-              agent_ref: "agent-remote",
-              state: "Working",
-              is_processing: true,
-              remote_execution: {
-                worker_kernel_id: "worker-kernel",
-                worker_machine_id: "hetzner",
-                execution_lease_id: "lease-1",
-                leased_agent_id: "leased-agent-1",
-              },
-            })],
-          }),
-          agent_activity: {
-            "agent-remote": {
-              status: "idle",
-              prompt_status: "none",
-              busy: false,
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          agents: [makeAgent({
+            id: "agent-remote",
+            agent_ref: "agent-remote",
+            state: "Working",
+            is_processing: true,
+            remote_execution: {
+              worker_kernel_id: "worker-kernel",
+              worker_machine_id: "hetzner",
+              execution_lease_id: "lease-1",
+              leased_agent_id: "leased-agent-1",
             },
+          })],
+        }),
+        agent_activity: {
+          "agent-remote": {
+            status: "idle",
+            prompt_status: "none",
+            busy: false,
           },
         },
-      }
+      })
     }
     if ("ListSlices" in request) {
       return { SlicesListed: { slices: [] } }
@@ -671,30 +664,28 @@ test("executeShellCommand context keeps final revokes visible after grants are g
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return {
-        SessionState: {
-          session: makeSession({
-            agents: [makeAgent({
-              id: "agent-1",
-              agent_ref: "agent-1",
-              remote_execution: {
-                worker_kernel_id: "worker-1",
-                worker_machine_id: "machine-1",
-                execution_lease_id: "lease-1",
-                leased_agent_id: "leased-agent-1",
-              },
-              extension_grants: [],
-              remote_extension_manifest_sync: {
-                state: "failed",
-                manifest_hash: "empty-hash",
-                pending_revoke: true,
-                last_error: "worker offline",
-              },
-            })],
-          }),
-          agent_activity: {},
-        },
-      }
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          agents: [makeAgent({
+            id: "agent-1",
+            agent_ref: "agent-1",
+            remote_execution: {
+              worker_kernel_id: "worker-1",
+              worker_machine_id: "machine-1",
+              execution_lease_id: "lease-1",
+              leased_agent_id: "leased-agent-1",
+            },
+            extension_grants: [],
+            remote_extension_manifest_sync: {
+              state: "failed",
+              manifest_hash: "empty-hash",
+              pending_revoke: true,
+              last_error: "worker offline",
+            },
+          })],
+        }),
+        agent_activity: {},
+      })
     }
     if ("ListSlices" in request) {
       return { SlicesListed: { slices: [] } }
@@ -718,13 +709,11 @@ test("executeShellCommand context keeps home machine visible without daemon id",
   })
   const fake = fakeClient((request) => {
     assert.deepEqual(request, { GetSessionState: { session_id: "session-1" } })
-    return {
-      SessionState: {
-        session: makeSession({
-          host_machine_id: "home-machine-1",
-        }),
-      },
-    }
+    return recordedSessionStateReply({
+      replaceSession: makeSession({
+        host_machine_id: "home-machine-1",
+      }),
+    })
   })
 
   const result = await executeShellCommand(parseShellCommand("context"), context, { client: fake.client })
@@ -744,18 +733,16 @@ test("executeShellCommand does not infer provider run ownership from focused age
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return {
-        SessionState: {
-          session: makeSession({
-            active_provider_run_id: "session-run-2",
-            focused_agent_id: "agent-1",
-            agents: [
-              makeAgent({ id: "agent-1", agent_ref: "agent-1" }),
-              makeAgent({ id: "agent-2", agent_ref: "agent-2" }),
-            ],
-          }),
-        },
-      }
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          active_provider_run_id: "session-run-2",
+          focused_agent_id: "agent-1",
+          agents: [
+            makeAgent({ id: "agent-1", agent_ref: "agent-1" }),
+            makeAgent({ id: "agent-2", agent_ref: "agent-2" }),
+          ],
+        }),
+      })
     }
     if ("GetProviderRun" in request) {
       return { ProviderRun: { provider_run: { id: "session-run-2", agent_instance_id: "agent-2" } } }
@@ -793,28 +780,29 @@ test("executeShellCommand context reports missing active remote worker provider 
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return {
-        SessionState: {
-          session: makeSession({
-            focused_agent_id: "agent-remote",
-            agents: [agent],
-            agent_activity: {
-              [agent.id]: {
-                status: "working",
-                prompt_status: "running",
-                busy: true,
-                unread_idle_output: false,
-                active_turn: {
-                  prompt_id: "prompt-remote",
-                  status: "running",
-                  phase: "streaming",
-                },
-              },
-            },
-            agent_activity_revision: 1,
-          }),
+      const agentActivity = {
+        [agent.id]: {
+          status: "working" as const,
+          prompt_status: "running" as const,
+          busy: true,
+          unread_idle_output: false,
+          active_turn: {
+            prompt_id: "prompt-remote",
+            status: "running" as const,
+            phase: "streaming" as const,
+          },
         },
       }
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          focused_agent_id: "agent-remote",
+          agents: [agent],
+          agent_activity: agentActivity,
+          agent_activity_revision: 1,
+        }),
+        agent_activity: agentActivity,
+        agent_activity_revision: 1,
+      })
     }
     if ("ListSlices" in request) {
       return { SlicesListed: { slices: [] } }
@@ -936,7 +924,7 @@ test("executeShellCommand shows current session runtime status", async () => {
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
       assert.deepEqual(request, { GetSessionState: { session_id: "session-1" } })
-      return { SessionState: { session } }
+      return recordedSessionStateReply({ replaceSession: session })
     }
     assert.deepEqual(request, { ListSlices: null })
     return { SlicesListed: { slices: [{

@@ -30,7 +30,7 @@ test("row 2135 a Room that cannot be opened because the machine can no longer sa
   const lines = shell.doc.querySelectorAll("[data-saving-stopped]")
   assert.equal(lines.length, 1)
   assert.equal(lines[0]!.textContent, "This machine can no longer save, so this Room cannot be opened.Its notice in the Notification center says what to do now.")
-  assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null, "nothing is loading any more")
+  assert.ok(shell.doc.querySelector(".agent-pane .ap-skeleton") === null, "nothing is loading any more")
 })
 
 test("row 2135 a guest is never pointed to the notice only the machine's owner has", async t => {
@@ -92,7 +92,7 @@ test("row 2135 the notice of a machine that can no longer save stands under Need
   const { host, asked, opened, press } = await center(t, [notice(standing, { read: false })])
   const section = host.querySelector("section[aria-label='Needs you']")
   assert.ok(section?.querySelector(`[data-card-id='${standing}']`), "first of all, also when it was read")
-  assert.equal(host.querySelector("section[aria-label='For your information']"), null)
+  assert.ok(host.querySelector("section[aria-label='For your information']") === null)
   assert.doesNotMatch(host.textContent ?? "", /Nothing needs you/)
   assert.deepEqual([...section!.querySelectorAll(".center-card-foot button, [aria-label='More for this card']")].map(button => button.textContent), ["Open Software Update"])
   const seen = asked.length
@@ -182,7 +182,7 @@ test("row 2135 without a newer Chariox, Software Update of a machine that can no
   const offers = async (notSaving: readonly string[]) => { await words(notSaving, true, [newer]); return [Boolean(host.querySelector("[data-action='update-component']")), Boolean(host.querySelector("[aria-label^='More actions for']"))] }
   assert.deepEqual(await offers([]), [true, true], "Update, and the menu with Skip")
   assert.deepEqual(await offers(["k1"]), [true, false], "Update stays; the way out cannot be skipped")
-  assert.equal(host.querySelector("[data-update-empty]"), null, "a newer Chariox is there, so nothing says it is not")
+  assert.ok(host.querySelector("[data-update-empty]") === null, "a newer Chariox is there, so nothing says it is not")
 })
 
 test("row 2135 a skipped Chariox is offered again while its machine can no longer save; other skipped releases stay away", () => {
@@ -204,7 +204,7 @@ test("row 2162 on a phone and desktop, the Prompt bar does not say Loading… or
   const phonePrompt = phoneShell.doc.querySelector(".prompt-bar")
   assert.ok(phonePrompt, "prompt bar is drawn")
   assert.doesNotMatch(phonePrompt!.textContent ?? "", /Loading…/, "phone prompt bar must not say Loading… once the Room cannot be opened")
-  assert.equal(phonePrompt!.querySelector("[data-phone-model-trigger]"), null, "phone model trigger hides instead of staying disabled on Loading…")
+  assert.ok(phonePrompt!.querySelector("[data-phone-model-trigger]") === null, "phone model trigger hides instead of staying disabled on Loading…")
 
   const desktopShell = await mount(t, { shell: arrangement([]), beforeStart: ({ kernel }) => { kernel.attachRefusal = refusal } })
   await act(async () => { desktopShell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
@@ -213,7 +213,7 @@ test("row 2162 on a phone and desktop, the Prompt bar does not say Loading… or
   const desktopPrompt = desktopShell.doc.querySelector(".prompt-bar")
   assert.ok(desktopPrompt, "desktop prompt bar is drawn")
   assert.doesNotMatch(desktopPrompt!.textContent ?? "", /Loading…/)
-  assert.equal(desktopPrompt!.querySelector("[data-prompt-configuration-menu]"), null, "desktop prompt bar must not render a dead empty configuration button when settings could not be read")
+  assert.ok(desktopPrompt!.querySelector("[data-prompt-configuration-menu]") === null, "desktop prompt bar must not render a dead empty configuration button when settings could not be read")
 })
 
 test("row 2162 on a phone, the Prompt bar shows Loading… while reading and switches to the model once a Room opens normally", async t => {

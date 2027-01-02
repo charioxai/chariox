@@ -247,7 +247,7 @@ test("stays blocked on open call, playing audio, dictation, unpersisted input, m
     iframe.tabIndex = 0
     doc.body.append(iframe)
     iframe.focus()
-    assert.equal(doc.activeElement, iframe)
+    assert.ok(doc.activeElement === iframe)
     assert.equal(classifyReloadSafety(doc, idleBusy()), "blocked")
     iframe.blur()
     iframe.remove()

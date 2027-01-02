@@ -104,9 +104,9 @@ test("row 2384: closing a menu while another phone sheet is leaving or inert res
       root.render(<MenuHarness open={open} opener={opener} onClose={() => {}} />)
     })
     await render(true)
-    assert.notEqual(document.activeElement, opener, `${item.name}: open menu takes focus`)
+    assert.ok(document.activeElement !== opener, `${item.name}: open menu takes focus`)
     await render(false)
-    assert.equal(document.activeElement, opener, `${item.name}: closing menu restores focus to opener`)
+    assert.ok(document.activeElement === opener, `${item.name}: closing menu restores focus to opener`)
     leaving.remove()
   }
 })
@@ -127,7 +127,7 @@ test("row 2384: closing a menu does not steal focus back when an active modal is
   })
   await render(true)
   await render(false)
-  assert.notEqual(document.activeElement, opener, "an active modal outside the opener keeps focus from returning behind it")
+  assert.ok(document.activeElement !== opener, "an active modal outside the opener keeps focus from returning behind it")
 })
 
 test("row 2384: closing a submenu inside an active sheet while a later sibling sheet is leaving restores focus to the submenu opener", async t => {
@@ -151,7 +151,7 @@ test("row 2384: closing a submenu inside an active sheet while a later sibling s
   })
   await render(true)
   await render(false)
-  assert.equal(document.activeElement, opener, "focus returns to the opener inside the active parent sheet")
+  assert.ok(document.activeElement === opener, "focus returns to the opener inside the active parent sheet")
 })
 
 test("row 2384: pressing Escape closes a menu while another overlay modal is still leaving", async t => {
@@ -176,5 +176,5 @@ test("row 2384: pressing Escape closes a menu while another overlay modal is sti
     document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
   })
   assert.equal(closed, 1, "Escape dismisses the open menu even while another overlay modal is leaving")
-  assert.equal(document.activeElement, opener, "Escape returns focus to the opener")
+  assert.ok(document.activeElement === opener, "Escape returns focus to the opener")
 })

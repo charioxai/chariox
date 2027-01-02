@@ -82,5 +82,5 @@ test("every state says what happens in the same place, from the first press on, 
 
 test("a machine that cannot check a voice shows nothing about it", async t => {
   const { section } = await openVoice(t, undefined)
-  assert.equal(section(), null)
+  assert.ok(section() === null)
 })

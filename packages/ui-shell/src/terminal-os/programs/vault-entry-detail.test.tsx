@@ -72,7 +72,7 @@ test("Row 1697: pressing Replace on a Vault entry offers Cancel beside Save and 
   input.value = "draft-secret"
   await act(async () => cancelBtn.click())
 
-  assert.equal(doc.querySelector("[data-vault-replacement]"), null, "Cancel leaves replace mode")
+  assert.ok(doc.querySelector("[data-vault-replacement]") === null, "Cancel leaves replace mode")
   assert.ok(doc.querySelector("[data-vault-replace]"), "Replace button returns after Cancel")
   assert.equal(doc.querySelector<HTMLButtonElement>("[data-vault-copy]")?.disabled, false, "Copy button is re-enabled after Cancel")
   assert.equal(replaceCalls, 0, "Cancel never saves the draft value")
@@ -126,7 +126,7 @@ test("Row 2989: revealing a site sign-in Vault entry shows and copies username s
   const kernel = { projects: [] } as unknown as OutlineKernel
 
   await act(async () => root.render(<VaultEntryDetail entry={entry} model={model} kernel={kernel} busy={false} onLocked={() => {}} />))
-  assert.equal(doc.querySelector("[data-vault-saved-username]"), null, "username row stays hidden before reveal")
+  assert.ok(doc.querySelector("[data-vault-saved-username]") === null, "username row stays hidden before reveal")
 
   const revealBtn = doc.querySelector<HTMLButtonElement>("[data-vault-reveal]")!
   await act(async () => revealBtn.click())
@@ -145,7 +145,7 @@ test("Row 2989: revealing a site sign-in Vault entry shows and copies username s
 
   // Hiding clears both DOM fields (including the retained username node).
   await act(async () => revealBtn.click())
-  assert.equal(doc.querySelector("[data-vault-saved-username]"), null)
+  assert.ok(doc.querySelector("[data-vault-saved-username]") === null)
   assert.equal(userInput.value, "", "retained username node must be cleared on hide")
   assert.equal(passInput?.value, "", "retained password node must be cleared on hide")
 

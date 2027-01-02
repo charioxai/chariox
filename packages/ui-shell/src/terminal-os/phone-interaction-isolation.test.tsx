@@ -2146,11 +2146,11 @@ test("1394 Wave 34: useFastTouchTap reads scroll offsets before pre-warm, and Ph
     </Overlay>,
   ))
   const cardBtn = host.querySelector<HTMLButtonElement>("button[data-autofocus]")!
-  assert.notEqual(document.activeElement, cardBtn, "deferFocus overlay must not force synchronous layout via mount focus")
+  assert.ok(document.activeElement !== cardBtn, "deferFocus overlay must not force synchronous layout via mount focus")
   assert.equal(rafQueue.length, 1, "deferFocus overlay must schedule one rAF for focus")
   const pending = rafQueue.splice(0, rafQueue.length)
   for (const item of pending) item.cb(16)
-  assert.equal(document.activeElement, cardBtn, "deferred overlay focus must land on the scheduled animation frame")
+  assert.ok(document.activeElement === cardBtn, "deferred overlay focus must land on the scheduled animation frame")
 })
 
 test("1394 Wave 35: PhoneWindowSwitcher prewarm mounts inert GPU-ready layer without hiding chrome or stealing focus, then promotes cleanly on open", async t => {
@@ -2184,7 +2184,7 @@ test("1394 Wave 35: PhoneWindowSwitcher prewarm mounts inert GPU-ready layer wit
   assert.ok(layer, "prewarm must mount .phone-switcher-layer")
   assert.equal(layer.dataset.phonePrewarm, "true")
   assert.equal(layer.hasAttribute("inert"), true)
-  assert.equal(host.querySelector('[role="dialog"]'), null, "prewarm switcher must not expose dialog role")
+  assert.ok(host.querySelector('[role="dialog"]') === null, "prewarm switcher must not expose dialog role")
   assert.equal(promptBar.getAttribute("data-phone-switcher"), null, "prewarm must not hide or inert .prompt-bar")
   assert.equal(Boolean(promptBar.inert), false)
 
@@ -2192,7 +2192,7 @@ test("1394 Wave 35: PhoneWindowSwitcher prewarm mounts inert GPU-ready layer wit
   await act(async () => root.render(
     <PhoneWindowSwitcher prewarm={false} desk={desk} name="Desk 1" onDesk={() => {}} onChoose={() => {}} closeWindow={() => {}} dismiss={() => {}} start={() => {}} totals={{ working: 0, waiting: 0, idle: 0, unread: 0 } as never} status={() => undefined} />,
   ))
-  assert.equal(host.querySelector<HTMLElement>(".phone-switcher-layer"), layer, "open must promote the pre-warmed layer in place")
+  assert.ok(host.querySelector<HTMLElement>(".phone-switcher-layer") === layer, "open must promote the pre-warmed layer in place")
   assert.equal(layer.dataset.phonePrewarm, undefined)
   assert.equal(layer.hasAttribute("inert"), false)
   assert.ok(host.querySelector('[role="dialog"]'), "open switcher must expose dialog role")
@@ -3282,7 +3282,7 @@ test("1394 Wave 47: phone Dock uses fast touch tap with active-desk feature prew
   promptBtn.className = "prompt-plus"
   host.appendChild(promptBtn)
   promptBtn.focus()
-  assert.equal(document.activeElement, promptBtn)
+  assert.ok(document.activeElement === promptBtn)
   let startPrevented = false
   await act(async () => {
     fireTouch(startBtn, "touchstart", 360, 860, 23)
@@ -3290,7 +3290,7 @@ test("1394 Wave 47: phone Dock uses fast touch tap with active-desk feature prew
   })
   assert.equal(startPrevented, true, "clean StartButton tap suppresses delayed compatibility click")
   assert.equal(startOpens, 1, "clean StartButton tap opens Agents panel on touchend")
-  assert.notEqual(document.activeElement, promptBtn, "fast touch tap on Dock blurs unrelated focused control")
+  assert.ok(document.activeElement !== promptBtn, "fast touch tap on Dock blurs unrelated focused control")
 })
 
 test("1394 Wave 48: PhoneBar fast-taps window Start, More, and Machine triggers and QuickSettings is memoized", async t => {
@@ -3353,7 +3353,7 @@ test("1394 Wave 48: PhoneBar fast-taps window Start, More, and Machine triggers 
   let startPrev = false
   await act(async () => {
     fireTouch(winStart, "touchstart", 320, 24, 31)
-    assert.equal(host.querySelector(".phone-switcher-layer"), null, "non-switcher bar button must not prewarm Switcher")
+    assert.ok(host.querySelector(".phone-switcher-layer") === null, "non-switcher bar button must not prewarm Switcher")
     startPrev = fireTouch(winStart, "touchend", 320, 24, 31)
   })
   assert.equal(startPrev, true, "window Start button suppresses delayed compatibility click")
@@ -4048,7 +4048,7 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
     prevented = fireTouch(threadRow, "touchend", 120, 200, 91)
   })
   assert.equal(prevented, false, "scrolling .messages-sidebar must cancel fast touch tap")
-  assert.equal(host.querySelector('[data-messages-thread-view="t1"]'), null)
+  assert.ok(host.querySelector('[data-messages-thread-view="t1"]') === null)
 
   // Clean tap opens thread synchronously; clean tap on Back returns to thread list.
   await act(async () => {
@@ -4103,7 +4103,7 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
     prevented = fireTouch(contactRow, "touchend", 121, 301, 95)
   })
   assert.equal(prevented, true, "Contacts row must fast-tap on clean touchend")
-  assert.equal(host.querySelector("[data-phone-contacts]"), null, "Contacts detail screen must open synchronously")
+  assert.ok(host.querySelector("[data-phone-contacts]") === null, "Contacts detail screen must open synchronously")
 
   const detailBack = host.querySelector<HTMLButtonElement>('[data-action="contacts-detail-back"]')!
   assert.ok(detailBack, "expected contact detail back button")
@@ -4116,7 +4116,7 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
     prevented = fireTouch(createBtn, "touchend", 381, 51, 96)
   })
   assert.equal(prevented, true, "Contacts New button must fast-tap after list remounts")
-  assert.equal(host.querySelector("[data-phone-contacts]"), null, "Contact editor must open synchronously after list remount")
+  assert.ok(host.querySelector("[data-phone-contacts]") === null, "Contact editor must open synchronously after list remount")
 })
 
 test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes and NotificationCenterWindow flushes on early touchmove", async t => {
@@ -4445,7 +4445,7 @@ test("1394 Wave 56: StoreWindow and MachinesWindow are memoized and fast-tap pho
   })
   assert.equal(prevented, true, "Store card Open pill must fast-tap on clean touchend")
   assert.deepEqual(openedApps, ["k1:inst-mail:Mail"])
-  assert.equal(host.querySelector("[data-store-back]"), null, "Open button tap must not open detail screen")
+  assert.ok(host.querySelector("[data-store-back]") === null, "Open button tap must not open detail screen")
 
   // Clean fast-tap on card opens detail, and fast-tap on Back returns to list.
   await act(async () => {
@@ -4460,7 +4460,7 @@ test("1394 Wave 56: StoreWindow and MachinesWindow are memoized and fast-tap pho
     prevented = fireTouch(backBtn, "touchend", 40, 40, 105)
   })
   assert.equal(prevented, true, "Store Back button must fast-tap back to list")
-  assert.equal(host.querySelector("[data-store-back]"), null)
+  assert.ok(host.querySelector("[data-store-back]") === null)
 
   // 2) MachinesWindow: scrolling .inventory-table-scroll cancels fast tap; clean touchend on machine row opens detail.
   const store = createDataStore({ principal: "person-1", persistence: null })
@@ -5588,7 +5588,7 @@ test("1394 Wave 63: PhoneModelSheet is memoized, skips Frame-1 scrim inline styl
     prevented = fireTouch(activeAccessRow, "touchend", 160, 400, 171)
   })
   assert.equal(prevented, false, "scrolling .phone-model-sheet-body must cancel row fast tap")
-  assert.equal(shellEl.querySelector('[data-action="back-phone-model-sheet"]'), null)
+  assert.ok(shellEl.querySelector('[data-action="back-phone-model-sheet"]') === null)
 
   await act(async () => {
     fireTouch(activeAccessRow, "touchstart", 160, 400, 172)
@@ -5900,7 +5900,7 @@ test("1394 Wave 65: useChoiceMenu places a menu without a sheet on a phone too, 
   const hideBtn = roomMenu.querySelector<HTMLButtonElement>('[data-action="hide-agent"]')!
   const configBtn = roomMenu.querySelector<HTMLButtonElement>('[data-action="agent-configuration"]')!
   assert.ok(roomMenu && hideBtn && configBtn)
-  assert.notEqual(document.activeElement, configBtn, "RoomAgentMenu must not synchronously autoFocus Configuration on compact phone")
+  assert.ok(document.activeElement !== configBtn, "RoomAgentMenu must not synchronously autoFocus Configuration on compact phone")
   await act(async () => {
     fireTouch(hideBtn, "touchstart", 120, 200, 193)
     prevented = fireTouch(hideBtn, "touchend", 120, 200, 193)
@@ -5993,7 +5993,7 @@ test("1394 Wave 66: DeviceSettingsPage and device panels are memoized and fast-t
 
   // Mount first with selected=null, then transition to selected!=null to verify useFastTouchTap binds on late mount.
   await act(async () => root.render(<DeviceSettingsPage section="wifi" navigator={fakeNav} host={makeHost(null)} />))
-  assert.equal(hostEl.querySelector("[data-device-settings-root]"), null)
+  assert.ok(hostEl.querySelector("[data-device-settings-root]") === null)
   await act(async () => root.render(<DeviceSettingsPage section="wifi" navigator={fakeNav} host={makeHost(selected)} />))
 
   const retryBtn = hostEl.querySelector<HTMLButtonElement>('[data-action="device-area-retry"]')!
@@ -6173,7 +6173,7 @@ test("1394 Wave 67: NotificationSourceMenu skips render getBoundingClientRect on
   const searchInput = notifMenu.querySelector<HTMLInputElement>(".notification-source-search")!
   const srcRow = notifMenu.querySelector<HTMLButtonElement>(".notification-source-row")!
   assert.ok(notifMenu && searchInput && srcRow)
-  assert.notEqual(document.activeElement, searchInput, "NotificationSourceMenu must not autoFocus search input synchronously on phone")
+  assert.ok(document.activeElement !== searchInput, "NotificationSourceMenu must not autoFocus search input synchronously on phone")
   let prevented = false
   await act(async () => {
     fireTouch(srcRow, "touchstart", 120, 200, 211)
@@ -6365,7 +6365,7 @@ test("1394 Wave 68: DictationMenu skips desktop layout/observers/sync-focus on p
   const dictMenu = shellHost.querySelector<HTMLElement>('[aria-label="Dictation"]')!
   const dictBtn = dictMenu.querySelector<HTMLButtonElement>('[data-dictation-choice="whisper"]')!
   assert.ok(dictMenu && dictBtn)
-  assert.notEqual(document.activeElement, dictBtn, "DictationMenu must not steal focus synchronously on phone Frame 1")
+  assert.ok(document.activeElement !== dictBtn, "DictationMenu must not steal focus synchronously on phone Frame 1")
 
   let dictTop = 0
   Object.defineProperty(dictMenu, "scrollTop", { configurable: true, get: () => dictTop, set: v => { dictTop = v } })
@@ -8252,7 +8252,7 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
   const rowBefore = row()
   assert.ok(rowBefore)
   await steer(false)
-  assert.equal(row(), rowBefore, "the row stays where it is")
+  assert.ok(row() === rowBefore, "the row stays where it is")
   assert.match(row()?.textContent ?? "", /Original queued prompt.*Sending…/)
   assert.equal(row()?.querySelectorAll("button:not([disabled])").length, 0, "nothing on the row can send, change or remove it meanwhile")
   assert.equal(row()?.getAttribute("data-sending"), "true", "the styles keep the row's height by this mark")
@@ -8261,7 +8261,7 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
   assert.equal(row()?.getAttribute("data-sending"), null)
   assert.ok(row()?.querySelector("[data-action=cancel-queued-prompt]"))
   await steer(true)
-  assert.equal(row(), null, "a taken prompt leaves the queue")
+  assert.ok(row() === null, "a taken prompt leaves the queue")
   await act(async () => { queueChanges = []; for (const fn of queueListeners) fn() })
 
   // Target room pending prompt commits DeleteHookHarness.
@@ -8321,7 +8321,7 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
 
   // Dismiss popup via Escape while request is still in flight (unmounts PasskeyPopupActive).
   await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
-  assert.equal(passkeyHost.querySelector("[data-passkey-prompt]"), null, "Escape must hide the active passkey popup")
+  assert.ok(passkeyHost.querySelector("[data-passkey-prompt]") === null, "Escape must hide the active passkey popup")
 
   // Reopen via state.focus before deferred answer settles -> pending state must still be preserved.
   const reopenedState = { entries: [deferredEntry], focus: { key: "k1:i-def", nonce: 1 } } as unknown as Parameters<typeof passkeyMod.PasskeyPopup>[0]["state"]
@@ -8740,7 +8740,7 @@ test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace
   await act(async () => { targetBtn.click() })
 
   assert.ok(shellEl.querySelector(".workflow-settings-inspector"), "phone workflow inspector should portal into .shell")
-  assert.equal(canvasShell.querySelector(".workflow-settings-inspector"), null, "phone workflow inspector must not render inline inside .workflow-canvas-shell")
+  assert.ok(canvasShell.querySelector(".workflow-settings-inspector") === null, "phone workflow inspector must not render inline inside .workflow-canvas-shell")
   assert.equal(canvasShell.getAttribute("data-has-inspector"), null, "phone .workflow-canvas-shell must NOT set data-has-inspector when inspector is portaled")
 
   // Dismiss phone inspector -> phone inspect(null) retains inspector state, yet .workflow-canvas-shell must remain full-width (no data-has-inspector).
@@ -9932,7 +9932,7 @@ test("1394 Wave 95: prototypeStyles and workflowStyles replace agent-work-stack,
   three.className = "work-editor-actions"
   three.innerHTML = `<button>Delete</button><button>Cancel</button><button class="work-editor-save">Save</button>`
   const sel = ".work-editor-actions > .work-editor-save:is(:nth-child(n+3), :nth-last-child(n+3), :nth-child(n+2):nth-last-child(n+2))"
-  assert.equal(two.querySelector(sel), null, "2-button work-editor-actions must not span .work-editor-save full width")
+  assert.ok(two.querySelector(sel) === null, "2-button work-editor-actions must not span .work-editor-save full width")
   assert.ok(three.querySelector(sel), "3-button work-editor-actions must span .work-editor-save full width")
 })
 
@@ -11822,14 +11822,14 @@ test("1394 Wave 121: windowPreview avoids probing nested content-visibility rows
     })
     const btn = ovHost.querySelector<HTMLButtonElement>("button[data-autofocus]")!
     const layer = ovHost.querySelector<HTMLElement>(".phone-switcher-layer")!
-    assert.notStrictEqual(document.activeElement, btn, "after-transition overlay must not focus synchronously")
+    assert.ok(document.activeElement !== btn, "after-transition overlay must not focus synchronously")
     assert.strictEqual(rafs.length, 0, "after-transition overlay must wait for transitionend before queuing focus rAF")
     const ev = new window.Event("transitionend", { bubbles: true })
     Object.assign(ev, { propertyName: "opacity" })
     layer.dispatchEvent(ev)
     assert.strictEqual(rafs.length, 1, "transitionend schedules focus on the next rAF")
     rafs.shift()!(16)
-    assert.strictEqual(document.activeElement, btn, "focus lands on autofocus button once transition settles")
+    assert.ok(document.activeElement === btn, "focus lands on autofocus button once transition settles")
   } finally {
     await act(async () => { ovRoot.unmount() })
     ovHost.remove()
@@ -12050,8 +12050,8 @@ test("1394 Wave 126: windowPreview omits hidden subtrees and closed dialogs on h
   const preview = windowPreview(source, surface)
   try {
     assert.ok(surface.textContent?.includes("Visible Settings Page"))
-    assert.strictEqual(surface.querySelector(".inner-panel"), null, "hidden pane must not be cloned into preview")
-    assert.strictEqual(surface.querySelector("dialog"), null, "closed dialog must not be cloned into preview")
+    assert.ok(surface.querySelector(".inner-panel") === null, "hidden pane must not be cloned into preview")
+    assert.ok(surface.querySelector("dialog") === null, "closed dialog must not be cloned into preview")
 
     // Unhiding the pane or opening the dialog re-syncs it into the preview via MutationObserver.
     hiddenPane.hidden = false
@@ -12064,8 +12064,8 @@ test("1394 Wave 126: windowPreview omits hidden subtrees and closed dialogs on h
     hiddenPane.hidden = true
     closedDialog.removeAttribute("open")
     await new Promise(resolve => setTimeout(resolve, 0))
-    assert.strictEqual(surface.querySelector(".inner-panel"), null, "re-hidden pane is pruned from preview")
-    assert.strictEqual(surface.querySelector("dialog"), null, "closed dialog is pruned from preview")
+    assert.ok(surface.querySelector(".inner-panel") === null, "re-hidden pane is pruned from preview")
+    assert.ok(surface.querySelector("dialog") === null, "closed dialog is pruned from preview")
   } finally {
     preview.close()
     source.remove()
@@ -12643,17 +12643,17 @@ test("1394 Wave 135: useWindowPreviews defers cloning inside [data-phone-sheet] 
 
     // 2) RoomWindows and DeskOverview pass deferFocus="after-transition" on compact phone so unmount restores opener focus in rAF, not synchronously.
     opener.focus()
-    assert.equal(document.activeElement, opener)
+    assert.ok(document.activeElement === opener)
     await act(async () => {
       root.render(<RoomWindows state={deskState} navigator={navigator} outline={[]} choose={() => {}} openRoom={() => {}} newRoom={() => {}} close={() => {}} />)
     })
     const roomDialog = shellHost.querySelector<HTMLElement>(".service-overview-sheet")!
     roomDialog.focus()
-    assert.equal(document.activeElement, roomDialog)
+    assert.ok(document.activeElement === roomDialog)
     await act(async () => { root.render(null) })
-    assert.notEqual(document.activeElement, opener, "RoomWindows unmount on phone must defer opener focus to rAF")
+    assert.ok(document.activeElement !== opener, "RoomWindows unmount on phone must defer opener focus to rAF")
     flushRaf()
-    assert.equal(document.activeElement, opener, "RoomWindows unmount rAF must restore opener focus")
+    assert.ok(document.activeElement === opener, "RoomWindows unmount rAF must restore opener focus")
 
     await act(async () => {
       root.render(<DeskOverview state={deskState} onSwitch={() => {}} onAdd={() => {}} onRemove={() => {}} onClose={() => {}} />)
@@ -12661,9 +12661,9 @@ test("1394 Wave 135: useWindowPreviews defers cloning inside [data-phone-sheet] 
     const deskDialog = shellHost.querySelector<HTMLElement>(".desk-overview-sheet")!
     deskDialog.focus()
     await act(async () => { root.render(null) })
-    assert.notEqual(document.activeElement, opener, "DeskOverview unmount on phone must defer opener focus to rAF")
+    assert.ok(document.activeElement !== opener, "DeskOverview unmount on phone must defer opener focus to rAF")
     flushRaf()
-    assert.equal(document.activeElement, opener, "DeskOverview unmount rAF must restore opener focus")
+    assert.ok(document.activeElement === opener, "DeskOverview unmount rAF must restore opener focus")
   } finally {
     await act(async () => { root.unmount() })
     osHost.remove()
@@ -12758,16 +12758,16 @@ test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidde
 
     // PhoneRoomMenu cold open/close defers unmount focus restoration to rAF via deferFocus="after-transition".
     opener.focus()
-    assert.equal(document.activeElement, opener)
+    assert.ok(document.activeElement === opener)
     const visit = { agents: false, rootTop: 0, top: 0, row: null, opened: false }
     const choices = [{ id: "c1", label: "Agents", attribute: "data-room-panel", value: "agents", selected: false, open: () => {} }]
     await act(async () => { menuRoot.render(<PhoneRoomMenu choices={choices} close={() => {}} closeTab={() => {}} visit={visit} />) })
     const dialog = shellHost.querySelector<HTMLElement>(".phone-room-menu")!
     dialog.focus()
     await act(async () => { menuRoot.render(null) })
-    assert.notEqual(document.activeElement, opener, "PhoneRoomMenu cold unmount must defer opener focus to rAF")
+    assert.ok(document.activeElement !== opener, "PhoneRoomMenu cold unmount must defer opener focus to rAF")
     flushRaf()
-    assert.equal(document.activeElement, opener, "PhoneRoomMenu unmount rAF must restore opener focus")
+    assert.ok(document.activeElement === opener, "PhoneRoomMenu unmount rAF must restore opener focus")
   } finally {
     window.Element.prototype.getBoundingClientRect = origRect
     window.Element.prototype.animate = origAnimate

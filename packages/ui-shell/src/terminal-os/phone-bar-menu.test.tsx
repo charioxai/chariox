@@ -119,7 +119,7 @@ test("row 2258: on a phone with multiple open App tabs, More names the front App
   const singleApp = { id: "solo-win", activeTabId: "sheets", tabs: [{ id: "sheets", title: "Sheets", kind: "app-view" }] } as unknown as WindowFrame
   const openSingle = await phoneBar(t, singleApp, { onClose: id => singleClosed.push(id) })
   const { menu: soloMenu } = await openSingle("More window actions")
-  assert.equal(soloMenu.querySelector('[data-action="phone-close-tab"]'), null)
+  assert.ok(soloMenu.querySelector('[data-action="phone-close-tab"]') === null)
   const soloClose = soloMenu.querySelector<HTMLButtonElement>('[data-action="phone-close-window"]')
   assert.equal(soloClose?.textContent, "Close Sheets")
   await act(async () => { soloClose!.click() })

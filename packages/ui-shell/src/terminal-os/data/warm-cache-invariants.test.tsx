@@ -378,7 +378,7 @@ test("Signed-in Sites, Speech Status, Agent Access & Room Extensions: explicit r
   assert.equal(accessHook.stale, false, "explicit refusal is never labeled offline")
   assert.notEqual(store.view(kernelAccessGrantsResource, kA.id, undefined).state, "data")
   assert.ok(el.querySelector("[data-agent-access-error='true']"), "explicit refusal shows error line")
-  assert.equal(el.querySelector("[data-agent-access-empty]"), null, "explicit refusal never shows fake empty state")
+  assert.ok(el.querySelector("[data-agent-access-empty]") === null, "explicit refusal never shows fake empty state")
 
   // 4. Room Extensions: unrelated "not found" on revoke does NOT silently claim success; refusal clears remembered cache
   let forgotten: string[] = []

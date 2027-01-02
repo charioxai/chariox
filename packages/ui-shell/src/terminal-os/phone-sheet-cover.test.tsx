@@ -43,7 +43,7 @@ test("an overlay's sheet marks what lies under it, without `inert`, and gives it
     assert.ok(part(`${under} > *`).closest(outOfReach), under)
   }
   assert.deepEqual(state(part(".shell-overlay")), reachable)
-  assert.notEqual(document.activeElement, field, "a field under the sheet no longer takes the typing")
+  assert.ok(document.activeElement !== field, "a field under the sheet no longer takes the typing")
   await close()
   for (const under of [".dock", ".desktop"]) assert.deepEqual(state(part(under)), reachable, under)
 })
@@ -73,7 +73,7 @@ test("the keyboard does not leave an embedded page for a control under a sheet",
   const frame = document.createElement("iframe")
   part(".shell").append(frame)
   focusBeyond(frame, true)
-  assert.equal(document.activeElement?.closest(outOfReach) ?? null, null)
+  assert.ok((document.activeElement?.closest(outOfReach) ?? null) === null)
 })
 
 test("an approval loses its place above everything while another sheet lies over it", async t => {

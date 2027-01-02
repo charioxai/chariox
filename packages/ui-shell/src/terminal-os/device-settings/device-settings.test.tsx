@@ -1050,7 +1050,7 @@ test("row 2582: Mobile with code=mobile_absent shows absent-modem state without 
   const panel = harness.shell.querySelector("[data-device-panel='mobile']")!
   assert.ok(panel, "Mobile panel is rendered")
   assert.match(panel.textContent ?? "", /This machine has no mobile modem\./)
-  assert.equal(panel.querySelector("[data-action='mobile-refresh']"), null, "non-retryable mobile_absent must not offer a dead Try again button")
+  assert.ok(panel.querySelector("[data-action='mobile-refresh']") === null, "non-retryable mobile_absent must not offer a dead Try again button")
   assert.ok(panel.querySelector("[data-mobile-absent='true']"), "absent-modem state is marked explicitly")
   assert.deepEqual(logged, [], "non-retryable mobile_absent must not log a console error")
 
@@ -1060,7 +1060,7 @@ test("row 2582: Mobile with code=mobile_absent shows absent-modem state without 
   })
   await flush()
   assert.ok(panel.querySelector("[data-sim-status='pin_required']"))
-  assert.equal(panel.querySelector("[data-mobile-absent='true']"), null)
+  assert.ok(panel.querySelector("[data-mobile-absent='true']") === null)
 })
 
 test("Mobile keeps a newer modem feed value when the initial read completes late", async t => {

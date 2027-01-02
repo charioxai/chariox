@@ -68,7 +68,7 @@ test("row 1739: cancelling a pending capture while FileReader reads the PNG prev
     // User clicks × while FileReader.readAsDataURL is still in flight.
     await act(async () => { cancelBtn.click() })
     assert.equal(aborted, 1, "cancel click invokes capture abort callback")
-    assert.equal(shell.doc.querySelector("[data-attachment-tile][data-kind='capturing']"), null, "pending tile disappears immediately on cancel")
+    assert.ok(shell.doc.querySelector("[data-attachment-tile][data-kind='capturing']") === null, "pending tile disappears immediately on cancel")
 
     // FileReader finishes afterwards; the cancelled capture must NOT be committed to the draft.
     await act(async () => {
@@ -111,11 +111,7 @@ test("row 1813: context-window ring lives inside the + menu instead of the promp
     await shell.openRoom()
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
 
-    assert.equal(
-      shell.doc.querySelector("[data-prompt-bar] .prompt-toolbar .prompt-context-ring"),
-      null,
-      `compact=${compact}: context ring must not sit inside prompt toolbar`,
-    )
+    assert.ok(shell.doc.querySelector("[data-prompt-bar] .prompt-toolbar .prompt-context-ring") === null, `compact=${compact}: context ring must not sit inside prompt toolbar`)
     const plus = shell.doc.querySelector<HTMLButtonElement>("[data-prompt-bar] [data-action='prompt-plus']")!
     assert.ok(plus, "plus button present")
     await act(async () => { plus.click(); await new Promise(resolve => setTimeout(resolve, 25)) })
@@ -139,17 +135,17 @@ test("row 1808: typing outside the prompt preserves the first letter and Ctrl/Cm
   const firstKey = new ViewKey("keydown", { key: "H", bubbles: true, cancelable: true })
   await act(async () => { shell.doc.body.dispatchEvent(firstKey) })
   assert.equal(firstKey.defaultPrevented, true, "routed first character prevents stray button/page default")
-  assert.equal(shell.doc.activeElement, area)
+  assert.ok(shell.doc.activeElement === area)
   assert.equal(area.value, "H", "first letter typed while unfocused must not be dropped")
 
   // Focus on a button with text already in the prompt: Ctrl+A selects only the prompt text, never the whole page.
   const plusBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!
   plusBtn.focus()
-  assert.equal(shell.doc.activeElement, plusBtn)
+  assert.ok(shell.doc.activeElement === plusBtn)
   const selectAll = new ViewKey("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })
   await act(async () => { plusBtn.dispatchEvent(selectAll) })
   assert.equal(selectAll.defaultPrevented, true, "Ctrl+A outside text entry must not select whole screen")
-  assert.equal(shell.doc.activeElement, area)
+  assert.ok(shell.doc.activeElement === area)
   assert.equal(area.selectionStart, 0)
   assert.equal(area.selectionEnd, 1)
 
@@ -158,7 +154,7 @@ test("row 1808: typing outside the prompt preserves the first letter and Ctrl/Cm
   const cmdA = new ViewKey("keydown", { key: "a", metaKey: true, bubbles: true, cancelable: true })
   await act(async () => { plusBtn.dispatchEvent(cmdA) })
   assert.equal(cmdA.defaultPrevented, true)
-  assert.equal(shell.doc.activeElement, area)
+  assert.ok(shell.doc.activeElement === area)
 
   const otherInput = shell.doc.createElement("input")
   otherInput.type = "text"
@@ -195,7 +191,7 @@ test("row 1808: folded compact prompt unfolds synchronously before focusing or s
   await act(async () => { shell.doc.body.dispatchEvent(key) })
   assert.equal(foldedAtFocus, "false", "prompt bar must unfold synchronously before textarea.focus() runs on first letter")
   assert.equal(area.value, "A")
-  assert.equal(shell.doc.activeElement, area)
+  assert.ok(shell.doc.activeElement === area)
 
   // Fold again and press Ctrl+A: must unfold synchronously before focus() and select() run.
   await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
@@ -205,7 +201,7 @@ test("row 1808: folded compact prompt unfolds synchronously before focusing or s
   const ctrlA = new ViewKey("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })
   await act(async () => { shell.doc.body.dispatchEvent(ctrlA) })
   assert.equal(foldedAtFocus, "false", "prompt bar must unfold synchronously before textarea.focus()/select() runs on Ctrl+A")
-  assert.equal(shell.doc.activeElement, area)
+  assert.ok(shell.doc.activeElement === area)
   assert.equal(area.selectionStart, 0)
   assert.equal(area.selectionEnd, 1)
 })
@@ -223,10 +219,10 @@ test("row 1808: clicking Show prompt unfolds synchronously and focuses the promp
   const showBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
   await act(async () => { showBtn.click() })
   assert.equal(bar.getAttribute("data-phone-folded"), "false", "Show prompt unfolds synchronously")
-  assert.equal(shell.doc.activeElement, area, "Show prompt focuses the prompt textarea immediately")
+  assert.ok(shell.doc.activeElement === area, "Show prompt focuses the prompt textarea immediately")
   // Wait past rAF to confirm focus is never stolen back to the + button while typing
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
-  assert.equal(shell.doc.activeElement, area, "focus stays in the prompt textarea after rAF")
+  assert.ok(shell.doc.activeElement === area, "focus stays in the prompt textarea after rAF")
 })
 
 test("the prompt of a Room whose agents are all hidden says so, not that it has none", async t => {

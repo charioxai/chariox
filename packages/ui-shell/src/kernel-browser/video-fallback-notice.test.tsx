@@ -141,7 +141,7 @@ test("row 3071: whole-page video fallback shows no visible plate, exposes state 
   assert.equal(surface.dataset.paintMode, "video", "surface must enter video paint mode")
 
   // 1) No visible "Video fallback" plate or text over the page.
-  assert.equal(env.dom.window.document.querySelector(".kernel-browser-notice"), null, "video fallback must not draw a notice plate over the page")
+  assert.ok(env.dom.window.document.querySelector(".kernel-browser-notice") === null, "video fallback must not draw a notice plate over the page")
   assert.doesNotMatch(env.dom.window.document.body.textContent ?? "", /video fallback/i, "video fallback words must not appear in rendered text")
 
   // 2) State remains readable via attributes for tests, agents, and diagnostics.

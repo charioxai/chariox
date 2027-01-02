@@ -133,7 +133,7 @@ test("row 2979: armed usage-limit agent is not Error in header or Room summary; 
     await shell.openRoom()
     const head = shell.doc.querySelector(".agent-head")?.textContent ?? ""
     assert.doesNotMatch(head, /Error|Usage over/, "armed agent header must not say Error or Usage over")
-    assert.equal(shell.doc.querySelector(".agent-head .agent-dot.error"), null, "armed agent header must not show red error dot")
+    assert.ok(shell.doc.querySelector(".agent-head .agent-dot.error") === null, "armed agent header must not show red error dot")
     const summary = shell.doc.querySelector(".room-agent-summary")?.textContent ?? ""
     assert.doesNotMatch(summary, /\berror\b/i, "armed agent must not be counted as an error in the Room bottom line")
     const actions = shell.doc.querySelector<HTMLElement>("[data-usage-limit-card='armed'] .ap-usage-actions")

@@ -77,10 +77,10 @@ test("row 2162 an unreachable Room says why it could not be opened instead of gr
   assert.equal(line.tagName, "P", "plain line, not a card or box")
   assert.equal(line.className, "pane-transcript-progress")
   assert.equal(line.getAttribute("role"), "alert")
-  assert.equal(line.closest(".ap-error-final"), null, "no box in the way")
+  assert.ok(line.closest(".ap-error-final") === null, "no box in the way")
   assert.match(paneStyles, /\[data-room-open-error\]\s*\{[^}]*border-top:\s*0/, "no stray divider line above the plain open-failure sentence")
   assert.equal(line.textContent, "This Room could not be opened because this machine cannot be reached right now; it will open when the machine is back.")
-  assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null, "grey placeholder lines are gone")
+  assert.ok(shell.doc.querySelector(".agent-pane .ap-skeleton") === null, "grey placeholder lines are gone")
 
   shell.kernel.attachRefusal = null
   await act(async () => {
@@ -89,7 +89,7 @@ test("row 2162 an unreachable Room says why it could not be opened instead of gr
   })
   await wait(80)
 
-  assert.equal(shell.doc.querySelector("[data-room-open-error]"), null, "goes away by itself when the Room opens")
+  assert.ok(shell.doc.querySelector("[data-room-open-error]") === null, "goes away by itself when the Room opens")
 })
 
 test("row 2162 a missing Room reuses the existing unavailable wording without grey placeholder lines", async t => {
@@ -103,7 +103,7 @@ test("row 2162 a missing Room reuses the existing unavailable wording without gr
 
   const line = shell.doc.querySelector("[data-room-open-error]")
   assert.equal(line?.textContent, "This Room is no longer available. Close it and reopen it from the Sidebar.")
-  assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null)
+  assert.ok(shell.doc.querySelector(".agent-pane .ap-skeleton") === null)
 })
 
 test("row 2162 a kernel refusal shows the kernel's own reason in one plain line", async t => {
@@ -117,7 +117,7 @@ test("row 2162 a kernel refusal shows the kernel's own reason in one plain line"
 
   const line = shell.doc.querySelector("[data-room-open-error]")
   assert.equal(line?.textContent, "This Room could not be opened: You do not have access to this Room.")
-  assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null)
+  assert.ok(shell.doc.querySelector(".agent-pane .ap-skeleton") === null)
 })
 
 test("row 2162 a Room opened on a machine that needs an update says so instead of loading for ever", async t => {
@@ -133,5 +133,5 @@ test("row 2162 a Room opened on a machine that needs an update says so instead o
 
   const line = shell.doc.querySelector("[data-room-open-error]")
   assert.equal(line?.textContent, "This machine needs an update, so this Room cannot be opened. Update Chariox on this machine.")
-  assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null)
+  assert.ok(shell.doc.querySelector(".agent-pane .ap-skeleton") === null)
 })

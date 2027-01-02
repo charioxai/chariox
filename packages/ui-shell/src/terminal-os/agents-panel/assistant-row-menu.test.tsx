@@ -111,18 +111,14 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
   )
   await shell.click("[data-assistant-action='set-default']")
   await settle(40)
-  assert.equal(shell.doc.querySelector("[data-assistant-row-menu]"), null, "menu closes after Set as default")
+  assert.ok(shell.doc.querySelector("[data-assistant-row-menu]") === null, "menu closes after Set as default")
   assert.deepEqual(sentActions.at(-1), { action: "set_default", assistant_id: "asst-bob" })
   assert.equal(
     shell.doc.querySelector("[data-assistant='k1/asst-bob'] .assistant-default-tag")?.textContent,
     "Default",
     "Bob is now marked Default in the list",
   )
-  assert.equal(
-    shell.doc.querySelector("[data-assistant='k1/asst-ada'] .assistant-default-tag"),
-    null,
-    "Ada is no longer marked Default",
-  )
+  assert.ok(shell.doc.querySelector("[data-assistant='k1/asst-ada'] .assistant-default-tag") === null, "Ada is no longer marked Default")
 
   // 3) Rename: Esc cancels only the inline rename input (UI Rule 5), then submitting renames Bob -> Ops Lead.
   await shell.click("[data-action='assistant-row-menu'][aria-label='Options for Bob']")
@@ -138,7 +134,7 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
   })
   await settle()
   assert.ok(shell.doc.querySelector("[data-assistant-row-menu]"), "Escape cancels rename while keeping the options menu open")
-  assert.equal(shell.doc.querySelector("[data-assistant-rename-input]"), null, "rename field closed after Escape")
+  assert.ok(shell.doc.querySelector("[data-assistant-rename-input]") === null, "rename field closed after Escape")
 
   await shell.click("[data-assistant-action='rename']")
   await settle()
@@ -149,7 +145,7 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
     form.dispatchEvent(new shell.doc.defaultView!.Event("submit", { bubbles: true, cancelable: true }))
   })
   await settle(40)
-  assert.equal(shell.doc.querySelector("[data-assistant-row-menu]"), null, "menu closes after Rename submit")
+  assert.ok(shell.doc.querySelector("[data-assistant-row-menu]") === null, "menu closes after Rename submit")
   assert.deepEqual(sentActions.at(-1), { action: "rename", assistant_id: "asst-bob", name: "Ops Lead" })
   assert.equal(
     shell.doc.querySelector("[data-assistant='k1/asst-bob'] strong")?.textContent,
@@ -162,8 +158,8 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
   await settle()
   await shell.click("[data-assistant-action='delete']")
   await settle(40)
-  assert.equal(shell.doc.querySelector("[data-assistant-row-menu]"), null, "menu closes after Delete")
+  assert.ok(shell.doc.querySelector("[data-assistant-row-menu]") === null, "menu closes after Delete")
   assert.deepEqual(sentActions.at(-1), { action: "delete", assistant_id: "asst-ada" })
-  assert.equal(shell.doc.querySelector("[data-assistant='k1/asst-ada']"), null, "deleted Assistant disappears from list")
+  assert.ok(shell.doc.querySelector("[data-assistant='k1/asst-ada']") === null, "deleted Assistant disappears from list")
   assert.ok(shell.doc.querySelector("[data-assistant='k1/asst-bob']"), "remaining Assistant stays in list")
 })

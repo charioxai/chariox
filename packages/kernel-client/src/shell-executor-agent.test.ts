@@ -12,6 +12,7 @@ import type {
 } from "./kernel-types.js"
 import { applyShellCommandResult, createDefaultShellContext, parseShellCommand } from "./shell-core.js"
 import { executeShellCommand } from "./shell-executor.js"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 import {
   daemonHealth,
   fakeClient,
@@ -377,22 +378,20 @@ test("executeShellCommand marks agents in Meta mode in agent lists", async () =>
   })
   const fake = fakeClient((request) => {
     assert.deepEqual(request, { GetSessionState: { session_id: "session-1" } })
-    return {
-      SessionState: {
-        session: makeSession({
-          agents: [
-            makeAgent({ id: "agent-1", agent_ref: "agent-1" }),
-            makeAgent({
-              id: "agent-meta",
-              agent_ref: "agent-meta",
-              alias: "meta",
-              role: "standard",
-              meta_mode: { activated_at_ms: 1 },
-            }),
-          ],
-        }),
-      },
-    }
+    return recordedSessionStateReply({
+      replaceSession: makeSession({
+        agents: [
+          makeAgent({ id: "agent-1", agent_ref: "agent-1" }),
+          makeAgent({
+            id: "agent-meta",
+            agent_ref: "agent-meta",
+            alias: "meta",
+            role: "standard",
+            meta_mode: { activated_at_ms: 1 },
+          }),
+        ],
+      }),
+    })
   })
 
   const result = await executeShellCommand(parseShellCommand("agent list"), context, { client: fake.client })
@@ -481,26 +480,24 @@ test("executeShellCommand waits for prompt and renders summary blob", async () =
     }
     if ("GetSessionState" in request) {
       stateCalls += 1
-      return {
-        SessionState: {
-          session: makeSession({
-            prompt_states: {
-              "agent-1": {
-                active_prompt: stateCalls === 1
-                  ? {
-                      id: "prompt-1",
-                      source_attachment_id: "attach-1",
-                      target_agent_id: "agent-1",
-                      prompt: "hello\n",
-                      status: "Running",
-                    }
-                  : null,
-                queued_prompts: [],
-              },
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          prompt_states: {
+            "agent-1": {
+              active_prompt: stateCalls === 1
+                ? {
+                    id: "prompt-1",
+                    source_attachment_id: "attach-1",
+                    target_agent_id: "agent-1",
+                    prompt: "hello\n",
+                    status: "Running",
+                  }
+                : null,
+              queued_prompts: [],
             },
-          }),
-        },
-      }
+          },
+        }),
+      })
     }
     if ("GetSessionHistoryOutline" in request) {
       return {
@@ -590,25 +587,31 @@ test("executeShellCommand waits for queued prompts until they run and settle", a
     }
     if ("GetSessionState" in request) {
       stateCalls += 1
-      return {
-        SessionState: {
-          session: makeSession({
-            prompt_states: {
-              "agent-1": stateCalls === 1
-                ? {
-                    active_prompt: null,
-                    queued_prompts: [queuedPrompt],
-                  }
-                : {
-                    active_prompt: stateCalls === 2
-                      ? { ...queuedPrompt, status: "Running" }
-                      : null,
-                    queued_prompts: [],
-                  },
-            },
-          }),
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          prompt_states: {
+            "agent-1": stateCalls === 1
+              ? {
+                  active_prompt: null,
+                  queued_prompts: [queuedPrompt],
+                }
+              : {
+                  active_prompt: stateCalls === 2
+                    ? { ...queuedPrompt, status: "Running" }
+                    : null,
+                  queued_prompts: [],
+                },
+          },
+        }),
+        agent_activity: {
+          "agent-1": stateCalls === 1
+            ? { status: "idle", prompt_status: "queued", busy: false, queued_prompt_count: 1 }
+            : stateCalls === 2
+              ? { status: "working", prompt_status: "running", busy: true, queued_prompt_count: 0 }
+              : { status: "idle", prompt_status: "none", busy: false, queued_prompt_count: 0 },
         },
-      }
+        agent_activity_revision: stateCalls,
+      })
     }
     if ("GetSessionHistoryOutline" in request) {
       return {
@@ -693,31 +696,29 @@ test("executeShellCommand wait trusts projected idle activity over stale prompt 
     }
     if ("GetSessionState" in request) {
       stateCalls += 1
-      return {
-        SessionState: {
-          session: makeSession({
-            prompt_states: {
-              "agent-1": {
-                active_prompt: {
-                  id: "prompt-1",
-                  source_attachment_id: "attach-1",
-                  target_agent_id: "agent-1",
-                  prompt: "hello\n",
-                  status: "Running",
-                },
-                queued_prompts: [],
-              },
-            },
-          }),
-          agent_activity: {
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          prompt_states: {
             "agent-1": {
-              status: "idle",
-              prompt_status: "none",
-              busy: false,
+              active_prompt: {
+                id: "prompt-1",
+                source_attachment_id: "attach-1",
+                target_agent_id: "agent-1",
+                prompt: "hello\n",
+                status: "Running",
+              },
+              queued_prompts: [],
             },
           },
+        }),
+        agent_activity: {
+          "agent-1": {
+            status: "idle",
+            prompt_status: "none",
+            busy: false,
+          },
         },
-      }
+      })
     }
     if ("GetSessionHistoryOutline" in request) {
       return {
@@ -796,26 +797,24 @@ test("executeShellCommand renders provider tools through shared tool display for
     }
     if ("GetSessionState" in request) {
       stateCalls += 1
-      return {
-        SessionState: {
-          session: makeSession({
-            prompt_states: {
-              "agent-1": {
-                active_prompt: stateCalls === 1
-                  ? {
-                      id: "prompt-1",
-                      source_attachment_id: "attach-1",
-                      target_agent_id: "agent-1",
-                      prompt: "hello\n",
-                      status: "Running",
-                    }
-                  : null,
-                queued_prompts: [],
-              },
+      return recordedSessionStateReply({
+        replaceSession: makeSession({
+          prompt_states: {
+            "agent-1": {
+              active_prompt: stateCalls === 1
+                ? {
+                    id: "prompt-1",
+                    source_attachment_id: "attach-1",
+                    target_agent_id: "agent-1",
+                    prompt: "hello\n",
+                    status: "Running",
+                  }
+                : null,
+              queued_prompts: [],
             },
-          }),
-        },
-      }
+          },
+        }),
+      })
     }
     if ("GetSessionHistoryOutline" in request) {
       return {

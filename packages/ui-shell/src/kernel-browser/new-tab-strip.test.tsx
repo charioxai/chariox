@@ -425,7 +425,7 @@ test("row 2465: phone New tab focuses portaled address bar immediately when shee
     ;(desktop as HTMLElement & { inert: boolean }).inert = true
     await Promise.resolve()
   })
-  assert.equal(controls.querySelector("input.kernel-browser-omnibox"), null, "portal unmounts while desktop is inert under sheet")
+  assert.ok(controls.querySelector("input.kernel-browser-omnibox") === null, "portal unmounts while desktop is inert under sheet")
 
   const newTabBtn = dom.window.document.querySelector<HTMLButtonElement>("button.phone-browser-new-tab")!
   assert.ok(newTabBtn)

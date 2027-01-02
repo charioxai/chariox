@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { RoomWorkflowInventory } from "./kernel-types.js"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 import { RoomWorkflowsPaneController } from "./room-workflows-controller.js"
 const inventory = (count = 1, endpoints = ["a"]): RoomWorkflowInventory => ({ session_id: "room", home_kernel_id: "home", revision: "1", workflow_count: count, workflows: count ? [{ workflow_id: "flow", workflow_revision: 1, label: "Flow", state: "running", running_count: 2, paused_count: 0, queued_count: 0, endpoints: endpoints.map(endpoint_id => ({ endpoint_id, label: endpoint_id, entry_node_id: "node", can_start: true })), runs: ["one", "two"].map(run_id => ({ run_id, status: "Running", endpoint_id: "a", can_pause: true, can_resume: false, can_stop: true })) }] : [] })
 function harness() {
@@ -27,7 +28,7 @@ test("captured batch excludes later admissions and retains per-run outcomes", as
  assert.deepEqual(h.requests[0], { ControlRoomWorkflowRuns: { session_id: "room", workflow_id: "flow", action: "stop", run_ids: ["one", "two"] } }); assert.equal(h.pane.record!.inventory.revision, "2"); assert.match(h.pane.record!.message, /two: unchanged/)
 })
 test("stale start refreshes before mutation and authority switches preserve new drafts", async () => {
- const h = harness(); h.pane.apply(inventory()); h.pane.draft("home draft"); h.pane.stale(); const refresh = h.pane.start(); h.respond({ SessionState: { room_workflows: inventory() } }); await new Promise(resolve => setTimeout(resolve, 0)); h.respond({ WorkflowRunInvoked: { workflow_run: { id: "refreshed" } } }); await refresh; assert.equal(h.requests.length, 2); h.pane.draft("home draft")
+ const h = harness(); h.pane.apply(inventory()); h.pane.draft("home draft"); h.pane.stale(); const refresh = h.pane.start(); h.respond(recordedSessionStateReply({ room_workflows: inventory() })); await new Promise(resolve => setTimeout(resolve, 0)); h.respond({ WorkflowRunInvoked: { workflow_run: { id: "refreshed" } } }); await refresh; assert.equal(h.requests.length, 2); h.pane.draft("home draft")
  const other = inventory(); other.home_kernel_id = "other"; h.pane.apply(other); assert.equal(h.pane.record!.draft, ""); h.pane.draft("other draft"); h.pane.apply(inventory()); assert.equal(h.pane.record!.draft, "home draft")
 })
 
@@ -37,7 +38,7 @@ test("stale control resyncs its captured authority and excludes later admissions
  const pending = h.pane.control("pause")
  assert.deepEqual(h.requests[0], { GetSessionState: { session_id: "room" } })
  const newer = inventory(); newer.workflows[0]!.runs.push({ run_id: "later", endpoint_id: "a", status: "Running", can_pause: true, can_resume: false, can_stop: true })
- h.respond({ SessionState: { room_workflows: newer } }); await new Promise(resolve => setTimeout(resolve, 0))
+ h.respond(recordedSessionStateReply({ room_workflows: newer })); await new Promise(resolve => setTimeout(resolve, 0))
  assert.deepEqual(h.requests[1], { ControlRoomWorkflowRuns: { session_id: "room", workflow_id: "flow", action: "pause", run_ids: ["one", "two"] } })
  h.respond({ RoomWorkflowRunsControlled: { inventory: newer, results: [{ run_id: "one", outcome: "applied" }] } }); await pending
  assert.equal(h.pane.record!.fresh, true)
@@ -52,7 +53,7 @@ test("busy and empty-target controls visibly report the guard", async () => {
 test("failed resync refuses visibly without controlling a different home", async () => {
  const h = harness(); h.pane.apply(inventory()); h.pane.stale(); const pending = h.pane.control("stop")
  const other = inventory(); other.home_kernel_id = "other"
- h.respond({ SessionState: { room_workflows: other } }); await pending
+ h.respond(recordedSessionStateReply({ room_workflows: other })); await pending
  assert.equal(h.requests.length, 1); assert.match(h.pane.record!.message, /authority/)
 })
 
@@ -63,7 +64,7 @@ test("stale eligibility is refreshed without adding newly admitted run IDs", asy
  h.pane.apply(old); h.pane.stale(); const pending = h.pane.control("pause")
  assert.deepEqual(h.requests[0], { GetSessionState: { session_id: "room" } })
  const fresh = inventory(); fresh.workflows[0]!.runs.push({ run_id: "later", endpoint_id: "a", status: "Running", can_pause: true, can_resume: false, can_stop: true })
- h.respond({ SessionState: { room_workflows: fresh } }); await new Promise(resolve => setTimeout(resolve, 0))
+ h.respond(recordedSessionStateReply({ room_workflows: fresh })); await new Promise(resolve => setTimeout(resolve, 0))
  assert.deepEqual(h.requests[1], { ControlRoomWorkflowRuns: { session_id: "room", workflow_id: "flow", action: "pause", run_ids: ["one", "two"] } })
  h.respond({ RoomWorkflowRunsControlled: { inventory: fresh, results: [{ run_id: "one", outcome: "applied" }] } }); await pending
 })

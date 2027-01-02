@@ -33,5 +33,5 @@ test("the switch shows off when another client turned it off, and is absent on a
   await openApps(shell)
   assert.equal(theSwitch(shell)?.checked, false)
   await connect(shell, browserH264MinimumProtocolVersion - 1)
-  assert.equal(theSwitch(shell), null)
+  assert.ok(theSwitch(shell) === null)
 })

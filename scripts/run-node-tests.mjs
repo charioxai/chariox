@@ -245,6 +245,7 @@ export function nodeTestGroups({ noBail = false, shard = null, workspaceRoot = r
         "--test",
         ...listTests("scripts"),
         ...listTests("scripts/checks"),
+        ...listTests("scripts/codemods"),
         "scripts/drills/live-drill-record.test.mjs",
       ],
     },
