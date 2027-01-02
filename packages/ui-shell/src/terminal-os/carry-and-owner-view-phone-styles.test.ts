@@ -524,5 +524,41 @@ test("row 3336: OwnerViewIndicator covers no window text, Calendar bottom bar, o
   assert.ok(phoneMulti.btnHeight >= 44, `at 390px, End view button stays >= 44px (got ${phoneMulti.btnHeight})`)
   assert.ok(phoneMulti.btnRight <= phoneMulti.indRight + 1, "at 390px, End view button stays inside indicator")
   assert.equal(phoneMulti.btnHit, true, "at 390px, End view button is directly hit-testable")
+
+  // 5. Phone 390x844 open window while watching: .window-body::after fade must NOT paint over the footer strip.
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os, .terminal-os .shell { width: 390px; height: 844px; display: grid; }</style>
+    <div class="terminal-os" data-compact="true">
+      <div class="shell variant-a" data-phone-window="true" data-owner-view="true">
+        <aside class="owner-view-indicator" aria-label="Owner view"><div><span role="status">w1 is watching</span><button type="button" class="button-secondary button-compact">End view</button></div></aside>
+        <div class="desktop">
+          <div class="window-layer">
+            <div class="window-frame" style="position:absolute;inset:0;display:flex;flex-direction:column;">
+              <div class="window-body" data-test-body style="position:relative;flex:1;display:flex;flex-direction:column;justify-content:flex-end;">
+                <div class="room-footer" data-test-footer style="height:40px;">cedar</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="prompt-bar" style="height:54px;">Prompt</div>
+      </div>
+    </div>`)
+  const fadeWhileWatching = await page.evaluate(() => {
+    const body = document.querySelector<HTMLElement>("[data-test-body]")!
+    const cs = getComputedStyle(body, "::after")
+    return { content: cs.content, display: cs.display, height: cs.height }
+  })
+  assert.ok(
+    fadeWhileWatching.display === "none" || fadeWhileWatching.content === "none" || fadeWhileWatching.height === "0px",
+    `while watching at 390px, .window-body::after fade must not cover the footer (got display=${fadeWhileWatching.display} content=${fadeWhileWatching.content} height=${fadeWhileWatching.height})`,
+  )
+  const fadeWithoutWatching = await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(".shell")!
+    delete shell.dataset.ownerView
+    const body = document.querySelector<HTMLElement>("[data-test-body]")!
+    const cs = getComputedStyle(body, "::after")
+    return { display: cs.display, height: cs.height }
+  })
+  assert.notEqual(fadeWithoutWatching.display, "none", "when nobody is watching at 390px, .window-body::after fade stays active")
   await page.close()
 })
