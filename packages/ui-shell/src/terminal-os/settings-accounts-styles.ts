@@ -72,6 +72,8 @@ export const settingsAccountsStyles = `
 .terminal-os .account-alert-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .account-alert-error { color: var(--danger); margin: 0; }
 .terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
+.terminal-os [data-cloud-account] [data-action="sign-out"] { min-width: 12ch; justify-content: center; }
+.terminal-os [data-account-login] .dialog-actions > .button-secondary { min-width: 9ch; justify-content: center; }
 `
 
 export function ensureSettingsAccountsStyles() {
