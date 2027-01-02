@@ -82,6 +82,22 @@ const LEASED_PROJECTION_NOTICES_SQL: &str =
                AND committed_sequence > ?3
              ORDER BY committed_sequence ASC";
 
+fn save_delivery(
+    transaction: &rusqlite::Transaction<'_>,
+    leased_agent_id: &str,
+    delivery_json: &str,
+) -> Result<(), DaemonError> {
+    transaction
+        .execute(
+            "INSERT INTO leased_projection_deliveries (leased_agent_id, delivery_json)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(leased_agent_id) DO UPDATE SET delivery_json = excluded.delivery_json",
+            params![leased_agent_id, delivery_json],
+        )
+        .map_err(|e| operational_history_error("save leased projection delivery", e))?;
+    Ok(())
+}
+
 fn operational_history_error(
     operation: &'static str,
     error: impl std::fmt::Display,
@@ -200,6 +216,65 @@ pub fn migrate(connection: &mut rusqlite::Connection) -> Result<(), DaemonError>
 }
 
 impl OperationalHistoryStore {
+    /// Never acknowledge an answer or report a notification end while the history
+    /// writer still owes the Room its last words.
+    pub fn flush_leased_answer(&self) -> Result<(), DaemonError> {
+        let _guard = self.lock_public_history()?;
+        self.flush_public_history_appends_locked()
+    }
+
+    /// Releasing a worker after an uncertain write needs proof of every
+    /// reserved sequence, not merely an empty writer queue.
+    pub fn leased_output_saved(&self, sequences: &[u64]) -> Result<bool, DaemonError> {
+        self.flush_leased_answer()?;
+        let connection = self.lock_read_connection(None)?;
+        let mut query = connection
+            .prepare("SELECT 1 FROM history_events WHERE sequence = ?1")
+            .map_err(|e| operational_history_error("prepare leased output check", e))?;
+        for sequence in sequences {
+            if !query
+                .exists([*sequence as i64])
+                .map_err(|e| operational_history_error("check leased output", e))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!sequences.is_empty())
+    }
+
+    /// A failed reply can still leave this event in the history writer's
+    /// recovery queue. Fence that queue before deciding whether to append it.
+    pub(crate) fn append_leased_answer(
+        &self,
+        id: &str,
+        entry: &super::SessionHistoryEntry,
+        context: super::HistoryEventTurnContext,
+    ) -> Result<HistoryEvent, DaemonError> {
+        entry.validate_for_history_append("save leased answer")?;
+        if !self.capture_enabled() {
+            return Ok(HistoryEvent::transcript(0, entry, context));
+        }
+        self.flush_leased_answer()?;
+        let saved: Option<String> = self
+            .lock_read_connection(None)?
+            .query_row(
+                "SELECT event_json FROM history_events WHERE event_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| operational_history_error("read leased answer", e))?;
+        if let Some(json) = saved {
+            return serde_json::from_str(&json)
+                .map_err(|e| operational_history_error("decode leased answer", e));
+        }
+        let mut event = HistoryEvent::transcript(self.reserve_sequence(), entry, context);
+        event.event_id = id.to_owned();
+        self.append(&event)?;
+        self.flush_leased_answer()?;
+        Ok(event)
+    }
+
     fn ensure_leased_projection_schema(&self) -> Result<(), DaemonError> {
         if !self.projection_schema_initialized.load(Ordering::Acquire) {
             let mut connection = self
@@ -569,6 +644,26 @@ impl OperationalHistoryStore {
         history_keys: &[ProjectedHistoryKeys],
         tool_states: &[ProjectedToolState],
     ) -> Result<(), DaemonError> {
+        self.commit_live_projection(
+            projection_id,
+            cursor,
+            pending_keys,
+            history_keys,
+            tool_states,
+            None,
+        )
+    }
+
+    /// The replay payload and every marker that could suppress it belong to one commit.
+    pub(crate) fn commit_live_projection(
+        &self,
+        projection_id: &str,
+        cursor: &LeasedProjectionCursor,
+        pending_keys: &[String],
+        history_keys: &[ProjectedHistoryKeys],
+        tool_states: &[ProjectedToolState],
+        delivery: Option<(&str, &str)>,
+    ) -> Result<(), DaemonError> {
         self.ensure_leased_projection_schema()?;
         let json = serde_json::to_string(cursor)
             .map_err(|e| operational_history_error("encode leased projection cursor", e))?;
@@ -608,6 +703,9 @@ impl OperationalHistoryStore {
         }
         transaction.execute("INSERT INTO leased_projection_cursors VALUES (?1, ?2) ON CONFLICT(projection_id) DO UPDATE SET cursor_json = excluded.cursor_json", params![projection_id, json])
             .map_err(|e| operational_history_error("save leased projection cursor", e))?;
+        if let Some((id, json)) = delivery {
+            save_delivery(&transaction, id, json)?;
+        }
         transaction
             .commit()
             .map_err(|e| operational_history_error("commit leased projection cursor", e))
@@ -660,14 +758,7 @@ impl OperationalHistoryStore {
                 )
                 .map_err(|e| operational_history_error("save leased projection cursor", e))?;
         }
-        transaction
-            .execute(
-                "INSERT INTO leased_projection_deliveries (leased_agent_id, delivery_json)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(leased_agent_id) DO UPDATE SET delivery_json = excluded.delivery_json",
-                params![leased_agent_id, delivery_json],
-            )
-            .map_err(|e| operational_history_error("save leased projection delivery", e))?;
+        save_delivery(&transaction, leased_agent_id, delivery_json)?;
         transaction
             .commit()
             .map_err(|e| operational_history_error("commit leased projection recovery", e))

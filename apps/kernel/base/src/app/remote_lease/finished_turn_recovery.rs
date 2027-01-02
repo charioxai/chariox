@@ -264,7 +264,7 @@ impl RemoteLeaseRuntime<'_> {
         provider_run_id: &str,
     ) -> Result<bool, DaemonError> {
         if self
-            .projection_delivery(leased_agent_id)
+            .projection_delivery(leased_agent_id)?
             .has_unacknowledged_for_run(provider_run_id)
         {
             return Ok(true);
@@ -397,7 +397,7 @@ impl RemoteLeaseRuntime<'_> {
             true
         });
 
-        let delivery = self.projection_delivery(leased_agent_id).clone();
+        let delivery = self.projection_delivery(leased_agent_id)?.clone();
         let mut notices = Vec::new();
         let mut projected_notice_sequences = Vec::new();
         let history_notices = history_store.load_leased_projection_notices(

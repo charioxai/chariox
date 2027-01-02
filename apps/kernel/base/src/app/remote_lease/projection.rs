@@ -11,6 +11,9 @@ use crate::transport::relay_peer::{
     RelayPeerEvent, RelayProjectedCompletion, RelayProjectedOutputChunk, RelayProjectedPrompt,
 };
 
+use super::projection_delivery::{
+    PendingDelivery, ProjectionInputs, ProjectionMarks, ProjectionPath,
+};
 use super::RemoteLeaseRuntime;
 mod usage;
 
@@ -114,6 +117,27 @@ impl<'a> RemoteLeaseRuntime<'a> {
         pump_output: bool,
         replay_settled_completion: bool,
     ) -> Result<Option<(String, RelayPeerEvent)>, DaemonError> {
+        let Some(batch) = self.prepare_live_projection(
+            leased_agent_id,
+            provider_run_id,
+            pump_output,
+            replay_settled_completion,
+            ProjectionPath::Pump,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((batch.target, batch.event)))
+    }
+
+    pub(super) fn prepare_live_projection(
+        &mut self,
+        leased_agent_id: &str,
+        provider_run_id: &str,
+        pump_output: bool,
+        replay_settled_completion: bool,
+        path: ProjectionPath,
+    ) -> Result<Option<super::projection_delivery::LiveProjection>, DaemonError> {
         #[cfg(any(test, feature = "test-support"))]
         if test_pause::is_paused(self.app, leased_agent_id) {
             return Ok(None);
@@ -122,11 +146,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
         // this is where a freed capacity slot is noticed.
         self.admit_leased_turns_waiting_for_capacity();
         let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
-            return self.drain_finished_leased_turn_after_restart(
-                leased_agent_id,
-                provider_run_id,
-                replay_settled_completion,
-            );
+            return self
+                .drain_finished_leased_turn_after_restart(
+                    leased_agent_id,
+                    provider_run_id,
+                    replay_settled_completion,
+                )
+                .map(|result| {
+                    result.map(
+                        |(target, event)| super::projection_delivery::LiveProjection {
+                            target,
+                            event,
+                            sequence: 0,
+                        },
+                    )
+                });
         };
         let lease = self
             .app
@@ -138,9 +172,70 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })?;
         // A relaunch after a provider sign-in retains the home turn on a successor run; the home
         // still names the ended one, so answer for the run that now carries the turn.
-        let provider_run_id = self.successor_provider_run_id(&leased_agent, provider_run_id);
+        let requested = provider_run_id;
+        let successor = self.successor_provider_run_id(&leased_agent, requested);
+        // Never overwrite a frozen PendingDelivery belonging to a different run.
+        if let Some(pending) = self.app.pending_leased_deliveries.get(leased_agent_id) {
+            if pending.run != requested && pending.run != successor {
+                return Ok(None);
+            }
+        }
+        let input_key = if self
+            .app
+            .pending_projection_inputs
+            .contains_key(&(leased_agent_id.to_owned(), requested.to_owned()))
+        {
+            (leased_agent_id.to_owned(), requested.to_owned())
+        } else {
+            (leased_agent_id.to_owned(), successor.clone())
+        };
+        let provider_run_id = if let Some(inputs) =
+            self.app.pending_projection_inputs.get(&input_key)
+        {
+            let has_frozen_delivery = self
+                .app
+                .pending_leased_deliveries
+                .get(leased_agent_id)
+                .is_some_and(|pending| pending.run == inputs.run);
+            if inputs.path != path {
+                if path == ProjectionPath::Acknowledged
+                    && inputs.path == ProjectionPath::Pump
+                    && !has_frozen_delivery
+                {
+                    let run = inputs.run.clone();
+                    if let Some(staged) = self.app.pending_projection_inputs.get_mut(&input_key) {
+                        staged.path = ProjectionPath::Acknowledged;
+                    }
+                    run
+                } else {
+                    return Ok(None);
+                }
+            } else if has_frozen_delivery {
+                return self.commit_pending_delivery(leased_agent_id);
+            } else {
+                inputs.run.clone()
+            }
+        } else {
+            successor
+        };
+        let mut marks = ProjectionMarks::default();
         let provider_run_id = provider_run_id.as_str();
-        let active_home_prompt_id = leased_agent.active_home_prompt_id.clone();
+        let staged_other_run_during_new_home_prompt =
+            self.app.pending_projection_inputs.contains_key(&input_key)
+                && leased_agent
+                    .active_home_prompt_id
+                    .as_deref()
+                    .is_some_and(|home_prompt_id| {
+                        self.active_home_prompt_run(&leased_agent, home_prompt_id)
+                            .is_some_and(|run| {
+                                run != provider_run_id
+                                    && self.successor_provider_run_id(&leased_agent, &run)
+                                        != provider_run_id
+                            })
+                    });
+        let active_home_prompt_id = (!staged_other_run_during_new_home_prompt)
+            .then(|| leased_agent.active_home_prompt_id.clone())
+            .flatten();
         let home_prompt_id = active_home_prompt_id.clone().or_else(|| {
             replay_settled_completion
                 .then_some(())
@@ -148,16 +243,37 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .filter(|completion| completion.provider_run_id == provider_run_id)
                 .and_then(|completion| completion.home_prompt_id.clone())
         });
-        let home_prompt_started_at_ms = leased_agent.active_home_prompt_started_at_ms;
-        let home_prompt_promoted_at_ms = leased_agent.active_home_prompt_promoted_at_ms;
-        let mut pumped_output_records = Vec::new();
+        let home_prompt_started_at_ms = active_home_prompt_id
+            .as_ref()
+            .and_then(|_| leased_agent.active_home_prompt_started_at_ms);
+        let home_prompt_promoted_at_ms = active_home_prompt_id
+            .as_ref()
+            .and_then(|_| leased_agent.active_home_prompt_promoted_at_ms);
         let mut settled_quiet = false;
+        let mut delivery = self.projection_delivery(leased_agent_id)?.clone();
+        if !self.app.pending_projection_inputs.contains_key(&input_key) {
+            let output = if pump_output {
+                provider_output::pump_terminal_output_for_attachment(
+                    self.app,
+                    &leased_agent.backing_session_id,
+                    &leased_agent.backing_attachment_id,
+                )?
+            } else {
+                Vec::new()
+            };
+            self.app.pending_projection_inputs.insert(
+                input_key.clone(),
+                ProjectionInputs {
+                    path,
+                    run: provider_run_id.to_owned(),
+                    output,
+                    ends: None,
+                    output_drained: false,
+                    notices: None,
+                },
+            );
+        }
         if pump_output {
-            pumped_output_records = provider_output::pump_terminal_output_for_attachment(
-                self.app,
-                &leased_agent.backing_session_id,
-                &leased_agent.backing_attachment_id,
-            )?;
             settled_quiet =
                 self.settle_quiet_leased_prompt_if_needed(&leased_agent, provider_run_id)?;
         }
@@ -235,13 +351,28 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .and_then(|turn| turn.outcome.as_ref())
             .filter(|outcome| outcome.is_error())
             .cloned();
-        let mut drained_completions = self
+        let notifications = termination_prompt_id
+            .map(|backing_prompt| {
+                self.app
+                    .durable_state_store()
+                    .provider_background_notifications(provider_run_id, backing_prompt)
+            })
+            .transpose()?;
+        let inputs = self
             .app
-            .terminal
-            .drain_completion_records(
+            .pending_projection_inputs
+            .get_mut(&input_key)
+            .expect("retained terminal reads");
+        if inputs.ends.is_none() {
+            inputs.ends = Some(self.app.terminal.drain_completion_records(
                 &leased_agent.backing_session_id,
                 &leased_agent.backing_attachment_id,
-            )
+            ));
+        }
+        let mut drained_completions = inputs
+            .ends
+            .clone()
+            .expect("drained ends")
             .into_iter()
             .filter(|record| record.provider_run_id == provider_run_id)
             .filter(|record| {
@@ -312,12 +443,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let mut provider_run = self.app.providers.get_run(provider_run_id).ok();
         #[cfg(any(test, feature = "test-support"))]
         test_pause::between_reads(self.app);
-        pumped_output_records.extend(self.app.terminal.drain_output_records(
-            &leased_agent.backing_session_id,
-            &leased_agent.backing_attachment_id,
-        ));
-        let delivery = self.projection_delivery(leased_agent_id);
-        let mut output_chunks = pumped_output_records
+        let inputs = self
+            .app
+            .pending_projection_inputs
+            .get_mut(&input_key)
+            .expect("retained terminal reads");
+        if !inputs.output_drained {
+            inputs.output.extend(self.app.terminal.drain_output_records(
+                &leased_agent.backing_session_id,
+                &leased_agent.backing_attachment_id,
+            ));
+            inputs.output_drained = true;
+        }
+        let mut output_chunks = inputs
+            .output
+            .clone()
             .into_iter()
             .filter(|record| {
                 record.provider_run_id == provider_run_id
@@ -467,8 +607,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         projected_output_stream_keys.insert(stream_key.clone());
                         latest_output_history_completion_key = Some(snapshot_key.clone());
                         output_chunks.push(chunk);
-                        self.projection_delivery(leased_agent_id)
-                            .row_sent_from_history(event.sequence);
+                        delivery.row_sent_from_history(event.sequence);
                     }
                     history_keys.push(crate::history::leased_projection::ProjectedHistoryKeys {
                         event_id: event.event_id,
@@ -489,9 +628,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let mut notices = Vec::new();
         let mut projected_notice_sequences = Vec::new();
         let mut batch_notice_sequences = std::collections::BTreeSet::new();
-        let notice_floor = self
-            .projection_delivery(leased_agent_id)
-            .notice_floor_committed_sequence();
+        let notice_floor = delivery.notice_floor_committed_sequence();
         let history_notices = history_store.load_leased_projection_notices(
             &leased_agent.backing_session_id,
             &leased_agent.backing_agent_id,
@@ -516,9 +653,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             {
                 continue;
             }
-            if self
-                .projection_delivery(leased_agent_id)
-                .is_notice_projected(event.sequence)
+            if delivery.is_notice_projected(event.sequence)
                 || !batch_notice_sequences.insert(event.sequence)
             {
                 continue;
@@ -529,13 +664,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 notice_kind,
             ));
         }
-        for (history_sequence, record) in self
+        let inputs = self
             .app
-            .terminal
-            .drain_notice_records_with_sequences(
+            .pending_projection_inputs
+            .get_mut(&input_key)
+            .expect("retained terminal reads");
+        if inputs.notices.is_none() {
+            inputs.notices = Some(self.app.terminal.drain_notice_records_with_sequences(
                 &leased_agent.backing_session_id,
                 &leased_agent.backing_attachment_id,
-            )
+            ));
+        }
+        for (history_sequence, record) in inputs
+            .notices
+            .clone()
+            .expect("drained notices")
             .into_iter()
             // The leased agents of one Room share a backing session, so each one's attachment
             // gets the notices of all of them.
@@ -554,9 +697,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })
         {
             if let Some(sequence) = history_sequence {
-                if self
-                    .projection_delivery(leased_agent_id)
-                    .is_notice_projected(sequence)
+                if delivery.is_notice_projected(sequence)
                     || !batch_notice_sequences.insert(sequence)
                 {
                     continue;
@@ -775,17 +916,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 && !completions.is_empty())
         {
             if let Some(completion) = completions.last() {
-                if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                    agent.replayable_completion =
-                        Some(crate::execution_lease::LeasedCompletionReplay {
-                            failure: completion.failure.clone(),
-                            provider_run_id: provider_run_id.to_string(),
-                            message_id: completion.message_id.clone(),
-                            completed_at_ms: completion.completed_at_ms,
-                            home_prompt_id: completion.home_prompt_id.clone(),
-                            provider_termination: completion.provider_termination.clone(),
-                        });
-                }
+                marks.replay = Some(crate::execution_lease::LeasedCompletionReplay {
+                    failure: completion.failure.clone(),
+                    provider_run_id: provider_run_id.to_string(),
+                    message_id: completion.message_id.clone(),
+                    completed_at_ms: completion.completed_at_ms,
+                    home_prompt_id: completion.home_prompt_id.clone(),
+                    provider_termination: completion.provider_termination.clone(),
+                });
             }
             completions.clear();
             deferred_explicit_completion = true;
@@ -858,19 +996,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             .clone()
                             .or_else(|| replay.provider_termination.clone()),
                     });
-                }
-            }
-        }
-        if !prompts.is_empty() {
-            if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                for prompt in &prompts {
-                    if !agent
-                        .projected_prompt_ids
-                        .iter()
-                        .any(|id| id == &prompt.prompt_id)
-                    {
-                        agent.projected_prompt_ids.push(prompt.prompt_id.clone());
-                    }
                 }
             }
         }
@@ -948,56 +1073,33 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     )
                 })
                 .collect::<Vec<_>>();
-            if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                for completion_key in &completion_keys {
-                    if !agent
-                        .projected_completion_keys
-                        .iter()
-                        .any(|key| key == completion_key)
-                    {
-                        agent.projected_completion_keys.push(completion_key.clone());
-                    }
-                }
-                if let Some(completion) = completions.last() {
-                    let preserve_home_replay = active_home_prompt_id.is_none()
-                        && agent.replayable_completion.as_ref().is_some_and(|replay| {
+            for key in completion_keys {
+                delivery.note_projected_completion(&key);
+                marks.ends.push(key);
+            }
+            marks.completed = Some((provider_run_id.to_owned(), home_prompt_id.clone()));
+            if let Some(completion) = completions.last() {
+                let preserve_home_replay = active_home_prompt_id.is_none()
+                    && leased_agent
+                        .replayable_completion
+                        .as_ref()
+                        .is_some_and(|replay| {
                             replay.provider_run_id == provider_run_id
                                 && replay.home_prompt_id.is_some()
                         });
-                    if !preserve_home_replay {
-                        agent.replayable_completion =
-                            Some(crate::execution_lease::LeasedCompletionReplay {
-                                failure: completion.failure.clone(),
-                                provider_run_id: provider_run_id.to_string(),
-                                message_id: completion.message_id.clone(),
-                                completed_at_ms: completion.completed_at_ms,
-                                home_prompt_id: completion.home_prompt_id.clone(),
-                                provider_termination: completion.provider_termination.clone(),
-                            });
-                    }
-                }
-                if agent.active_home_prompt_id.as_deref() == home_prompt_id.as_deref() {
-                    agent.active_home_prompt_id = None;
-                    agent.active_home_prompt_started_at_ms = None;
-                    agent.active_home_prompt_promoted_at_ms = None;
-                    agent.applied_home_steer_ids.clear();
+                if !preserve_home_replay {
+                    marks.replay = Some(crate::execution_lease::LeasedCompletionReplay {
+                        failure: completion.failure.clone(),
+                        provider_run_id: provider_run_id.to_string(),
+                        message_id: completion.message_id.clone(),
+                        completed_at_ms: completion.completed_at_ms,
+                        home_prompt_id: completion.home_prompt_id.clone(),
+                        provider_termination: completion.provider_termination.clone(),
+                    });
                 }
             }
-            for completion_key in &completion_keys {
-                self.projection_delivery(leased_agent_id)
-                    .note_projected_completion(completion_key);
-            }
-            // A single provider run can own an active home turn and queued
-            // leased turns. Only the binding whose home prompt completed is
-            // retired; removing every binding with this provider id loses the
-            // queued contexts before queue promotion can reactivate them.
-            self.app.leased_workflow_turns.retain(|_, binding| {
-                binding.provider_run_id != provider_run_id
-                    || home_prompt_id
-                        .as_deref()
-                        .is_some_and(|completed| binding.home_prompt_id != completed)
-            });
         }
+        marks.prompts = prompts.iter().map(|p| p.prompt_id.clone()).collect();
         if replay_settled_completion
             && completions.is_empty()
             && !backing_prompt_active
@@ -1035,17 +1137,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     )
                 })
                 .collect::<Vec<_>>();
-            if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                for completion_key in notification_keys {
-                    if !agent
-                        .projected_completion_keys
-                        .iter()
-                        .any(|key| key == &completion_key)
-                    {
-                        agent.projected_completion_keys.push(completion_key);
-                    }
-                }
-            }
+            marks.ends.extend(notification_keys);
             completions.extend(notification_completions);
         }
         if !completions.is_empty() {
@@ -1075,22 +1167,17 @@ impl<'a> RemoteLeaseRuntime<'a> {
             }
         }
         history_cursor.latest_home_prompt_key = latest_home_origin_prompt_key;
-        if history_cursor != initial_history_cursor
+        let progress = (history_cursor != initial_history_cursor
             || !pending_keys.is_empty()
             || !history_keys.is_empty()
-            || !tool_states.is_empty()
-        {
-            history_store.commit_leased_projection_cursor(
-                &projection_id,
-                &history_cursor,
-                &pending_keys.into_iter().collect::<Vec<_>>(),
-                &history_keys,
-                &tool_states.into_values().collect::<Vec<_>>(),
-            )?;
-        }
-        if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-            agent.projected_output_history_keys = Vec::new();
-        }
+            || !tool_states.is_empty())
+        .then(|| super::projection_delivery::ProjectionProgress {
+            projection_id,
+            cursor: history_cursor,
+            pending_keys: pending_keys.into_iter().collect(),
+            history_keys,
+            tool_states: tool_states.into_values().collect(),
+        });
         // The worker knows the admitted home/backing pair; the home must never
         // infer assessment identity from where a delayed chunk lands in history.
         if let Some(home) = home_prompt_id.as_deref() {
@@ -1119,11 +1206,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
             }
         }
-        if let Some(backing_prompt) = termination_prompt_id {
-            let notifications = self
-                .app
-                .durable_state_store()
-                .provider_background_notifications(provider_run_id, backing_prompt)?;
+        if let Some(notifications) = notifications {
             for completion in &mut completions {
                 if !completion.is_notification_end() && completion.home_prompt_id == home_prompt_id
                 {
@@ -1140,12 +1223,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
             && !provider_run_changed
             && !(replay_settled_completion && provider_run.is_some())
         {
-            return Ok(None);
+            return self.save_live_projection(
+                leased_agent_id,
+                requested,
+                path,
+                PendingDelivery {
+                    run: provider_run_id.to_owned(),
+                    progress,
+                    delivery,
+                    marks,
+                    outbound: None,
+                },
+            );
         }
         if provider_run_changed {
-            if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                agent.projected_provider_run = provider_run_projection;
-            }
+            marks.provider = provider_run_projection;
         }
         // MP-08 / MP-10: resolve every projected counter snapshot from the exact
         // worker prompt, including output-only workflow settlement and replay.
@@ -1160,7 +1252,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 backing_active_prompt.as_ref().map(|prompt| prompt.id()),
                 run,
             ) {
-                // Output and completion cursors have already been committed.
                 // An unavailable accounting read must not discard their batch,
                 // nor let an unverified run snapshot donate earlier counters.
                 run.set_pending_turn_accounting_prompt(home_prompt_id.clone());
@@ -1175,15 +1266,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 ));
             }
         }
-        if !projected_notice_sequences.is_empty() {
-            let delivery = self.projection_delivery(leased_agent_id);
-            for sequence in projected_notice_sequences {
-                delivery.note_projected_notice(sequence);
-            }
+        for sequence in projected_notice_sequences {
+            delivery.note_projected_notice(sequence);
         }
-        Ok(Some((
-            lease.home_kernel_id,
-            RelayPeerEvent::LeasedRuntimeProjection {
+        let outbound = super::projection_delivery::LiveProjection {
+            target: lease.home_kernel_id,
+            sequence: 0,
+            event: RelayPeerEvent::LeasedRuntimeProjection {
                 home_session_id: lease.home_session_id,
                 home_agent_id: lease.home_agent_id,
                 provider_run_id: provider_run_id.to_string(),
@@ -1193,7 +1282,19 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 notices,
                 completions,
             },
-        )))
+        };
+        self.save_live_projection(
+            leased_agent_id,
+            requested,
+            path,
+            PendingDelivery {
+                run: provider_run_id.to_owned(),
+                progress,
+                delivery,
+                marks,
+                outbound: Some(outbound),
+            },
+        )
     }
 
     fn settle_quiet_leased_prompt_if_needed(
@@ -1296,7 +1397,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let Ok(requested_run) = self.app.providers.get_run(requested) else {
             return requested.to_string();
         };
-        if requested_run.state() != crate::provider::ProviderRunState::Ended {
+        if requested_run.state() != crate::provider::ProviderRunState::Ended
+            || requested_run.session_id() != leased_agent.backing_session_id
+            || requested_run.agent_instance_id() != Some(leased_agent.backing_agent_id.as_str())
+        {
             return requested.to_string();
         }
         // The active home turn stays with the agent's newest run until its completion is
@@ -1323,61 +1427,173 @@ impl<'a> RemoteLeaseRuntime<'a> {
         self.admit_leased_turns_waiting_for_capacity();
         let leased_agents = self.app.leased_agents.values().cloned().collect::<Vec<_>>();
         let mut events = Vec::new();
+        let mut first_error = None;
         for leased_agent in leased_agents {
-            // Home-origin prompts have their own authoritative drain loop. Let that
-            // request/response path consume output and completion records so the
-            // best-effort relay event pump cannot race it and mark records projected
-            // before the home kernel has actually received them.
-            if leased_agent.active_home_prompt_id.is_some() {
-                continue;
+            match self.pump_one_leased_projection(&leased_agent) {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => (),
+                Err(error) => {
+                    tracing::warn!(%error, agent = %leased_agent.id, "leased projection will retry");
+                    first_error.get_or_insert(error);
+                }
             }
-            let Some(provider_run) = self
-                .app
-                .providers
-                .get_run_for_agent(
-                    &leased_agent.backing_session_id,
-                    &leased_agent.backing_agent_id,
-                )
-                .or_else(|| {
-                    self.app.providers.get_latest_run_for_agent(
-                        &leased_agent.backing_session_id,
-                        &leased_agent.backing_agent_id,
-                    )
-                })
-            else {
-                continue;
-            };
-            let provider_run_id = provider_run.id().to_string();
-            // Managed runs that answered a home-origin prompt stay on the home's authoritative
-            // drain loop (including while a held background task waits for the provider's follow-up
-            // turn). Do not let the best-effort relay event pump consume output or notification-end
-            // records ahead of it.
-            if provider_run.client_interface().is_chariox()
-                && leased_agent
-                    .replayable_completion
-                    .as_ref()
-                    .is_some_and(|replay| {
-                        replay.provider_run_id == provider_run_id && replay.home_prompt_id.is_some()
-                    })
-            {
-                continue;
-            }
-            let _ = provider_output::ProviderOutputPump::new(self.app).pump_provider_output(
-                provider_output::ProviderOutputPumpRequest {
-                    session_id: &leased_agent.backing_session_id,
-                    provider_run_id: &provider_run_id,
-                    recipient_attachment_ids: vec![leased_agent.backing_attachment_id.clone()],
-                    initial_liveness_already_checked: false,
-                },
-            )?;
-            let _ = self.recover_idle_leased_prompt_queue(&leased_agent.id)?;
-            if let Some(event) =
-                self.drain_leased_runtime_projection(&leased_agent.id, &provider_run_id, false)?
-            {
-                events.push(event);
+        }
+        // A later failure cannot retract a committed event from another agent.
+        if events.is_empty() {
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
         Ok(events)
+    }
+
+    fn active_home_prompt_run(
+        &self,
+        leased_agent: &LeasedAgent,
+        home_prompt_id: &str,
+    ) -> Option<String> {
+        self.app
+            .worker_prompt_receipts
+            .get(&leased_agent.id, home_prompt_id)
+            .and_then(|record| record.receipt.worker_provider_run_id.clone())
+            .or_else(|| {
+                self.app
+                    .leased_workflow_turns
+                    .values()
+                    .find(|binding| {
+                        binding.leased_agent_id == leased_agent.id
+                            && binding.home_prompt_id == home_prompt_id
+                    })
+                    .map(|binding| binding.provider_run_id.clone())
+            })
+            .or_else(|| {
+                self.app
+                    .providers
+                    .get_run_for_agent(
+                        &leased_agent.backing_session_id,
+                        &leased_agent.backing_agent_id,
+                    )
+                    .map(|run| run.id().to_string())
+            })
+    }
+
+    fn pump_one_leased_projection(
+        &mut self,
+        leased_agent: &LeasedAgent,
+    ) -> Result<Option<(String, RelayPeerEvent)>, DaemonError> {
+        // Retry an unsolicited batch from the run that produced it, even
+        // if another run has since become current. Never consume a batch
+        // belonging to the home's numbered drain, and if a home prompt has
+        // since started on the same run, only finish an already-frozen
+        // pre-prompt delivery; unfrozen Pump inputs on that same run are
+        // adopted by the home's numbered drain so the active prompt commits
+        // with durable delivery retention. If the active home prompt is on a
+        // different run, still finish the older run's unfrozen Pump batch so
+        // it clears `pending_projection_inputs` and unblocks the new run.
+        // If a frozen delivery is already waiting to commit for this agent,
+        // only retry it if it belongs to Pump; never let another run overwrite it.
+        if let Some(pending_run) = self
+            .app
+            .pending_leased_deliveries
+            .get(&leased_agent.id)
+            .map(|pending| pending.run.clone())
+        {
+            let is_pump = self
+                .app
+                .pending_projection_inputs
+                .get(&(leased_agent.id.clone(), pending_run.clone()))
+                .is_some_and(|inputs| inputs.path == ProjectionPath::Pump);
+            if is_pump {
+                return self.drain_leased_runtime_projection(&leased_agent.id, &pending_run, false);
+            }
+            // Retry committing a frozen Acknowledged batch so it becomes durably retained
+            // in `unacknowledged` and is delivered once writes succeed again, rather than
+            // wedging newer runs or discarding drained inputs silently.
+            return Ok(self
+                .commit_pending_delivery(&leased_agent.id)?
+                .map(|outbound| (outbound.target, outbound.event)));
+        }
+        if let Some(run) = self
+            .app
+            .pending_projection_inputs
+            .iter()
+            .find(|((agent_id, _), inputs)| {
+                agent_id == &leased_agent.id && inputs.path == ProjectionPath::Pump
+            })
+            .map(|((_, run), _)| run.clone())
+        {
+            let active_prompt_on_different_run = leased_agent
+                .active_home_prompt_id
+                .as_deref()
+                .is_some_and(|home_prompt_id| {
+                    self.active_home_prompt_run(leased_agent, home_prompt_id)
+                        .is_some_and(|active_run| active_run != run)
+                });
+            if leased_agent.active_home_prompt_id.is_none()
+                || active_prompt_on_different_run
+                || self
+                    .app
+                    .pending_leased_deliveries
+                    .get(&leased_agent.id)
+                    .is_some_and(|pending| pending.run == run)
+            {
+                return self.drain_leased_runtime_projection(&leased_agent.id, &run, false);
+            }
+            return Ok(None);
+        }
+        // Home-origin prompts have their own authoritative drain loop. Let that
+        // request/response path consume output and completion records so the
+        // best-effort relay event pump cannot race it and mark records projected
+        // before the home kernel has actually received them.
+        if leased_agent.active_home_prompt_id.is_some()
+            || self
+                .app
+                .pending_leased_deliveries
+                .contains_key(&leased_agent.id)
+        {
+            return Ok(None);
+        }
+        let Some(provider_run) = self
+            .app
+            .providers
+            .get_run_for_agent(
+                &leased_agent.backing_session_id,
+                &leased_agent.backing_agent_id,
+            )
+            .or_else(|| {
+                self.app.providers.get_latest_run_for_agent(
+                    &leased_agent.backing_session_id,
+                    &leased_agent.backing_agent_id,
+                )
+            })
+        else {
+            return Ok(None);
+        };
+        let provider_run_id = provider_run.id().to_string();
+        // Managed runs that answered a home-origin prompt stay on the home's authoritative
+        // drain loop (including while a held background task waits for the provider's follow-up
+        // turn). Do not let the best-effort relay event pump consume output or notification-end
+        // records ahead of it.
+        if provider_run.client_interface().is_chariox()
+            && leased_agent
+                .replayable_completion
+                .as_ref()
+                .is_some_and(|replay| {
+                    replay.provider_run_id == provider_run_id && replay.home_prompt_id.is_some()
+                })
+        {
+            return Ok(None);
+        }
+        let _ = provider_output::ProviderOutputPump::new(self.app).pump_provider_output(
+            provider_output::ProviderOutputPumpRequest {
+                session_id: &leased_agent.backing_session_id,
+                provider_run_id: &provider_run_id,
+                recipient_attachment_ids: vec![leased_agent.backing_attachment_id.clone()],
+                initial_liveness_already_checked: false,
+            },
+        )?;
+        let _ = self.recover_idle_leased_prompt_queue(&leased_agent.id)?;
+        self.drain_leased_runtime_projection(&leased_agent.id, &provider_run_id, false)
     }
 
     pub fn recover_idle_leased_prompt_queue(
@@ -1608,7 +1824,56 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .app
             .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
             .is_some();
-        for chunk in output_chunks {
+        let store = self.app.operational_history_store();
+        let lease = &remote.execution_lease_id;
+        if !output_chunks.is_empty()
+            && !self
+                .app
+                .home_projection_output
+                .get(agent_id)
+                .is_some_and(|last| {
+                    last.run == projected_provider_run_id
+                        && last.sequence == projection_sequence
+                        && (projection_sequence.is_some() || last.unnumbered == output_chunks)
+                })
+        {
+            let number = projection_sequence.map_or_else(
+                || format!("push-{}", store.reserve_sequence()),
+                |n| n.to_string(),
+            );
+            let key = format!(
+                "leased:{:?}",
+                (
+                    session_id,
+                    agent_id,
+                    lease,
+                    &projected_provider_run_id,
+                    number
+                )
+            );
+            self.app.home_projection_output.insert(
+                agent_id.to_owned(),
+                super::projection_delivery::HomeOutput {
+                    run: projected_provider_run_id.clone(),
+                    sequence: projection_sequence,
+                    unnumbered: if projection_sequence.is_none() {
+                        output_chunks.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    key,
+                    published: 0,
+                },
+            );
+        }
+        let fanout = crate::app::provider_output_fanout::ProviderOutputFanout::new(self.app);
+        for (index, chunk) in output_chunks.iter().enumerate() {
+            let progress = &self.app.home_projection_output[agent_id];
+            if index < progress.published {
+                continue;
+            }
+            let event_id = format!("{}:{index}", progress.key);
+
             if home_turn_open {
                 match chunk.kind {
                     crate::terminal::TerminalOutputKind::ProviderTool => {
@@ -1629,15 +1894,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     _ => {}
                 }
             }
-            self.app.fan_out_output_for_agent(
+            fanout.fan_out_projection(
                 session_id,
                 &projected_provider_run_id,
-                Some(agent_id),
-                chunk.kind.clone(),
-                chunk.merge_key.clone(),
+                agent_id,
+                chunk,
                 recipient_attachment_ids.clone(),
-                &chunk.bytes,
-            );
+                &event_id,
+            )?;
+            self.app
+                .home_projection_output
+                .get_mut(agent_id)
+                .expect("current delivery")
+                .published = index + 1;
+        }
+        if !output_chunks.is_empty() || !completions.is_empty() {
+            store.flush_leased_answer()?;
+        }
+        if projection_sequence.is_none() && !output_chunks.is_empty() {
+            self.app.home_projection_output.remove(agent_id);
         }
         for notice in notices {
             self.app.record_notice_for_agent_with_kind(
@@ -3561,6 +3836,55 @@ mod explicit_completion_tests {
         );
     }
 
+    #[test]
+    fn row2840_following_a_successor_replays_the_same_unacknowledged_answer() {
+        let (mut app, leased) = super::history_tests::worker_lease();
+        let create = |id| {
+            provider_run(
+                id,
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                "managed-dev-stub",
+                "managed-dev-stub",
+                ProviderClientInterface::Chariox,
+            )
+        };
+        let mut first = create("first");
+        first.mark_ended();
+        app.providers_mut().insert_run_for_test(first);
+        let mut next = create("run");
+        next.mark_running();
+        app.providers_mut().insert_run_for_test(next);
+        app.leased_agents
+            .get_mut(&leased.id)
+            .unwrap()
+            .active_home_prompt_id = Some("home-a".into());
+        super::history_tests::store_answer(&app, &leased, "saved by successor");
+        let drain = |app: &mut crate::app::DaemonApp, run: &str| {
+            RemoteLeaseRuntime::new(app)
+                .drain_acknowledged_leased_runtime_projection(&leased.id, run, false, false, 0)
+                .unwrap()
+        };
+        let initial = drain(&mut app, "first").unwrap();
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            output_chunks,
+            ..
+        } = &initial.event;
+        assert_eq!(provider_run_id, "run");
+        assert_eq!(output_chunks.len(), 1);
+        assert_eq!(output_chunks[0].bytes, b"saved by successor");
+        for requested in ["run", "first"] {
+            let replay = drain(&mut app, requested).expect("unacknowledged successor answer");
+            assert_eq!(replay.sequence, initial.sequence);
+            assert_eq!(
+                serde_json::to_value(replay.event).unwrap(),
+                serde_json::to_value(&initial.event).unwrap()
+            );
+        }
+        assert!(drain(&mut app, "unrelated").is_none());
+    }
+
     /// Two agents of one Room work here. A notice about one of them, such as its new model, belongs
     /// into its own transcript only; one that names no agent reaches both, as before.
     #[test]
@@ -3645,6 +3969,237 @@ mod explicit_completion_tests {
                 crate::history::RuntimeNoticeKind::Error,
             )]
         );
+    }
+
+    fn install_pump_run(app: &mut crate::app::DaemonApp, leased: &LeasedAgent, id: &str) -> String {
+        let mut run = provider_run(
+            id,
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            ProviderClientInterface::Chariox,
+        );
+        run.mark_ended();
+        app.providers_mut().insert_run_for_test(run);
+        let cursor = format!(
+            "{}:{}:{id}",
+            leased.backing_session_id, leased.backing_agent_id
+        );
+        app.operational_history_store()
+            .load_leased_projection_cursor(&cursor)
+            .unwrap();
+        let message = format!(
+            "{}{id}",
+            crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX
+        );
+        app.terminal.record_assistant_message_completion(
+            &leased.backing_session_id,
+            id,
+            Some(&leased.backing_agent_id),
+            vec![leased.backing_attachment_id.clone()],
+            &message,
+            crate::session::unix_epoch_ms(),
+        );
+        cursor
+    }
+
+    #[test]
+    fn row2840_pump_saves_answer_before_marking_notification() {
+        let (mut app, leased) = super::history_tests::worker_lease();
+        install_pump_run(&mut app, &leased, "run");
+        super::history_tests::store_answer(&app, &leased, "answer");
+        let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+        disk.execute_batch(
+            "CREATE TRIGGER reject_progress BEFORE INSERT ON leased_projection_cursors
+            BEGIN SELECT RAISE(ABORT, 'no room for progress'); END;",
+        )
+        .unwrap();
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        assert!(runtime.pump_leased_runtime_projections().is_err());
+        assert!(runtime
+            .app
+            .leased_agents
+            .get(&leased.id)
+            .unwrap()
+            .projected_completion_keys
+            .is_empty());
+        disk.execute_batch("DROP TRIGGER reject_progress").unwrap();
+        for expected in [1, 0] {
+            let mut answers = 0;
+            let mut ends = 0;
+            for (_, event) in runtime.pump_leased_runtime_projections().unwrap() {
+                let RelayPeerEvent::LeasedRuntimeProjection {
+                    output_chunks,
+                    completions,
+                    ..
+                } = event;
+                answers += output_chunks
+                    .iter()
+                    .filter(|c| c.bytes == b"answer")
+                    .count();
+                ends += completions
+                    .iter()
+                    .filter(|c| c.is_notification_end())
+                    .count();
+            }
+            assert_eq!((answers, ends), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn row2840_a_second_broken_cursor_cannot_discard_the_first_agents_event() {
+        let (mut app, _) = super::history_tests::worker_lease();
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let lease = runtime
+            .create_execution_lease("home", "session", "other", false, "user")
+            .unwrap();
+        runtime
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let agents = app.leased_agents.values().cloned().collect::<Vec<_>>();
+        install_pump_run(&mut app, &agents[0], "first");
+        let bad = install_pump_run(&mut app, &agents[1], "second");
+        let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+        disk.execute(
+            "INSERT OR REPLACE INTO leased_projection_cursors VALUES (?1,'broken')",
+            [&bad],
+        )
+        .unwrap();
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        for expected in [vec!["first"], vec!["second"], vec![]] {
+            let mut runs = Vec::new();
+            for (_, event) in runtime.pump_leased_runtime_projections().unwrap() {
+                let RelayPeerEvent::LeasedRuntimeProjection {
+                    provider_run_id,
+                    completions,
+                    ..
+                } = event;
+                for _ in completions.iter().filter(|c| c.is_notification_end()) {
+                    runs.push(provider_run_id.clone());
+                }
+            }
+            assert_eq!(runs, expected);
+            if expected == ["first"] {
+                disk.execute(
+                    "DELETE FROM leased_projection_cursors WHERE projection_id = ?1",
+                    [&bad],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn row2840_numbered_retry_cannot_relabel_another_runs_inputs() {
+        let (mut app, leased) = super::history_tests::worker_lease();
+        let bad = install_pump_run(&mut app, &leased, "first");
+        let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+        disk.execute(
+            "INSERT OR REPLACE INTO leased_projection_cursors VALUES (?1,'broken')",
+            [&bad],
+        )
+        .unwrap();
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let mut drain = |run: &str| {
+            runtime.drain_acknowledged_leased_runtime_projection(&leased.id, run, false, false, 0)
+        };
+        assert!(drain("first").is_err());
+        disk.execute(
+            "DELETE FROM leased_projection_cursors WHERE projection_id = ?1",
+            [&bad],
+        )
+        .unwrap();
+        assert!(drain("second").unwrap().is_none());
+        let sent = drain("first").unwrap().unwrap();
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            completions,
+            ..
+        } = sent.event;
+        assert_eq!(provider_run_id, "first");
+        assert_eq!(
+            completions
+                .iter()
+                .filter(|c| c.is_notification_end())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn row2840_the_unsolicited_pump_retries_its_own_broken_cursor() {
+        let (mut app, leased) = super::history_tests::worker_lease();
+        let mut run = provider_run(
+            "pump-run",
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            ProviderClientInterface::Chariox,
+        );
+        run.mark_ended();
+        app.providers_mut().insert_run_for_test(run);
+        let id = format!(
+            "{}:{}:pump-run",
+            leased.backing_session_id, leased.backing_agent_id
+        );
+        let store = app.operational_history_store();
+        store.load_leased_projection_cursor(&id).unwrap();
+        let disk = rusqlite::Connection::open(store.path()).unwrap();
+        disk.execute(
+            "INSERT OR REPLACE INTO leased_projection_cursors VALUES (?1,'broken')",
+            [&id],
+        )
+        .unwrap();
+        let message = format!(
+            "{}pump",
+            crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX
+        );
+        app.terminal.record_assistant_message_completion(
+            &leased.backing_session_id,
+            "pump-run",
+            Some(&leased.backing_agent_id),
+            vec![leased.backing_attachment_id.clone()],
+            &message,
+            crate::session::unix_epoch_ms(),
+        );
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let error = runtime.pump_leased_runtime_projections().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("decode leased projection cursor"),
+            "{error}"
+        );
+        disk.execute(
+            "DELETE FROM leased_projection_cursors WHERE projection_id = ?1",
+            [&id],
+        )
+        .unwrap();
+        for expected in [1, 0] {
+            let sent = runtime.pump_leased_runtime_projections().unwrap();
+            let copies = sent
+                .into_iter()
+                .flat_map(|(_, event)| {
+                    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
+                    completions
+                })
+                .filter(|end| end.message_id == message)
+                .count();
+            assert_eq!(copies, expected);
+        }
     }
 
     #[test]

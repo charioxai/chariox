@@ -29,7 +29,7 @@ impl RemoteLeaseRuntime<'_> {
                         || turn.admitted_provider_run_id == provider_run_id
                 })
                 .ok_or_else(|| unavailable("leased agent is not present"))?;
-            self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
+            self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged)?;
             let settled_turn = report::latest(
                 &self.app.operational_history,
                 &turn.binding.backing_session_id,
@@ -88,7 +88,7 @@ impl RemoteLeaseRuntime<'_> {
             .backing_prompt_id
             .as_deref()
             .ok_or_else(|| unavailable("receipt has no backing prompt"))?;
-        self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
+        self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged)?;
         let turn = report::latest(
             &self.app.operational_history,
             &leased.backing_session_id,

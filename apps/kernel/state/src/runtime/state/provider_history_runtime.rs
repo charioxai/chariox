@@ -6,10 +6,15 @@ use tokio::task::JoinHandle;
 
 type PreparedHistory = Vec<super::prompt_transcript_owned_state::PreparedHistoryEntry>;
 type HistoryJob = JoinHandle<Result<(), DaemonError>>;
+struct RefusedBatch {
+    batch: super::prompt_transcript_owned_state::TranscriptBatch,
+    leased: bool,
+}
+
 #[derive(Clone, Default)]
 struct HistoryRun {
     tail: Arc<tokio::sync::Mutex<Option<HistoryJob>>>,
-    refused: Arc<StdMutex<Option<super::prompt_transcript_owned_state::TranscriptBatch>>>,
+    refused: Arc<StdMutex<Option<RefusedBatch>>>,
 }
 
 impl HistoryRun {
@@ -20,26 +25,49 @@ impl HistoryRun {
             .is_some()
     }
 
+    fn has_leased_refusal(&self) -> bool {
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|refused| refused.leased)
+    }
+
     // Only the ordered writer or a flush holding the run gate calls this.
     // Retry just the refused transaction, with the original protected rows.
     fn write(
         &self,
         owned: &KernelRuntimeOwnedState,
         entries: PreparedHistory,
+        leased: bool,
     ) -> Result<(), DaemonError> {
-        let mut batch = self
+        let (mut batch, prev_leased) = self
             .refused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .unwrap_or_default();
+            .map_or_else(
+                || {
+                    (
+                        super::prompt_transcript_owned_state::TranscriptBatch::default(),
+                        false,
+                    )
+                },
+                |refused| (refused.batch, refused.leased),
+            );
+        let retain_leased = leased || prev_leased;
         owned.prepare_transcript_batch(&mut batch, entries);
-        let result = owned.write_transcript_batch(&mut batch, true);
-        if matches!(result, Err(DaemonError::StorageFull { .. })) {
+        let result = owned.write_transcript_batch(&mut batch, true, retain_leased);
+        if matches!(result, Err(DaemonError::StorageFull { .. }))
+            || (result.is_err() && retain_leased && !batch.events.is_empty())
+        {
             *self
                 .refused
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RefusedBatch {
+                batch,
+                leased: retain_leased,
+            });
         }
         result
     }
@@ -264,14 +292,21 @@ impl ProviderHistoryAppends {
                     probe.released_signal.notify_one();
                 }
             }
-            let current = tokio::task::spawn_blocking(move || run.write(&owned, entries))
-                .await
-                .map_err(|e| history_task_error(e.to_string()));
+            let leased = entries
+                .first()
+                .and_then(|item| item.context.provider_run_id.as_deref())
+                .is_some_and(|run_id| owned.provider_run_projection.is_leased_provider_run(run_id));
+            let run_for_write = run.clone();
+            let current =
+                tokio::task::spawn_blocking(move || run_for_write.write(&owned, entries, leased))
+                    .await
+                    .map_err(|e| history_task_error(e.to_string()));
             drop(permit);
             current??;
             // A successful successor included its predecessor's refused rows.
             match previous_error {
                 None | Some(DaemonError::StorageFull { .. }) => Ok(()),
+                Some(_) if leased && !run.has_refusal() => Ok(()),
                 Some(error) => Err(error),
             }
         });
@@ -312,7 +347,9 @@ impl ProviderHistoryAppends {
             .refused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        refused.as_ref().map(|batch| inspect(&batch.events))
+        refused
+            .as_ref()
+            .map(|refused| inspect(&refused.batch.events))
     }
 
     pub(super) fn refused_prompt_id(&self, run_id: &str) -> Option<String> {
@@ -360,12 +397,13 @@ impl ProviderHistoryAppends {
             // A producer cannot overtake this barrier while its tail is awaited.
             let mut tail = gate.tail.lock().await;
             // Only the provider pump retries a refused transaction. A reader
-            // fences earlier appends, then reads the committed prefix.
+            // fences earlier appends, then reads the committed prefix (except
+            // for leased runs, where refused output must stay an error until saved).
             if let Some(owned) = owned.filter(|_| tail.is_none() && gate.has_refusal()) {
                 let owned = owned.clone();
                 let run = gate.clone();
                 *tail = Some(tokio::task::spawn_blocking(move || {
-                    run.write(&owned, Vec::new())
+                    run.write(&owned, Vec::new(), false)
                 }));
             }
             if let Some(job) = tail.as_mut() {
@@ -375,9 +413,13 @@ impl ProviderHistoryAppends {
                 tail.take();
                 match result {
                     Err(DaemonError::StorageFull { .. })
-                        if owned.is_none() && gate.has_refusal() => {}
+                        if owned.is_none() && gate.has_refusal() && !gate.has_leased_refusal() => {}
                     other => other?,
                 }
+            } else if owned.is_none() && gate.has_leased_refusal() {
+                return Err(history_task_error(
+                    "Could not save leased worker output. Check disk space before retrying.".into(),
+                ));
             }
         }
         Ok(())
@@ -399,6 +441,10 @@ impl ProviderHistoryAppends {
                 if let Err(e) = result {
                     first_error.get_or_insert(e);
                 }
+            } else if gate.has_leased_refusal() {
+                first_error.get_or_insert(history_task_error(
+                    "Could not save leased worker output. Check disk space before retrying.".into(),
+                ));
             } else if gate.has_refusal() {
                 first_error.get_or_insert(DaemonError::StorageFull { volume: None });
             }
@@ -533,6 +579,46 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn row2840_a_second_release_still_sees_the_refused_history_write() {
+        let appends = ProviderHistoryAppends::default();
+        let mut lease = appends.reserve("run").await.unwrap();
+        *lease
+            .run
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RefusedBatch {
+            batch: super::super::prompt_transcript_owned_state::TranscriptBatch::default(),
+            leased: true,
+        });
+        *lease.tail = Some(tokio::spawn(async {
+            Err(DaemonError::StorageFull { volume: None })
+        }));
+        drop(lease);
+        // Leased refusals must fail on both session-flush (owned = None) and flush_all,
+        // even after the first job is awaited, until the refused batch is actually saved.
+        assert!(appends.flush_run("run", None).await.is_err());
+        assert!(appends.flush_all().await.is_err());
+        assert!(appends.flush_run("run", None).await.is_err());
+
+        // Non-leased StorageFull refusals keep #4765's reader-friendly session-flush behavior.
+        let mut local = appends.reserve("local-run").await.unwrap();
+        *local
+            .run
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RefusedBatch {
+            batch: super::super::prompt_transcript_owned_state::TranscriptBatch::default(),
+            leased: false,
+        });
+        *local.tail = Some(tokio::spawn(async {
+            Err(DaemonError::StorageFull { volume: None })
+        }));
+        drop(local);
+        assert!(appends.flush_run("local-run", None).await.is_ok());
+        assert!(appends.flush_all().await.is_err());
+    }
 
     #[tokio::test]
     async fn cancelled_history_flush_preserves_the_ordered_tail() {

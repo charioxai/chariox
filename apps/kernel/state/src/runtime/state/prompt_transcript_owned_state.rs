@@ -1372,7 +1372,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<Vec<u64>, DaemonError> {
         let mut batch = TranscriptBatch::default();
         self.prepare_transcript_batch(&mut batch, prepared);
-        self.write_transcript_batch(&mut batch, false)?;
+        self.write_transcript_batch(&mut batch, false, false)?;
         Ok(batch.events.iter().map(|event| event.sequence).collect())
     }
 
@@ -1409,6 +1409,7 @@ impl KernelRuntimeOwnedState {
         &self,
         batch: &mut TranscriptBatch,
         retry_on_full: bool,
+        retain_any_error: bool,
     ) -> Result<(), DaemonError> {
         let events = &batch.events;
         if events.is_empty() {
@@ -1419,7 +1420,9 @@ impl KernelRuntimeOwnedState {
             if let Err(error) = self.operational_history_store.append_many(events) {
                 // Refused provider output keeps its protected rows for the next flush.
                 // Other failures must remain visible even if a reader drains the job.
-                if retry_on_full && matches!(error, DaemonError::StorageFull { .. }) {
+                if retain_any_error
+                    || (retry_on_full && matches!(error, DaemonError::StorageFull { .. }))
+                {
                     return Err(error);
                 }
                 for event in events {
