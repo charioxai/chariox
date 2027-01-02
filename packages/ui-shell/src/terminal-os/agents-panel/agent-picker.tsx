@@ -12,8 +12,10 @@ import { useAppAgentPermissions } from "../data/use-app-agent-permissions.js"
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
 import { DelayedLoadingMark } from "../programs/files/delayed-loading-mark.js"
-import type { AppKnownAgent, AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
+import type { AppKnownAgent, AppPickedAgent, AppRecipient } from "../programs/app-view-chrome-bridge.js"
 import { useStore } from "../use-store.js"
+import { useRecipientAnchor } from "./recipient-anchor.js"
+import { NotificationRecipients } from "./notification-recipients.js"
 import { AgentsPanel, type AgentsPanelPlace } from "./agents-panel.js"
 
 export const agentPickerStyles = `
@@ -66,14 +68,15 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   /** The agent the App already knows: returned directly if already permitted, otherwise the list opens for a real pick. */
   readonly known?: AppKnownAgent | undefined
   /** The person's choice, or null when they closed the list. */
-  readonly done: (agent: AppPickedAgent | null) => void
+  readonly done: (agent: AppRecipient | null) => void
 }) {
   useHeadStyle("agent-picker", agentPickerStyles)
   const dialog = useRef<HTMLDivElement>(null)
+  useRecipientAnchor(dialog, known?.anchor)
   const everyone = usePersonAgents(navigator)
   const assistantsState = useStore(navigator.assistants)
   const kernels = useStore(navigator.kernels)
-  const own = useMemo(() => (id: KernelId) => id === kernelId || !kernels.byId[id]?.shared, [kernels, kernelId])
+  const own = useMemo(() => (id: KernelId) => id === kernelId || (!known?.includeWorkflows && !kernels.byId[id]?.shared), [kernels, kernelId, known?.includeWorkflows])
   const agents = useMemo(() => everyone && agentsForPick(everyone, own), [everyone, own])
   const assistants = useMemo(
     () => personAssistantRows(assistantsState, kernels).filter(row => own(row.kernel_id) && row.agent_id && row.session_id),
@@ -95,7 +98,7 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   const pickedAgent = (row: PersonAgents["rows"][number]): AppPickedAgent => ({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })
   const pickedAssistant = (row: (typeof assistants)[number]): AppPickedAgent => ({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "", ...machineOf(row) })
   // If the App asked about an agent the person already allowed, return it directly; otherwise show the list so picking is the permission.
-  const [looking, setLooking] = useState(known !== undefined)
+  const [looking, setLooking] = useState(Boolean(known?.id))
   useEffect(() => {
     if (!looking || !known || !agents || !allowed) return
     const isIt = (row: { readonly agent_id?: string | null | undefined; readonly kernel_id: KernelId }) => row.agent_id === known.id && row.kernel_id === (known.machineId ?? kernelId)
@@ -155,11 +158,14 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   }, [])
   return (
     <>
-      <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
-      <div ref={dialog} className="agents-panel agent-picker" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
+      <div className="agent-picker-scrim" data-field-picker={known?.anchor ? "" : undefined} data-agent-picker-scrim onClick={() => done(null)} />
+      <div ref={dialog} className={known?.anchor ? "recipient-menu" : "agents-panel agent-picker"} role="dialog" aria-modal="true" tabIndex={-1} aria-label={known?.includeWorkflows ? `Choose a recipient for ${appName}` : `Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
         {save.state === "failed" ? <p role="alert" className="agent-picker-error">Your choice couldn’t be saved. Try again.</p> : null}
         {save.state === "apart" ? <p role="alert" className="agent-picker-error">{`${appName}’s machine isn’t connected to your account, so it can’t reach ${save.machine}. Connect it first, or choose an agent on its own machine.`}</p> : null}
-        {agents === null || looking ? <DelayedLoadingMark /> : (
+        {agents === null || looking ? <DelayedLoadingMark /> : known?.includeWorkflows ? (
+          <NotificationRecipients navigator={navigator} kernelId={kernelId} done={done}
+            agents={agents.rows.map(pickedAgent)} assistants={assistants.map(pickedAssistant)} />
+        ) : (
           <AgentsPanel navigator={navigator} agents={agents} assistants={assistants} place={place}
             choices={choices} change={setChoices} search={search} onSearch={setSearch}
             collapsedStatuses={collapsed} onToggleStatus={status => setCollapsed(current => current.includes(status) ? current.filter(entry => entry !== status) : [...current, status])}

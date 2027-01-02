@@ -2,6 +2,8 @@ export interface AppError { code: string; message: string; retryable: boolean | 
 export interface InvocationContext {
   deadlineMs: bigint; installationId: string | null; roomId: string | null;
   operationId: string | null; agentId: string | null; taskId: string | null; turnId: string | null;
+  /** True only when the kernel identifies the agent as acting for the owner on this call. */
+  forOwner: boolean;
   actor: { kind: 'human' | 'agent' | 'background'; id: string } | null;
 }
 export interface Receipt { receiptId: string; state: string }

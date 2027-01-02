@@ -2402,3 +2402,58 @@ export default {
     let _ = peer_task.join().await;
     let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_scope_comes_from_the_call_context_not_tool_input() {
+    let guest = r#"
+export default {
+  tools: {
+    who: async (_input, ctx) => ({ id: ctx.actor.id, owner: ctx.forOwner }),
+  },
+};
+"#;
+    let app = InstalledNodeApp::new(
+        "com.example.callers",
+        BROKER_CONTRACT_1_0,
+        guest,
+        json!({"tools": [{"name": "who", "inputSchema": {"type": "object", "properties": {"forOwner":{"type":"boolean"}}, "additionalProperties": false}}]}),
+        vec![],
+        false,
+    );
+    let prepared = app.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, broker.wait_ready())
+        .await
+        .unwrap();
+    for owner in [true, false] {
+        let mut context = json!({"actor": {"kind":"agent","id":"birch"}, "agent_id":"birch"});
+        if owner {
+            context["for_owner"] = json!(true);
+        }
+        let outcome = peer_call(
+            &peer,
+            "tools.invoke",
+            json!({"name":"who","input":{"forOwner":!owner}}),
+            Some(context),
+            timeout,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Outcome::Success(ref s) if s.result == json!({"id":"birch","owner":owner})),
+            "{outcome:?}"
+        );
+    }
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}

@@ -146,6 +146,14 @@ impl KernelRuntimeState {
                     }
                 }
             };
+            // A filter-only edit can keep the existing recipient without binding it again.
+            // Check before the App can write, including when the input omits the target.
+            if !by_person && name == "update_subscription_for_others" {
+                let caller = json!({"kind":"agent","id":agent_id});
+                crate::runtime::app_host_broker::refuse_for_a_guest(self, &[caller])
+                    .await
+                    .map_err(|error| failure(&error.code, error.message))?;
+            }
             return Ok(Door::Open(Admitted {
                 input: call.input,
                 by_person,
@@ -310,11 +318,8 @@ impl KernelRuntimeState {
     ) -> Result<(), ViewError> {
         let waits =
             crate::runtime::action_facts::waits_while_locked(&context.facts.action_facts(name));
-        if !(waits || self.input_names_an_agent(input)) {
-            return Ok(());
-        }
         tokio::select! {
-            held = self.hold_until_unlocked(agent.session_id(), agent.id()) => held
+            held = self.hold_app_action_until_unlocked(agent.session_id(), agent.id(), name, input, waits) => held
                 .map_err(|error| failure("phone_locked", error.to_string())),
             never = self.keep_bound_view_leased(context) => match never {},
         }

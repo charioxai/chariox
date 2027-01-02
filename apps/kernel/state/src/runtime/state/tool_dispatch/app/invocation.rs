@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::runtime::app_call_errors;
-use chariox_app_runtime::app_catalog::{Actor, CallerContext};
+use chariox_app_runtime::app_catalog::CallerContext;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
@@ -132,6 +132,17 @@ impl KernelRuntimeState {
                 .approved_operations()
                 .approve(&operation_id)
         });
+        let _recipient = lease
+            .catalog()
+            .app_catalog()
+            .tool(&tool.tool_name)
+            .and_then(|entry| {
+                self.app_control().approved_operations().recipient(
+                    &operation_id,
+                    &entry.local_name,
+                    &input,
+                )
+            });
         let response = tokio::task::spawn_blocking(move || {
             // The blocking closure retains admission even if the awaiting MCP
             // connection closes. No guard is held while awaiting App execution.
@@ -141,6 +152,7 @@ impl KernelRuntimeState {
             // `session_store` -> `agent_store` across the kernel).
             let assistant_allowed =
                 remote.is_none() && state.assistant_can_use_installed_app(&expected, &tool.name);
+            let actor = state.app_agent_actor(expected.id());
             let agents = state.owned.agent_store.read();
             let current = agents.get_agent(expected.id())?;
             if current.archived() {
@@ -156,7 +168,7 @@ impl KernelRuntimeState {
                 assistant_allowed,
             )?;
             let caller = CallerContext {
-                actor: Actor::Agent(current.id().into()),
+                actor,
                 room_id: Some(current.session_id().into()),
                 operation_id,
                 task_id: None,

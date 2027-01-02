@@ -991,6 +991,7 @@ function mapTarget(t) {
     event: String(t.event),
     kind: String(t.kind),
     agentId: t.agentId == null ? null : String(t.agentId),
+    ...(t.agentLabel ? { agentLabel: String(t.agentLabel) } : {}),
     state: String(t.state),
   };
 }
@@ -2240,6 +2241,7 @@ function buildInvocationContext(deadlineMs, rawContext, signal) {
     taskId: typeof ctx.task_id === 'string' ? ctx.task_id : null,
     turnId: typeof ctx.turn_id === 'string' ? ctx.turn_id : null,
     actor,
+    forOwner: actor?.kind === 'agent' && ctx.for_owner === true,
     signal,
     fetch: brokeredFetch,
     subscribe: (name) => events.subscribe(name),

@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { bootstrap } from '../bootstrap.mjs';
+import { validateReservedCall } from '../call-bridge.mjs';
 
 function createFakeClock({ earlyMs = 0 } = {}) {
   let nowMs = 0;
@@ -825,4 +826,21 @@ test('row 2254: content-ready stays bounded when a page stays aria-busy forever'
   assert.equal(posted.length, 1);
   assert.equal(posted[0].msg?.type, 'chariox.app-view.content-ready');
   assert.ok(posted[0].at >= 5000 && posted[0].at <= 6000, `expected bounded deadline around 5.5s, got ${posted[0].at}ms`);
+});
+
+test('the notification picker carries an optional workflow choice and only the known agent', () => {
+  const request = input => validateReservedCall('chariox.ui.pickAgent', input).input;
+  assert.deepEqual(request({ includeWorkflows: true, extra: 'ignored' }), { includeWorkflows: true });
+  assert.deepEqual(request({ id: 'planner', includeWorkflows: true }), { id: 'planner', includeWorkflows: true });
+  assert.deepEqual(request({ includeWorkflows: false }), {});
+  assert.throws(() => request({ includeWorkflows: 'yes' }), { code: 'INVALID_AGENT_PICK' });
+});
+
+test('notification picker forwards only bounded field coordinates', () => {
+  const request = anchor => validateReservedCall('chariox.ui.pickAgent', { includeWorkflows: true, anchor }).input;
+  const anchor = { left: 0.3, right: 0.7, top: 0.1, bottom: 0.2 };
+  assert.deepEqual(request({ ...anchor, unknown: 1 }), { includeWorkflows: true, anchor });
+  for (const bad of [null, {}, { ...anchor, left: -1 }, { ...anchor, bottom: 1.1 }, { ...anchor, top: 0.8 }]) {
+    assert.throws(() => request(bad), { code: 'INVALID_AGENT_PICK' });
+  }
 });

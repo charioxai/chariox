@@ -1356,3 +1356,29 @@ async fn a_conflicting_tail_does_not_prevent_admission_of_the_leading_phone_mess
     r.remote_batch_for_test(&lead, &mut batch);
     assert!(batch.is_empty());
 }
+
+#[tokio::test]
+async fn named_notifications_to_workflows_wait_for_unlock_without_an_agent_id() {
+    let input = serde_json::json!({"target":{"kind":"workflow","sessionId":"garden","publicationRef":"check"}});
+    for action in [
+        "create_subscription_for_others",
+        "update_subscription_for_others",
+    ] {
+        let f = locked_with_spoken_turn();
+        let mut held = Box::pin(
+            f.runtime
+                .hold_app_action_until_unlocked(&f.room, &f.parent, action, &input, false),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut held)
+                .await
+                .is_err(),
+            "{action} ran while locked"
+        );
+        f.runtime.device_services().set_shell_lock_for_test(false);
+        tokio::time::timeout(Duration::from_secs(2), held)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

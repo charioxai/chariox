@@ -74,7 +74,7 @@ them the kernel has no event delivery and the steps below cannot work.
 
 | Setting | Meaning |
 |---|---|
-| `CHARIOX_AEDS_URL`, `CHARIOX_AEDS_TOKEN` | the event delivery endpoint and its token |
+| `CHARIOX_AEDS_URL` | the event delivery endpoint. The kernel signs the connection challenge with its relay identity. |
 | `CHARIOX_EVENT_ENVIRONMENT_ID` | names this kernel's deliveries; use a different value per kernel |
 | `CHARIOX_EVENT_REGISTRY_URL` | the generator registry |
 | `CHARIOX_AEGS_MANAGEMENT_TARGETS_JSON` or `_FILE` | the generator's management endpoint |
@@ -152,17 +152,19 @@ when step 2 has not been done.
 An agent makes its own subscription with the App's tools: `create_subscription`,
 `update_subscription`, `pause_subscription`, `resume_subscription`, `delete_subscription`,
 `list_subscriptions`, `list_deliveries`, `get_event_sources`. An agent subscribes itself without
-asking. To tell the person, another agent, a Room or a workflow it uses
-`create_subscription_for_others`, which asks the person first.
+asking. On the owner’s request it can use `create_subscription_for_others` or
+`update_subscription_for_others` for a named recipient. Only that recipient is covered.
+A guest’s message cannot supply the owner’s consent. On a locked phone a spoken
+request to set up those notifications waits for unlock.
 
 A workflow target needs an `event_based` publication on the workflow's entry endpoint
 (`/workflow trigger create <workflow-id> <endpoint-id> --kind event_based`); the subscription
 names the workflow's session, publication and optionally its queue, and the App has the kernel
 bind the automation.
 
-**One pull request, once.** `watch_pull_request` (and a subscription with `once`) ends after
-its first delivery or at its expiry, whichever comes first: 4 hours by default, at most 7
-days. `ci.finished` fires when the head commit has checks and none is pending, or after 15
+**Follow a pull request.** The author calls `watch_pull_request` explicitly. It listens
+until merge, close or an optional expiry. A subscription with `once` ends at its first
+delivery or expiry. `ci.finished` fires when the head commit has checks and none is pending, or after 15
 minutes with none. A merged pull request delivers `pull_request.merged` and not also
 `pull_request.closed`.
 

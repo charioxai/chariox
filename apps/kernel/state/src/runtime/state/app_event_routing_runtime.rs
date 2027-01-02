@@ -118,6 +118,22 @@ pub enum Acting {
 
 impl Acting {
     pub fn of(callers: &[Value], approved: &ApprovedOperations) -> Result<Self, RoutingError> {
+        Self::acting(callers, |operation| approved.covers(operation))
+    }
+
+    /// The caller can name precisely the recipient in the admitted action. A concurrent
+    /// request cannot borrow this decision, even if it came from the same agent.
+    pub fn for_recipient(
+        callers: &[Value],
+        approved: &ApprovedOperations,
+        target: &Value,
+    ) -> Result<Self, RoutingError> {
+        Self::acting(callers, |operation| {
+            approved.covers(operation) || approved.names(operation, target)
+        })
+    }
+
+    fn acting(callers: &[Value], covers: impl Fn(&str) -> bool) -> Result<Self, RoutingError> {
         // Per agent, whether each of its calls in progress was approved.
         let mut agents = std::collections::BTreeMap::new();
         let (mut person, mut background) = (false, false);
@@ -125,9 +141,7 @@ impl Acting {
             let id = actor["id"].as_str().filter(|id| !id.is_empty());
             match (actor["kind"].as_str(), id) {
                 (Some("agent"), Some(id)) => {
-                    let covered = actor["operation_id"]
-                        .as_str()
-                        .is_some_and(|operation| approved.covers(operation));
+                    let covered = actor["operation_id"].as_str().is_some_and(&covers);
                     *agents.entry(id.to_owned()).or_insert(true) &= covered;
                 }
                 (Some("human"), Some(_)) => person = true,
@@ -199,6 +213,7 @@ pub struct TargetView {
     pub event: String,
     pub kind: &'static str,
     pub agent_id: Option<String>,
+    pub agent_label: Option<String>,
     pub state: &'static str,
 }
 
@@ -632,6 +647,7 @@ impl KernelRuntimeState {
             automation_id: automation.automation_id.clone(),
             event: automation.event_name.clone(),
             kind: if agent { "agent" } else { "workflow" },
+            agent_label: None,
             agent_id: agent.then(|| automation.endpoint_id.clone()),
             state: match automation.status {
                 AppAutomationStatus::Active => "active",
@@ -651,13 +667,19 @@ impl KernelRuntimeState {
             .await?
             .iter()
             .filter(|automation| automation.status != AppAutomationStatus::Disabled)
-            .map(Self::target_view)
+            .map(|automation| {
+                let mut target = Self::target_view(automation);
+                target.agent_label = target
+                    .agent_id
+                    .as_deref()
+                    .map(|id| self.app_prompt_agent_label(id));
+                target
+            })
             .collect())
     }
 
-    /// Delivers one outgoing event to an agent. An agent binds only itself; a
-    /// person, or an agent whose call a person approved, may name any agent of
-    /// their Rooms.
+    /// An agent can bind itself. Naming another agent needs the owner's authority
+    /// or the exact recipient of an admitted notification on the owner's words.
     pub async fn app_routing_bind_agent(
         &self,
         scope: &RoutingScope,
@@ -746,13 +768,14 @@ impl KernelRuntimeState {
             automation_id,
             event,
             kind: "agent",
+            agent_label: None,
             agent_id: Some(agent_id),
             state: "active",
         })
     }
 
-    /// Delivers one outgoing event to a workflow. Only a person, or an agent
-    /// whose call a person approved, may choose a workflow.
+    /// A workflow needs the owner's authority or an admitted notification naming
+    /// that exact publication and queue on the owner's words.
     pub async fn app_routing_bind_workflow(
         &self,
         scope: &RoutingScope,

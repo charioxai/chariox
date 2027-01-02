@@ -550,6 +550,20 @@ async fn targets() {
     assert_eq!(workflow.kind, "workflow");
     let listed = state.app_routing_list_targets(&scope).await.unwrap();
     assert_eq!(listed.len(), 2);
+    let known = listed
+        .iter()
+        .find(|entry| entry.automation_id == bound.automation_id)
+        .unwrap();
+    assert_eq!(
+        known.agent_label,
+        Some(state.app_prompt_agent_label(&agent))
+    );
+    assert!(listed
+        .iter()
+        .find(|entry| entry.kind == "workflow")
+        .unwrap()
+        .agent_label
+        .is_none());
 
     // An agent ends only its own target; a person ends any.
     assert_eq!(
@@ -759,5 +773,73 @@ async fn approved_and_background() {
         .await
         .unwrap()
         .is_empty());
+    fixture.stop().await;
+}
+
+#[test]
+fn an_explicit_notification_names_one_recipient_for_one_call() {
+    on_runtime(named_recipient);
+}
+
+async fn named_recipient() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state();
+    let operations = state.app_control().approved_operations();
+    let recipient = fixture.agent.clone();
+    let (room, publication) = fixture.sessions[0].clone();
+    let caller = json!({"kind":"agent","id":"sender","operation_id":"op"});
+    let agent = json!({"kind":"agent","agentId":recipient,"displayName":"Garden"});
+    let flow = json!({"kind":"workflow","sessionId":room,"publicationRef":publication});
+    let resolve = |target: &Value| {
+        Acting::for_recipient(std::slice::from_ref(&caller), operations, target).unwrap()
+    };
+    let ordinary = Acting::Agent("sender".into());
+    let input = json!({"target":agent});
+    let _watch = operations.recipient("op", "watch_pull_request", &input);
+    assert_eq!(resolve(&agent), ordinary);
+    let held = operations.recipient("op", "create_subscription_for_others", &input);
+    assert!(!operations.covers("op"));
+    assert_eq!(resolve(&flow), ordinary);
+    assert_eq!(
+        resolve(&json!({"kind":"agent","agentId":"other"})),
+        ordinary
+    );
+    let concurrent = json!({"kind":"agent","id":"sender","operation_id":"other"});
+    assert_eq!(
+        Acting::for_recipient(&[caller.clone(), concurrent], operations, &agent).unwrap(),
+        ordinary
+    );
+    let bound = state
+        .app_routing_bind_agent(
+            &scope(5),
+            &resolve(&agent),
+            "changed".into(),
+            Some(recipient.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.agent_id.as_deref(), Some(recipient.as_str()));
+    drop(held);
+    assert_eq!(resolve(&agent), ordinary);
+    let _held = operations.recipient(
+        "op",
+        "update_subscription_for_others",
+        &json!({"target":flow}),
+    );
+    let mut other_queue = flow.clone();
+    other_queue["queueRef"] = json!("another");
+    assert_eq!(resolve(&other_queue), ordinary);
+    let bound = state
+        .app_routing_bind_workflow(
+            &scope(5),
+            &resolve(&flow),
+            "changed".into(),
+            room,
+            publication,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.kind, "workflow");
     fixture.stop().await;
 }

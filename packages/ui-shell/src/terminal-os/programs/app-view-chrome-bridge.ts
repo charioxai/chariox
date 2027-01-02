@@ -40,13 +40,29 @@ export interface AppPickedAgent {
   readonly machineName?: string
 }
 
-/** An agent the App knows already: the person is asked about it, without the list. */
-export type AppKnownAgent = Readonly<Pick<AppPickedAgent, "id" | "machineId">>
+export interface AppPickedWorkflow {
+  readonly kind: "workflow"
+  readonly sessionId: string
+  readonly publicationRef: string
+  readonly queueRef?: string
+  readonly name: string
+  readonly roomName: string
+}
+
+export type AppRecipient = AppPickedAgent | AppPickedWorkflow
+export interface AppKnownAgent {
+  readonly id?: string
+  readonly machineId?: string
+  readonly includeWorkflows?: boolean
+  readonly anchor?: Readonly<{ left: number; right: number; top: number; bottom: number }>
+}
 
 function knownAgent(input: unknown): AppKnownAgent | undefined {
-  const { id, machineId } = (input ?? {}) as { readonly id?: unknown; readonly machineId?: unknown }
-  if (typeof id !== "string" || !id) return undefined
-  return typeof machineId === "string" && machineId ? { id, machineId } : { id }
+  const { id, machineId, includeWorkflows } = (input ?? {}) as Record<string, unknown>
+  const anchor = (input as AppKnownAgent | undefined)?.anchor
+  const options = includeWorkflows === true ? { includeWorkflows: true, ...(anchor ? { anchor } : {}) } : undefined
+  if (typeof id !== "string" || !id) return options
+  return { ...options, id, ...(typeof machineId === "string" && machineId ? { machineId } : {}) }
 }
 
 export interface AppChromeBridgeCallbacks {
@@ -60,7 +76,7 @@ export interface AppChromeBridgeCallbacks {
   /** A file the person saves on click from an App view; unsolicited calls fail with an error and no card. */
   readonly onSaveFile?: (input: unknown) => unknown
   /** Lets the person choose one of their agents, or asks about the one the App knows; null when they closed it. */
-  readonly onPickAgent?: (known?: AppKnownAgent) => Promise<AppPickedAgent | null>
+  readonly onPickAgent?: (known?: AppKnownAgent) => Promise<AppRecipient | null>
   readonly onPrepareReady?: (input: unknown) => void | Promise<void>
   readonly onHandoffApplied?: (input: unknown) => void | Promise<void>
   readonly onDraftConflict?: (input: unknown) => void | Promise<void>

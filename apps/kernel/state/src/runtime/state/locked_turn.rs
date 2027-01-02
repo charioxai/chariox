@@ -244,6 +244,23 @@ impl super::KernelRuntimeState {
         }
     }
 
+    pub async fn hold_app_action_until_unlocked(
+        &self,
+        session: &str,
+        agent: &str,
+        name: &str,
+        input: &serde_json::Value,
+        waits: bool,
+    ) -> Result<(), DaemonError> {
+        if waits
+            || crate::runtime::app_approved_operations::schedules_for_others(name)
+            || self.input_names_an_agent(input)
+        {
+            self.hold_until_unlocked(session, agent).await?;
+        }
+        Ok(())
+    }
+
     /// An input that names an agent or an Assistant, at any depth.
     pub fn input_names_an_agent(&self, input: &serde_json::Value) -> bool {
         match input {

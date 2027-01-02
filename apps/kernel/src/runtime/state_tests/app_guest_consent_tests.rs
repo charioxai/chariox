@@ -326,3 +326,182 @@ async fn an_app_page_opens_a_link_for_the_owners_words_and_never_for_a_guests() 
     );
     assert!(!opened.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_retry_when_another_call_is_in_flight() {
+    use crate::runtime::app_event_routing_broker::recipient_actor;
+    crate::test_support::isolated_env_test!();
+    let ViewFixture {
+        state,
+        agent,
+        _cleanup,
+        ..
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    let operations = state.app_control().approved_operations();
+    let caller = json!({"kind":"agent","id":agent.id(),"operation_id":"send"});
+    let target = json!({"kind":"agent","agentId":"other"});
+    let _held = operations
+        .recipient(
+            "send",
+            "create_subscription_for_others",
+            &json!({"target":target}),
+        )
+        .unwrap();
+    let peer = json!({"kind":"agent","id":agent.id(),"operation_id":"reading"});
+    let error = recipient_actor(&state, &[caller.clone(), peer], &target)
+        .await
+        .unwrap_err();
+    assert_eq!(error.retryable, Some(true));
+    assert!(error.message.contains("one at a time"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_to_an_agent_require_owner_words() {
+    crate::test_support::isolated_env_test!();
+    check_notification(json!({"kind":"agent","agentId":"other"})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_to_a_workflow_require_owner_words() {
+    crate::test_support::isolated_env_test!();
+    check_notification(json!({"kind":"workflow","sessionId":"garden","publicationRef":"check"}))
+        .await;
+}
+
+async fn check_notification(target: Value) {
+    use crate::runtime::{app_event_routing_broker::recipient_actor, state::Acting};
+    let ViewFixture {
+        state,
+        agent,
+        _cleanup,
+        ..
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    let operations = state.app_control().approved_operations();
+    let caller = json!({"kind":"agent","id":agent.id(),"operation_id":"send"});
+    let one = std::slice::from_ref(&caller);
+    let _held = operations
+        .recipient(
+            "send",
+            "update_subscription_for_others",
+            &json!({"target":target}),
+        )
+        .unwrap();
+    assert_eq!(
+        recipient_actor(&state, one, &target).await.unwrap(),
+        Acting::Approved(agent.id().into())
+    );
+    a_guest_writes(&state, &agent);
+    let own = json!({"kind":"agent","agentId":agent.id()});
+    assert_eq!(
+        recipient_actor(&state, one, &own).await.unwrap(),
+        Acting::Agent(agent.id().into())
+    );
+    let err = recipient_actor(&state, one, &target).await.unwrap_err();
+    assert_eq!(err.message, REFUSAL);
+    assert_eq!(err.retryable, Some(false));
+    let _yes = operations.approve("send");
+    assert_eq!(
+        recipient_actor(&state, one, &target).await.unwrap(),
+        Acting::Approved(agent.id().into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_filter_edit_checks_the_guest_even_without_a_new_binding() {
+    crate::test_support::isolated_env_test!();
+    let ViewFixture {
+        state,
+        agent,
+        _cleanup,
+        ..
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    let (mut context, _) = state.held_app(&agent, "installed").await.unwrap().unwrap();
+    let update = "update_subscription_for_others";
+    let own = "update_subscription";
+    context.facts.groups = serde_json::from_value(json!([{
+        "id":"notify", "name":"Send notices", "does":"change", "actions":[update, own]
+    }]))
+    .unwrap();
+    let edit = json!({"id":"sub-release","filters":{"branches":["main"]}});
+    let admitted = state
+        .admit_unasked(&agent, &context, update, edit.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!admitted.by_person);
+    a_guest_writes(&state, &agent);
+    for input in [
+        edit.clone(),
+        json!({"id":"sub-release","events":["ci.finished"],"target":{"kind":"agent","agentId":"other"}}),
+    ] {
+        let Err(refusal) = state.admit_unasked(&agent, &context, update, input).await else {
+            panic!("a guest changed somebody else's filters before any bind");
+        };
+        assert_eq!(refusal.code, "APPROVAL_REQUIRED");
+        assert_eq!(refusal.message, REFUSAL);
+    }
+    assert!(state
+        .admit_unasked(&agent, &context, own, edit)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_worker_sees_owner_scope_only_before_the_guest_writes() {
+    crate::test_support::isolated_env_test!();
+    let ViewFixture {
+        state,
+        agent,
+        binding,
+        view,
+        observations,
+        _cleanup,
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    state
+        .app_control()
+        .lifecycle()
+        .start_active_blocking("alice", "installed", tokio::runtime::Handle::current())
+        .unwrap();
+    wait_worker(&state).await;
+    for guest in [false, true] {
+        if guest {
+            a_guest_writes(&state, &agent);
+        }
+        let mut tracked = state.app_control().views().track_call(&view, &view, None);
+        state
+            .invoke_user_app_view_call(
+                "alice",
+                &view,
+                &binding,
+                &tool_method(&state),
+                json!({"text":"test"}),
+                &mut tracked,
+                ViewCaller::Agent(&agent),
+            )
+            .await
+            .unwrap();
+    }
+    let requests: Vec<_> = observations
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o.tool_requests().unwrap())
+        .collect();
+    cleanup_worker(&state).await;
+    assert_eq!(requests.len(), 2);
+    for (request, for_owner) in requests.iter().zip([true, false]) {
+        let context = &request["context"];
+        assert_eq!(context["agent_id"], agent.id());
+        assert_eq!(context["actor"], json!({"kind":"agent","id":agent.id()}));
+        assert_eq!(context["room_id"], agent.session_id());
+        assert_eq!(
+            context.get("for_owner").and_then(Value::as_bool),
+            for_owner.then_some(true)
+        );
+    }
+}

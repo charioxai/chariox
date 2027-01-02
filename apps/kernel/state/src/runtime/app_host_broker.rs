@@ -125,7 +125,7 @@ pub(crate) fn caller_context_value(caller: &CallerContext) -> Value {
             "id": id,
             "operation_id": caller.operation_id,
         }),
-        Actor::Agent(id) => json!({
+        Actor::Agent(id) | Actor::AgentForOwner(id) => json!({
             "kind": "agent",
             "id": id,
             "operation_id": caller.operation_id,

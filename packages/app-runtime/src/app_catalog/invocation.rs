@@ -14,6 +14,9 @@ pub use owned::OwnedValidatedToolCall;
 pub enum Actor {
     Human(String),
     Agent(String),
+    /// The agent still signs its own work. Only the kernel may mark this call as the owner's.
+    #[serde(rename = "agent")]
+    AgentForOwner(String),
     Background(String),
 }
 
@@ -50,7 +53,10 @@ impl CallerContext {
 
     fn value(&self, installation: &str) -> Result<Value> {
         let actor_id = match &self.actor {
-            Actor::Human(id) | Actor::Agent(id) | Actor::Background(id) => id,
+            Actor::Human(id)
+            | Actor::Agent(id)
+            | Actor::AgentForOwner(id)
+            | Actor::Background(id) => id,
         };
         let ids = [
             Some(actor_id.as_str()),
@@ -67,7 +73,10 @@ impl CallerContext {
         if let Some(room) = &self.room_id {
             context["room_id"] = json!(room);
         }
-        if let Actor::Agent(id) = &self.actor {
+        if let Actor::Agent(id) | Actor::AgentForOwner(id) = &self.actor {
+            if matches!(self.actor, Actor::AgentForOwner(_)) {
+                context["for_owner"] = Value::Bool(true);
+            }
             context["agent_id"] = json!(id);
         }
         if let Some(id) = &self.task_id {
