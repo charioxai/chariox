@@ -599,6 +599,7 @@ export class DirectVideoCapture {
       this.installPending = false;
       const value = reply?.result?.value;
       if (!reply?.exceptionDetails && value?.ok === true) this.installed = true;
+      else this.declineReason = typeof value?.reason === 'string' ? value.reason : null;
       if (this.closed || !this.valid() || !this.installed) {
         await this.cleanup();
         return false;

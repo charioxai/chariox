@@ -274,6 +274,10 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions)return null;
  const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
  if(!codec)return null;
+ const taintKey=`${reference.document_id}:${reference.region_id}`;
+ const mstream=host.mirror.v2.regions.mirror?.service?.require?.(reference.mirror_subscription_id,scope,generation);
+ const attrSeq=mstream?.attrSequence?.get?.(reference.region_id)??0;
+ if(host.directVideoTainted?.get(taintKey)===attrSeq)return null;
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream,encoder=null;
  try{
@@ -325,6 +329,11 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
    onUnregister:s=>host.directVideoRegions.delete(s),
   });
   if(!await candidate.start()){
+   if(candidate.declineReason==='tainted_or_unreadable'){
+    host.directVideoTainted??=new Map();
+    if(host.directVideoTainted.size>=64)host.directVideoTainted.delete(host.directVideoTainted.keys().next().value);
+    host.directVideoTainted.set(taintKey,attrSeq);
+   }
    await candidate.close().catch(()=>{});
    await lease.close();
    return null;
