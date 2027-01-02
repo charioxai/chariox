@@ -16,6 +16,8 @@
 //! While the disk is full the writer keeps serving: reads never wait on it,
 //! and each write fails on its own. The writer logs the condition once and
 //! probes with backoff until a write commits again, then logs the recovery.
+pub mod startup;
+
 use super::*;
 use std::cell::{Cell, RefCell};
 

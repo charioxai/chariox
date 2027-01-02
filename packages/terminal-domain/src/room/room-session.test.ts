@@ -1167,7 +1167,7 @@ test("a Room closed while its attach is still on the way keeps cleanup access pa
   assert.ok(link.closed, "the lease is released once the attach has settled")
 })
 
-function embedded(protocol: number) {
+function embedded(protocol: number, schedule?: (run: () => void, delayMs: number) => () => void) {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol }
   const stateAt = (revision: number, status = "idle"): { SessionState: Record<string, unknown> } => {
@@ -1183,7 +1183,7 @@ function embedded(protocol: number) {
     if ("GetSessionHistoryOutline" in request) return outline()
     return {}
   }
-  const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
+  const room = startRoomSession({ ...(schedule ? { schedule } : {}), kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
   const snapshot = (revision: number, status = "idle", sessionId = "r1") => {
     const next = stateAt(revision, status).SessionState
     link.emit({ event: "session_snapshot", session: { ...(next.session as object), id: sessionId }, room_workflows: undefined, provider_run: null, agent_activity: next.agent_activity, agent_activity_revision: revision } as unknown as KernelEventRecord, { attachmentId: "attachment" })
@@ -1191,6 +1191,88 @@ function embedded(protocol: number) {
   const reads = (name: string) => link.requests.filter(request => name in request).length
   return { link, room, snapshot, stateAt, reads, answer: (next: ReturnType<typeof stateAt>) => { held = next } }
 }
+
+test("row 2628: new output clears a released disk wait even before the next activity event", async () => {
+  const h = embedded(596)
+  await settle()
+  const at = { attachmentId: "attachment" }
+  const waiting = h.stateAt(11, "working")
+  const activity = waiting.SessionState.agent_activity as Record<string, object>
+  activity.a1 = { ...activity.a1, liveness: { waiting_on: { kind: "provider", resource: "disk", since_ms: 100 } } }
+  h.answer(waiting)
+  h.link.emit({ event: "agent_activity_changed", session_id: "r1", agent_activity: activity, agent_activity_revision: 11 } as unknown as KernelEventRecord, at)
+  await settle()
+  assert.equal(h.room.state.get().agents[0]?.liveness?.waitingOn?.resource, "disk")
+  h.answer(h.stateAt(12))
+  const before = h.reads("GetSessionState")
+  const output = { event: "terminal_output", session_id: "r1", records: [{ agent_id: "a1" }] } as unknown as KernelEventRecord
+  h.link.emit(output, at)
+  await settle()
+  assert.equal(h.room.state.get().agents[0]?.liveness?.waitingOn, undefined)
+  assert.equal(h.room.state.get().agents[0]?.status, "idle")
+  h.link.emit(output, at)
+  await settle()
+  assert.equal(h.reads("GetSessionState"), before + 1)
+  await h.room.close()
+})
+
+test("row 2628: repeated output during a disk wait keeps incremental reads", async () => {
+  const h = embedded(596)
+  await settle()
+  const at = { attachmentId: "attachment" }
+  const waiting = h.stateAt(11, "working")
+  const activity = waiting.SessionState.agent_activity as Record<string, object>
+  activity.a1 = { ...activity.a1, liveness: { waiting_on: { kind: "provider", resource: "disk", since_ms: 100 } } }
+  h.answer(waiting)
+  h.link.emit({ event: "agent_activity_changed", session_id: "r1", agent_activity: activity, agent_activity_revision: 11 } as unknown as KernelEventRecord, at)
+  await settle()
+  const before = h.reads("GetSessionState")
+  const start = h.link.requests.length
+  for (let i = 0; i < 3; i++) {
+    h.link.emit({ event: "terminal_output", session_id: "r1", records: [{ agent_id: "a1" }] } as unknown as KernelEventRecord, at)
+    await settle()
+  }
+  assert.equal(h.reads("GetSessionState"), before + 1)
+  const reads = h.link.requests.slice(start).filter(request => "GetSessionHistoryOutline" in request)
+  assert.ok(reads.length > 0)
+  for (const read of reads) {
+    const { GetSessionHistoryOutline: outline } = read as { GetSessionHistoryOutline: { agent_ids: string[], include_prefetched_content?: boolean } }
+    assert.deepEqual(outline.agent_ids, ["a1"])
+    assert.ok(!outline.include_prefetched_content)
+  }
+  await h.room.close()
+})
+
+test("row 2628: recheck once when the first outline after a released disk wait is still open", async () => {
+  const timers = new Set<() => void>()
+  const h = embedded(596, run => { timers.add(run); return () => { timers.delete(run) } })
+  await settle()
+  const at = { attachmentId: "attachment" }
+  const waiting = h.stateAt(11, "working")
+  const activity = waiting.SessionState.agent_activity as Record<string, object>
+  activity.a1 = { ...activity.a1, liveness: { waiting_on: { kind: "provider", resource: "disk", since_ms: 100 } } }
+  h.answer(waiting)
+  h.link.emit({ event: "agent_activity_changed", session_id: "r1", agent_activity: activity, agent_activity_revision: 11 } as unknown as KernelEventRecord, at)
+  await settle()
+  const answer = h.link.answer
+  let settled = false
+  h.link.answer = request => {
+    if ("GetSessionHistoryOutline" in request && !settled) {
+      return { SessionHistoryOutline: { agents: [{ agent_id: "a1", turns: [{ ...turn("last", 10, "answer"), lifecycle: "open" }], next_cursor: null }] } }
+    }
+    return answer(request)
+  }
+  h.answer(h.stateAt(12))
+  await h.room.refresh()
+  assert.equal(h.room.state.get().transcripts.a1?.turns.at(-1)?.lifecycle, "open")
+  settled = true
+  const before = h.reads("GetSessionState")
+  for (const run of [...timers]) run()
+  await settle()
+  assert.equal(h.room.state.get().transcripts.a1?.turns.at(-1)?.lifecycle, "completed")
+  assert.equal(h.reads("GetSessionState"), before + 1)
+  await h.room.close()
+})
 
 test("UX-REQUEST-STORM the kernel is asked for the turns a pane needs with the attach", async () => {
   const h = embedded(596); await settle()

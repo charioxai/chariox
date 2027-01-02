@@ -441,6 +441,47 @@ impl KernelRuntimeState {
                         })
                         .map(|run| run.id().to_owned())
                 });
+            let storage = &self.owned.provider_storage_waits;
+            let waiting = entry
+                .active_turn
+                .as_ref()
+                .and_then(|turn| storage.waiting_since(run_id.as_deref()?, &turn.prompt_id))
+                .or_else(|| {
+                    let pending = storage
+                        .recovering
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pending.is_empty() {
+                        return None;
+                    }
+                    let prompt = session.active_prompt_for_agent(agent_id)?;
+                    pending
+                        .get(&super::provider_storage_recovery::turn_key(
+                            session.id(),
+                            agent_id,
+                            prompt.id(),
+                        ))
+                        .copied()
+                });
+            if let Some((since_ms, saved)) = waiting {
+                let stopped = self.owned.durable_state_store.writer_condition()
+                    == crate::durable_state::storage_full::DurableWriterCondition::Stopped;
+                let detail = match (stopped, saved) {
+                    (true, true) => "Saving stopped, so restart Chariox to recover the answer.",
+                    (true, false) => "Saving stopped, so restart Chariox to continue, but the unsaved answer may be lost.",
+                    (false, true) => "",
+                    (false, false) => "This computer’s disk is full, so keep Chariox running until it saves the answer automatically when space is available.",
+                };
+                entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
+                    kind: crate::runtime::projection::AgentWaitKind::Provider,
+                    detail: detail.to_owned(),
+                    resource: Some(crate::runtime::process_resources::WaitReason::Disk),
+                    since_ms,
+                    due_at_ms: None,
+                });
+                entry.liveness.stalled = false;
+                continue;
+            }
             let Some(run_id) = run_id else {
                 // On a cold restart, durable `Running` prompts are restored without a live
                 // provider run (`cleared_active_provider_run: true`), losing the pre-restart

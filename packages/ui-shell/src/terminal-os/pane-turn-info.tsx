@@ -69,6 +69,12 @@ export const TurnClock = memo(function TurnClock({ turn, step, sinceMs, liveness
   const activeStep = step === "Working" ? (liveActivityStep(liveness) ?? step) : step
   const shownStep = useWorkspaceRelative(activeStep)
   if (turn?.lifecycle !== "open") return null
+  if (step !== "Stopping…" && liveness?.waitingOn?.kind === "provider" && liveness.waitingOn.resource === "disk") {
+    // A follow-up can reach the transcript before its activity snapshot.
+    if (liveness.waitingOn.sinceMs < turn.started_at_ms) return null
+    const waiting = liveness.waitingOn.detail || "This computer’s disk is full, so Chariox will keep the answer and save it automatically when space is available."
+    return <div className="ap-clock" role="status">{waiting}</div>
+  }
   const quiet = lastActivityText(liveness, now) ?? (liveness?.waitingOn?.kind === "tool" ? runningStepWaitNote(liveness, now) : undefined)
   return <div className="ap-clock" aria-hidden="true" data-stalled={liveness?.stalled ? "true" : undefined}>
     <span className="ap-clock-step">{shownStep}</span>

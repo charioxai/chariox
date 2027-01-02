@@ -6,7 +6,44 @@ use tokio::task::JoinHandle;
 
 type PreparedHistory = Vec<super::prompt_transcript_owned_state::PreparedHistoryEntry>;
 type HistoryJob = JoinHandle<Result<(), DaemonError>>;
-type HistoryRun = Arc<tokio::sync::Mutex<Option<HistoryJob>>>;
+#[derive(Clone, Default)]
+struct HistoryRun {
+    tail: Arc<tokio::sync::Mutex<Option<HistoryJob>>>,
+    refused: Arc<StdMutex<Option<super::prompt_transcript_owned_state::TranscriptBatch>>>,
+}
+
+impl HistoryRun {
+    fn has_refusal(&self) -> bool {
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    // Only the ordered writer or a flush holding the run gate calls this.
+    // Retry just the refused transaction, with the original protected rows.
+    fn write(
+        &self,
+        owned: &KernelRuntimeOwnedState,
+        entries: PreparedHistory,
+    ) -> Result<(), DaemonError> {
+        let mut batch = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        owned.prepare_transcript_batch(&mut batch, entries);
+        let result = owned.write_transcript_batch(&mut batch, true);
+        if matches!(result, Err(DaemonError::StorageFull { .. })) {
+            *self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch);
+        }
+        result
+    }
+}
 const MAX_PENDING_HISTORY_BATCHES: usize = 64;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -165,6 +202,7 @@ impl Default for ProviderHistoryAppends {
     }
 }
 pub struct ProviderHistoryLease {
+    run: HistoryRun,
     tail: tokio::sync::OwnedMutexGuard<Option<HistoryJob>>,
     permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -183,8 +221,12 @@ impl ProviderHistoryAppends {
             .entry(run_id.into())
             .or_default()
             .clone();
-        let tail = gate.lock_owned().await;
-        Ok(ProviderHistoryLease { tail, permit })
+        let tail = gate.tail.clone().lock_owned().await;
+        Ok(ProviderHistoryLease {
+            run: gate,
+            tail,
+            permit,
+        })
     }
     fn enqueue(
         owned: KernelRuntimeOwnedState,
@@ -197,6 +239,7 @@ impl ProviderHistoryAppends {
         #[cfg(any(test, feature = "test-support"))]
         let previous_job_id = previous.as_ref().map(|previous| previous.id());
         let permit = lease.permit;
+        let run = lease.run;
         #[cfg(any(test, feature = "test-support"))]
         let job_probe = write_probe.clone();
         let job = tokio::spawn(async move {
@@ -221,13 +264,16 @@ impl ProviderHistoryAppends {
                     probe.released_signal.notify_one();
                 }
             }
-            let current =
-                tokio::task::spawn_blocking(move || owned.append_prepared_history_entries(entries))
-                    .await
-                    .map_err(|e| history_task_error(e.to_string()));
+            let current = tokio::task::spawn_blocking(move || run.write(&owned, entries))
+                .await
+                .map_err(|e| history_task_error(e.to_string()));
             drop(permit);
             current??;
-            previous_error.map_or(Ok(()), Err)
+            // A successful successor included its predecessor's refused rows.
+            match previous_error {
+                None | Some(DaemonError::StorageFull { .. }) => Ok(()),
+                Some(error) => Err(error),
+            }
         });
         #[cfg(any(test, feature = "test-support"))]
         if let Some(probe) = job_probe {
@@ -250,7 +296,60 @@ impl ProviderHistoryAppends {
         }
         *lease.tail = Some(job);
     }
-    async fn flush_run(&self, run_id: &str) -> Result<(), DaemonError> {
+
+    fn with_refusal<T>(
+        &self,
+        run_id: &str,
+        inspect: impl FnOnce(&[crate::history::HistoryEvent]) -> T,
+    ) -> Option<T> {
+        let run = self
+            .tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()?;
+        let refused = run
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.as_ref().map(|batch| inspect(&batch.events))
+    }
+
+    pub(super) fn refused_prompt_id(&self, run_id: &str) -> Option<String> {
+        self.with_refusal(run_id, |events| {
+            events
+                .iter()
+                .rev()
+                .filter(|e| e.provider_run_id.as_deref() == Some(run_id))
+                .find_map(|e| e.prompt_id.clone())
+        })
+        .flatten()
+    }
+
+    pub(super) fn refused_answer(
+        &self,
+        run_id: &str,
+        prompt_id: &str,
+    ) -> super::provider_storage_recovery::Recovery {
+        self.with_refusal(run_id, |events| {
+            super::provider_storage_recovery::Recovery::from_events(events, run_id, prompt_id)
+        })
+        .unwrap_or_default()
+    }
+
+    pub(super) fn has_refusal(&self, run_id: &str) -> bool {
+        self.tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .is_some_and(HistoryRun::has_refusal)
+    }
+
+    async fn flush_run(
+        &self,
+        run_id: &str,
+        owned: Option<&KernelRuntimeOwnedState>,
+    ) -> Result<(), DaemonError> {
         let gate = self
             .tails
             .lock()
@@ -259,13 +358,26 @@ impl ProviderHistoryAppends {
             .cloned();
         if let Some(gate) = gate {
             // A producer cannot overtake this barrier while its tail is awaited.
-            let mut tail = gate.lock().await;
+            let mut tail = gate.tail.lock().await;
+            // Only the provider pump retries a refused transaction. A reader
+            // fences earlier appends, then reads the committed prefix.
+            if let Some(owned) = owned.filter(|_| tail.is_none() && gate.has_refusal()) {
+                let owned = owned.clone();
+                let run = gate.clone();
+                *tail = Some(tokio::task::spawn_blocking(move || {
+                    run.write(&owned, Vec::new())
+                }));
+            }
             if let Some(job) = tail.as_mut() {
                 // Keep the handle in the gate across await: cancellation of a
                 // flush must not detach the write from its ordered successor.
                 let result = await_history_job(job).await;
                 tail.take();
-                result?;
+                match result {
+                    Err(DaemonError::StorageFull { .. })
+                        if owned.is_none() && gate.has_refusal() => {}
+                    other => other?,
+                }
             }
         }
         Ok(())
@@ -280,13 +392,15 @@ impl ProviderHistoryAppends {
             .collect::<Vec<_>>();
         let mut first_error = None;
         for gate in gates {
-            let mut tail = gate.lock().await;
+            let mut tail = gate.tail.lock().await;
             if let Some(job) = tail.as_mut() {
                 let result = await_history_job(job).await;
                 tail.take();
                 if let Err(e) = result {
                     first_error.get_or_insert(e);
                 }
+            } else if gate.has_refusal() {
+                first_error.get_or_insert(DaemonError::StorageFull { volume: None });
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -402,12 +516,17 @@ impl KernelRuntimeState {
         session_id: &str,
     ) -> Result<(), DaemonError> {
         let runs = self.owned.provider_store.run_ids_for_session(session_id);
-        futures_util::future::try_join_all(runs.iter().map(|run| self.flush_provider_history(run)))
-            .await?;
+        futures_util::future::try_join_all(
+            runs.iter()
+                .map(|run| self.provider_history_appends.flush_run(run, None)),
+        )
+        .await?;
         Ok(())
     }
     pub async fn flush_provider_history(&self, run_id: &str) -> Result<(), DaemonError> {
-        self.provider_history_appends.flush_run(run_id).await
+        self.provider_history_appends
+            .flush_run(run_id, Some(&self.owned))
+            .await
     }
 }
 
@@ -427,7 +546,7 @@ mod tests {
         }));
         drop(lease);
         let flushing = appends.clone();
-        let flush = tokio::spawn(async move { flushing.flush_run("run").await });
+        let flush = tokio::spawn(async move { flushing.flush_run("run", None).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         flush.abort();
         assert!(flush.await.unwrap_err().is_cancelled());
@@ -438,7 +557,7 @@ mod tests {
         );
         drop(lease);
         release.notify_one();
-        appends.flush_run("run").await.unwrap();
+        appends.flush_run("run", None).await.unwrap();
     }
 
     #[tokio::test]

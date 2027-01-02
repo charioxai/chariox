@@ -47,6 +47,12 @@ pub struct ActivePromptTranscriptMetadata {
 
 pub type AgentOutputSequenceUpdate = (String, String, Option<u64>);
 
+#[derive(Default)]
+pub(super) struct TranscriptBatch {
+    pub(super) events: Vec<crate::history::HistoryEvent>,
+    updates: Vec<AgentOutputSequenceUpdate>,
+}
+
 impl KernelRuntimeOwnedState {
     /// Fan out a dispatch failure using the settled prompt, never a successor's
     /// active prompt metadata. Keep the normal output bounds and trace routing.
@@ -1364,86 +1370,96 @@ impl KernelRuntimeOwnedState {
         &self,
         prepared: Vec<PreparedHistoryEntry>,
     ) -> Result<Vec<u64>, DaemonError> {
-        if prepared.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (entries, events): (Vec<_>, Vec<_>) = prepared
-            .into_iter()
-            .filter_map(|item| {
-                let sequence = item.sequence?;
-                let entry = self
-                    .room_secret_observations
-                    .protect_transcript_entry(item.entry);
-                let event =
-                    crate::history::HistoryEvent::transcript(sequence, &entry, item.context);
-                Some((entry, event))
-            })
-            .unzip();
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (updates, sequences) = {
-            let _append_guard = self.transcript_history_append_guard();
-            match self.operational_history_store.append_many(&events) {
-                Ok(()) => {
-                    let mut updates = Vec::new();
-                    for (entry, event) in entries.iter().zip(events.iter()) {
-                        if is_unread_output_history_entry(entry) {
-                            if let Some(agent_id) = entry.agent_id.as_deref() {
-                                updates.push((
-                                    entry.session_id.clone(),
-                                    agent_id.to_string(),
-                                    Some(event.sequence),
-                                ));
-                            }
-                        }
-                    }
-                    if self.history_archive_enabled() {
-                        if let Err(error) = self
-                            .operational_history_store
-                            .enqueue_archive_events(&events)
-                        {
-                            crate::logging::warn_with_fields(
-                                "daemon.history",
-                                "failed to enqueue history archive events",
-                                serde_json::json!({
-                                    "session_id": entries.first().map(|entry| entry.session_id.as_str()),
-                                    "entry_count": entries.len(),
-                                    "error": error.to_string(),
-                                }),
-                            );
-                        }
-                    }
-                    (updates, events.iter().map(|event| event.sequence).collect())
+        let mut batch = TranscriptBatch::default();
+        self.prepare_transcript_batch(&mut batch, prepared);
+        self.write_transcript_batch(&mut batch, false)?;
+        Ok(batch.events.iter().map(|event| event.sequence).collect())
+    }
+
+    pub(super) fn prepare_transcript_batch(
+        &self,
+        batch: &mut TranscriptBatch,
+        prepared: Vec<PreparedHistoryEntry>,
+    ) {
+        for item in prepared {
+            let Some(sequence) = item.sequence else {
+                continue;
+            };
+            let entry = self
+                .room_secret_observations
+                .protect_transcript_entry(item.entry);
+            if is_unread_output_history_entry(&entry) {
+                if let Some(agent_id) = entry.agent_id.as_deref() {
+                    batch.updates.push((
+                        entry.session_id.clone(),
+                        agent_id.to_string(),
+                        Some(sequence),
+                    ));
                 }
-                Err(error) => {
-                    // A read or tool cleanup can drain the write job before the
-                    // final poll. Only the captured turn owns this failure.
-                    for event in &events {
-                        if let (Some(run), Some(prompt)) =
-                            (&event.provider_run_id, &event.prompt_id)
-                        {
-                            self.structured_output_records
-                                .note_lost_history_write(run, Some(prompt.clone()));
-                        }
+            }
+            batch.events.push(crate::history::HistoryEvent::transcript(
+                sequence,
+                &entry,
+                item.context,
+            ));
+        }
+    }
+
+    pub(super) fn write_transcript_batch(
+        &self,
+        batch: &mut TranscriptBatch,
+        retry_on_full: bool,
+    ) -> Result<(), DaemonError> {
+        let events = &batch.events;
+        if events.is_empty() {
+            return Ok(());
+        }
+        {
+            let _append_guard = self.transcript_history_append_guard();
+            if let Err(error) = self.operational_history_store.append_many(events) {
+                // Refused provider output keeps its protected rows for the next flush.
+                // Other failures must remain visible even if a reader drains the job.
+                if retry_on_full && matches!(error, DaemonError::StorageFull { .. }) {
+                    return Err(error);
+                }
+                for event in events {
+                    if let (Some(run), Some(prompt)) = (&event.provider_run_id, &event.prompt_id) {
+                        self.structured_output_records
+                            .note_lost_history_write(run, Some(prompt.clone()));
                     }
+                }
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "failed to append operational history batch",
+                    serde_json::json!({
+                        "session_id": events.first().and_then(|event| event.session_id.as_deref()),
+                        "entry_count": events.len(),
+                        "error": error.to_string(),
+                    }),
+                );
+                return Err(error);
+            }
+            if self.history_archive_enabled() {
+                if let Err(error) = self
+                    .operational_history_store
+                    .enqueue_archive_events(events)
+                {
                     crate::logging::warn_with_fields(
                         "daemon.history",
-                        "failed to append operational history batch",
+                        "failed to enqueue history archive events",
                         serde_json::json!({
-                            "session_id": entries.first().map(|entry| entry.session_id.as_str()),
-                            "entry_count": entries.len(),
+                            "session_id": events.first().and_then(|event| event.session_id.as_deref()),
+                            "entry_count": events.len(),
                             "error": error.to_string(),
                         }),
                     );
-                    return Err(error);
                 }
             }
-        };
-        for update in updates {
+        }
+        for update in batch.updates.drain(..) {
             self.apply_agent_output_sequence_update(Some(update));
         }
-        Ok(sequences)
+        Ok(())
     }
 
     #[allow(
