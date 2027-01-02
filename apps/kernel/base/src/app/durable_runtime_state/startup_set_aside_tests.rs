@@ -3452,6 +3452,17 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
                 .unwrap();
 
             let mut session = app.sessions().get_session(&room_id).unwrap();
+            let owner_user_id = session.owner_user_id().to_string();
+            let gate_definition = chariox_app_runtime::workflow_gate::Definition {
+                abi: chariox_app_runtime::workflow_gate::ABI.into(),
+                module_sha256: chariox_app_runtime::workflow_gate::sha256(b"matrix-gate"),
+                config: Default::default(),
+                config_sha256: chariox_app_runtime::workflow_gate::sha256(b"{}"),
+            };
+            session
+                .workflow_mut(wf.id())
+                .unwrap()
+                .set_gate(Some(gate_definition.clone()));
             let wf_rev = session.workflow(wf.id()).unwrap().revision();
             session.add_workflow_prompt_queue(crate::session::WorkflowPromptQueueDefinition::new(
                 "queue-matrix-1",
@@ -3466,23 +3477,40 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
                     workflow_id: wf.id().to_string(),
                     endpoint_id: endpoint.id().to_string(),
                     prompt: Some("waiting prompt for matrix".to_string()),
-                    publication_invocation: None,
+                    publication_invocation: Some(
+                        crate::session::WorkflowPublicationInvocationEnvelope {
+                            http_method: None,
+                            publication_id: publication.id().to_string(),
+                            hook_id: None,
+                            invocation_id: "receipt-matrix-1".to_string(),
+                            transport: "app_event".to_string(),
+                            endpoint_id: endpoint.id().to_string(),
+                            queue_ref: Some("queue-matrix-1".to_string()),
+                            input: json!({ "event": "hello" }),
+                            artifacts: Vec::new(),
+                            mode: None,
+                            caller: json!({
+                                "owner_id": owner_user_id,
+                                "installation_id": "inst-app-1",
+                            }),
+                        },
+                    ),
                     source: crate::session::WorkflowQueuedPromptSource::Event,
                     schedule_id: None,
                 },
             ));
-            session.add_workflow_runtime_instance(
-                crate::session::WorkflowEndpointRuntimeInstance::new(
-                    "inst-matrix-1",
-                    wf.id(),
-                    endpoint.id(),
-                    wf_rev,
-                    1,
-                    true,
-                    std::collections::BTreeMap::from([(node.id().to_string(), agent_id.clone())]),
-                    "/workspace",
-                ),
+            let mut inst = crate::session::WorkflowEndpointRuntimeInstance::new(
+                "inst-matrix-1",
+                wf.id(),
+                endpoint.id(),
+                wf_rev,
+                1,
+                true,
+                std::collections::BTreeMap::from([(node.id().to_string(), agent_id.clone())]),
+                "/workspace",
             );
+            inst.claim("run-matrix-1");
+            session.add_workflow_runtime_instance(inst);
             session.add_workflow_schedule(crate::session::WorkflowScheduleDefinition::new(
                 "sched-matrix-1",
                 wf.id(),
@@ -3498,12 +3526,17 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
                 wf.id(),
                 endpoint.id(),
                 node.id(),
-                Some("completed matrix run".into()),
+                Some("waiting matrix run".into()),
                 None,
                 Vec::new(),
                 Vec::new(),
             );
-            run.set_status(crate::session::WorkflowRunStatus::Completed);
+            run.set_status(crate::session::WorkflowRunStatus::Waiting);
+            run.set_runtime_instance_context(
+                "inst-matrix-1",
+                crate::session::WorkflowQueuedPromptSource::Event,
+                std::collections::BTreeMap::from([(node.id().to_string(), agent_id.clone())]),
+            );
             session.create_workflow_run(run);
             let now_ms = crate::session::unix_epoch_ms();
             session.record_workflow_event_delivery_receipt(
@@ -3520,6 +3553,98 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
             store
                 .persist_workflow_runtime_transition(&session, "seed_all_workflow_store_kinds")
                 .unwrap();
+
+            // Seed side-table rows: app_outbox (for qp-matrix-1),
+            // durable_workflow_dispatch_intents (for run-matrix-1), and
+            // workflow_gate_entries (for wf + queue-matrix-1).
+            let mut conn = Connection::open(config.durable_state_path()).unwrap();
+            conn.execute(
+                "INSERT INTO app_outbox(
+                    owner_id, installation_id, receipt_id, automation_id, event_version,
+                    occurrence_id, occurred_at_ms, event_name, schema_digest, content_digest,
+                    automation_revision, accepted_generation, payload_json, accepted_at_ms,
+                    expires_at_ms, state, revision, attempts, next_attempt_at_ms,
+                    queued_session_id, queued_prompt_id, invocation_json, source_kind
+                 ) VALUES (
+                    ?1, 'inst-app-1', 'receipt-matrix-1', 'auto-matrix-1', 1,
+                    'occ-outbox-1', ?2, 'item.created', 'schema-1', 'digest-1',
+                    1, 0, '{\"event\":\"hello\"}', ?2,
+                    ?3, 'queued', 1, 0, 0,
+                    ?4, 'qp-matrix-1', '{\"from\":\"app\"}', 'app_event'
+                 )",
+                rusqlite::params![
+                    &owner_user_id,
+                    now_ms as i64,
+                    now_ms.saturating_add(3_600_000) as i64,
+                    &room_id
+                ],
+            )
+            .unwrap();
+            let intent_prompt_json = serde_json::to_string(
+                session
+                    .workflow_queued_prompts()
+                    .iter()
+                    .find(|p| p.id() == "qp-matrix-1")
+                    .unwrap(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO durable_workflow_dispatch_intents(
+                    owner_id, session_id, run_id, node_id, agent_id,
+                    queued_json, operation_id, fingerprint, submitted, prompt_id
+                 ) VALUES (
+                    ?1, ?2, 'run-matrix-1', ?3, ?4,
+                    ?5, 'op-intent-matrix-1', 'fp-intent-matrix-1', 0, NULL
+                 )",
+                rusqlite::params![
+                    &config.daemon_id,
+                    &room_id,
+                    node.id(),
+                    &agent_id,
+                    &intent_prompt_json
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO workflow_gate_modules VALUES(?1, ?2, ?3, 0)",
+                rusqlite::params![
+                    &owner_user_id,
+                    &gate_definition.module_sha256,
+                    b"matrix-gate".as_slice()
+                ],
+            )
+            .unwrap();
+            let gate_template = crate::session::WorkflowQueuedPrompt::new(
+                crate::session::WorkflowQueuedPromptInput {
+                    id: "qp-gate-matrix-1".to_string(),
+                    queue_id: "queue-matrix-1".to_string(),
+                    workflow_id: wf.id().to_string(),
+                    endpoint_id: endpoint.id().to_string(),
+                    prompt: Some("gated prompt for matrix".to_string()),
+                    publication_invocation: None,
+                    source: crate::session::WorkflowQueuedPromptSource::Manual,
+                    schedule_id: None,
+                },
+            );
+            let gate_admission = crate::durable_state::workflow_gate::Admission::from_prompt(
+                &session,
+                session.workflow(wf.id()).unwrap(),
+                gate_template,
+                "binding-matrix-1".to_string(),
+                chariox_app_runtime::workflow_gate::TriggerKind::Manual,
+                "occ-gate-matrix-1".to_string(),
+                now_ms.saturating_add(3_600_000),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                crate::durable_state::workflow_gate::admission::accept_in(&tx, gate_admission)
+                    .unwrap();
+                tx.commit().unwrap();
+            }
             (room_id, wf.id().to_string(), publication.id().to_string())
         };
 
@@ -3591,14 +3716,93 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
                     );
                 }
             }
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT receipt_id, state, COALESCE(payload_json, ''), COALESCE(invocation_json, '')
+                         FROM app_outbox
+                         WHERE queued_session_id = ?1",
+                    )
+                    .unwrap();
+                let mut iter = stmt.query(rusqlite::params![&room_id]).unwrap();
+                while let Some(r) = iter.next().unwrap() {
+                    rows.insert(
+                        (
+                            "outbox".to_string(),
+                            "app_outbox".to_string(),
+                            r.get::<_, String>(0).unwrap(),
+                        ),
+                        format!(
+                            "{}|{}|{}",
+                            r.get::<_, String>(1).unwrap(),
+                            r.get::<_, String>(2).unwrap(),
+                            r.get::<_, String>(3).unwrap(),
+                        ),
+                    );
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT run_id, node_id, queued_json, submitted
+                         FROM durable_workflow_dispatch_intents
+                         WHERE owner_id = ?1 AND session_id = ?2",
+                    )
+                    .unwrap();
+                let mut iter = stmt
+                    .query(rusqlite::params![&config.daemon_id, &room_id])
+                    .unwrap();
+                while let Some(r) = iter.next().unwrap() {
+                    rows.insert(
+                        (
+                            "intent".to_string(),
+                            "dispatch_intent".to_string(),
+                            format!(
+                                "{}:{}",
+                                r.get::<_, String>(0).unwrap(),
+                                r.get::<_, String>(1).unwrap()
+                            ),
+                        ),
+                        format!(
+                            "{}|{}",
+                            r.get::<_, String>(2).unwrap(),
+                            r.get::<_, i64>(3).unwrap()
+                        ),
+                    );
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT entry_id, disposition, body_json
+                         FROM workflow_gate_entries
+                         WHERE session_id = ?1",
+                    )
+                    .unwrap();
+                let mut iter = stmt.query(rusqlite::params![&room_id]).unwrap();
+                while let Some(r) = iter.next().unwrap() {
+                    rows.insert(
+                        (
+                            "gate".to_string(),
+                            "workflow_gate_entry".to_string(),
+                            r.get::<_, String>(0).unwrap(),
+                        ),
+                        format!(
+                            "{}|{}",
+                            r.get::<_, String>(1).unwrap(),
+                            r.get::<_, String>(2).unwrap()
+                        ),
+                    );
+                }
+            }
             rows
         };
 
         let before = snapshot_store_rows(&config.durable_state_path());
         assert_eq!(
             before.len(),
-            11,
-            "{target_kind}: expected all 11 workflow store rows seeded, got {:?}",
+            14,
+            "{target_kind}: expected all 14 workflow store + side-table rows seeded, got {:?}",
             before.keys().collect::<Vec<_>>()
         );
 
@@ -3834,12 +4038,19 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
         {
             failures.push(format!("{target_kind}: queued_prompt missing after repair"));
         }
-        if hot.workflow_runtime_instances.iter().all(|i| {
-            i.id() != "inst-matrix-1"
-                || i.status() == crate::session::WorkflowEndpointRuntimeInstanceStatus::Stale
-        }) {
+        let primary_instances: Vec<_> = hot
+            .workflow_runtime_instances
+            .iter()
+            .filter(|i| i.workflow_id() == wf_id && i.primary())
+            .collect();
+        if primary_instances.len() != 1
+            || primary_instances[0].id() != "inst-matrix-1"
+            || primary_instances[0].status()
+                == crate::session::WorkflowEndpointRuntimeInstanceStatus::Stale
+            || primary_instances[0].active_run_id() != Some("run-matrix-1")
+        {
             failures.push(format!(
-                "{target_kind}: runtime_instance missing or marked stale after repair"
+                "{target_kind}: expected exactly 1 non-stale primary runtime_instance claiming run-matrix-1 after repair, got {primary_instances:?}"
             ));
         }
         if hot
@@ -3864,18 +4075,35 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
                 "{target_kind}: publication_snapshot missing after repair"
             ));
         }
+        if room.workflow_runs().iter().all(|r| {
+            r.id() != "run-matrix-1" || r.status() != crate::session::WorkflowRunStatus::Waiting
+        }) {
+            failures.push(format!(
+                "{target_kind}: active Waiting workflow_run missing after repair"
+            ));
+        }
         let repaired_rows = snapshot_store_rows(&config.durable_state_path());
         if repaired_rows.get(&(
-            "run".to_string(),
-            "workflow_run".to_string(),
-            "run-matrix-1".to_string(),
+            "outbox".to_string(),
+            "app_outbox".to_string(),
+            "receipt-matrix-1".to_string(),
         )) != before.get(&(
-            "run".to_string(),
-            "workflow_run".to_string(),
-            "run-matrix-1".to_string(),
+            "outbox".to_string(),
+            "app_outbox".to_string(),
+            "receipt-matrix-1".to_string(),
         )) {
             failures.push(format!(
-                "{target_kind}: workflow_run missing or changed after repair"
+                "{target_kind}: app_outbox row mutated after repair (expected {:?}, got {:?})",
+                before.get(&(
+                    "outbox".to_string(),
+                    "app_outbox".to_string(),
+                    "receipt-matrix-1".to_string(),
+                )),
+                repaired_rows.get(&(
+                    "outbox".to_string(),
+                    "app_outbox".to_string(),
+                    "receipt-matrix-1".to_string(),
+                ))
             ));
         }
         if !room

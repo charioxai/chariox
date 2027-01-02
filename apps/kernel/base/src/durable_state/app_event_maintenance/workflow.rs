@@ -205,6 +205,13 @@ pub fn record_queue_removals_in(
         .filter(|value| value.entity_kind == "queued_prompt")
         .map(|value| value.entity_id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
+    let preserved_queued =
+        crate::durable_state::startup_set_aside::current_writer_preserved_workflow_hot_entities(
+            session,
+        )
+        .into_iter()
+        .filter_map(|(kind, id)| (kind == "queued_prompt").then_some(id))
+        .collect::<std::collections::BTreeSet<_>>();
     let mut run_queues = std::collections::BTreeSet::new();
     for encoded in runs {
         let run: WorkflowRun = serde_json::from_str(&encoded.payload_json)
@@ -223,7 +230,10 @@ pub fn record_queue_removals_in(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (id, encoded) in previous {
-        if retained.contains(id.as_str()) || run_queues.contains(&id) {
+        if retained.contains(id.as_str())
+            || run_queues.contains(&id)
+            || preserved_queued.contains(&id)
+        {
             continue;
         }
         let queued: WorkflowQueuedPrompt =
