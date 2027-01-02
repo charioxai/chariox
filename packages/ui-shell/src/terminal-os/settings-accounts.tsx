@@ -54,7 +54,11 @@ export type AccountsServices = {
   readonly setUsageViewerOpen?: (open: boolean) => void
 }
 
-const providerLabel = (provider: string) => providerFamilyName(provider)
+const providerLabel = (provider: string) => {
+  const registered = providerFamilyName(provider)
+  if (registered !== provider) return registered
+  return provider === "opencode" ? "OpenCode" : `${provider.charAt(0).toUpperCase()}${provider.slice(1)}`
+}
 const reason = (error: unknown) => providerAccountFailure(error)
 const EXPIRED_LOGIN_PATTERN = /(?:^|[^a-z])(?:expired|time(?:d\s*out|\s*out))(?![a-z])/i
 const DUPLICATE_ACCOUNT_PATTERN = /\balready (?:signed in|authenticated) as\b/i

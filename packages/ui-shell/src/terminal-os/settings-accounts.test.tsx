@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
+import { clearProviderRegistry, createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
 import { providerAccountsResource, ProviderAccountsRegistry } from "@chariox/terminal-domain/provider-accounts"
 import { Accounts } from "./settings-accounts.js"
 
@@ -423,4 +423,32 @@ test("row 3288: optional AddDialog name, push-only Use on another machine menu, 
     sent.filter(r => "RenameProviderAccountProfile" in r).at(-1),
     { RenameProviderAccountProfile: { provider: "claude", account_profile: "claude-alice", label: "Local Claude", everywhere: false } },
   )
+})
+
+test("row 3288: group headings show Antigravity, Claude, Codex, OpenCode on first render before provider registry loads", async (t) => {
+  clearProviderRegistry()
+  const profiles = [
+    { owner_user_id: "owner", provider: "antigravity", profile_id: "ag1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "claude", profile_id: "cl1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "codex", profile_id: "cx1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "opencode", profile_id: "oc1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+  ]
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1159 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      return () => {}
+    }) as never,
+    requestKernel: (async () => ({ ProviderAccountProfilesListed: { profiles } })) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  await act(async () => {
+    root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />)
+  })
+  await settle()
+  const headings = [...host.querySelectorAll<HTMLElement>("[data-account-provider] h3.settings-window-section")].map(el => el.textContent?.trim())
+  assert.deepEqual(headings, ["Antigravity", "Claude", "Codex", "OpenCode"])
 })
