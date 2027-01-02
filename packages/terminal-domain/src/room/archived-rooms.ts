@@ -45,17 +45,27 @@ export async function listArchivedRooms(navigator: Pick<Navigator, "requestKerne
   }
 }
 
-/** Reads living (non-Ended) Room IDs on `kernelId` via `ListSessions`, or `null` if the kernel cannot be reached. */
+/** Reads living (non-Ended) Room IDs on `kernelId` via paginated `ListRoomListSessions`, or `null` if the kernel cannot be reached. */
 export async function listLiveRoomIds(navigator: Pick<Navigator, "requestKernel">, kernelId: Parameters<Navigator["requestKernel"]>[0]): Promise<ReadonlySet<string> | null> {
   try {
-    const reply = await navigator.requestKernel(kernelId, { ListSessions: null })
-    if (!isRecord(reply) || !isRecord(reply.SessionsListed) || !Array.isArray(reply.SessionsListed.sessions)) return null
     const ids = new Set<string>()
-    for (const session of reply.SessionsListed.sessions) {
-      if (!isRecord(session)) continue
-      const id = text(session.id)
-      const status = text(session.status)
-      if (id && (!status || status.toLowerCase() !== "ended")) ids.add(id)
+    const seenCursors = new Set<string>()
+    let cursor: string | null = null
+    for (let pages = 0; pages < 200; pages++) {
+      const reply = await navigator.requestKernel(kernelId, { ListRoomListSessions: { cursor, limit: 200 } })
+      const listed = isRecord(reply) && isRecord(reply.RoomListSessionsListed) ? reply.RoomListSessionsListed : null
+      const page = listed && isRecord(listed.page) ? listed.page : null
+      if (!page || !Array.isArray(page.sessions)) return null
+      for (const session of page.sessions) {
+        if (!isRecord(session)) continue
+        const id = text(session.id)
+        const status = text(session.status)
+        if (id && (!status || status.toLowerCase() !== "ended")) ids.add(id)
+      }
+      const nextCursor = text(page.next_cursor)
+      if (!nextCursor || seenCursors.has(nextCursor)) break
+      seenCursors.add(nextCursor)
+      cursor = nextCursor
     }
     return ids
   } catch {

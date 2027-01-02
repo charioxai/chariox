@@ -692,10 +692,13 @@ fn local_daemon_protocol_workflow_publication_shape_is_versioned() {
         snapshot.pointer("/21/WorkflowPublicationRuntimeActivated/publication_id"),
         Some(&serde_json::json!("publication-1"))
     );
+    // Protocol 1145: WorkflowPublication{Created,Disabled,Materialized}.session uses
+    // workflow_session_receipt (omitting agents/queued_prompts/scheduler_state to stay
+    // under the 1 MiB relay reply ceiling).
     let hash = Sha256::digest(serialized.as_bytes());
     assert_eq!(
         format!("{hash:x}"),
-        "90c4cb9a786372e63d9ebb11144e8b598bf9666e6efd7dd6b20b18fb17fbde71"
+        "d890e4cee1603ee680984b153534bfbea4d9295d35f246e1ab5b150327054829"
     );
 }
 

@@ -1236,7 +1236,10 @@ async fn row325_room_wide_notice_returns_on_initial_outline_only_and_advances_de
     )
     .await
     .expect("initial outline loads");
-    let LocalDaemonResponse::SessionHistoryOutline { agents, notices } = initial else {
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents, notices, ..
+    } = initial
+    else {
         panic!("expected outline");
     };
     assert_eq!(notices.len(), 1);

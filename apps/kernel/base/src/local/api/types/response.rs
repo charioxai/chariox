@@ -184,16 +184,43 @@ pub enum LocalDaemonResponse {
     },
     SessionDetached { attachment: RuntimeAttachment, },
     SessionMembersListed { members: Vec<SessionMember>, invites: Vec<SessionInvite>, },
-    SessionInviteCreated { invite: SessionInviteRecord, session: RuntimeSession, },
-    SessionInviteJoined { member: SessionMember, session: RuntimeSession, },
-    SessionInviteRevoked { invite: SessionInvite, session: RuntimeSession, },
-    WorkspaceLinkCreated { link: WorkspaceLinkDefinition, session: RuntimeSession, },
+    SessionInviteCreated {
+        invite: SessionInviteRecord,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    SessionInviteJoined {
+        member: SessionMember,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    SessionInviteRevoked {
+        invite: SessionInvite,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkspaceLinkCreated {
+        link: WorkspaceLinkDefinition,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     WorkspaceLinksListed { links: Vec<WorkspaceLinkDefinition>, },
     WorkspaceLinkShown { link: WorkspaceLinkDefinition, },
-    WorkspaceLinkAttached { link: WorkspaceLinkDefinition, attachment: WorkspaceLinkAttachment, session: RuntimeSession, },
-    WorkspaceLinkDetached { link: WorkspaceLinkDefinition, detached: Vec<WorkspaceLinkAttachment>, session: RuntimeSession, },
+    WorkspaceLinkAttached {
+        link: WorkspaceLinkDefinition,
+        attachment: WorkspaceLinkAttachment,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkspaceLinkDetached {
+        link: WorkspaceLinkDefinition,
+        detached: Vec<WorkspaceLinkAttachment>,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     WorkspaceLiveSyncStatus { status: WorkspaceLiveSyncStatus, },
     WorkspaceLiveSyncModeUpdated {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         effects: Vec<UserConfigMutationEffect>,
@@ -207,13 +234,31 @@ pub enum LocalDaemonResponse {
     ProjectCreated { project: RuntimeProject, },
     ProjectRenamed { project: RuntimeProject, },
     ProjectWorkspacesUpdated { project: RuntimeProject, },
-    ProjectArchived { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
-    ProjectDeleted { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
-    ProjectRestored { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
+    ProjectArchived {
+        project: RuntimeProject,
+        #[serde(with = "crate::session::mutation_wire::session_receipt_vec")]
+        sessions: Vec<RuntimeSession>,
+    },
+    ProjectDeleted {
+        project: RuntimeProject,
+        #[serde(with = "crate::session::mutation_wire::session_receipt_vec")]
+        sessions: Vec<RuntimeSession>,
+    },
+    ProjectRestored {
+        project: RuntimeProject,
+        #[serde(with = "crate::session::mutation_wire::session_receipt_vec")]
+        sessions: Vec<RuntimeSession>,
+    },
     ArchivedSessionsListed { sessions: Vec<ArchivedSessionSummary>, },
-    SessionRestored { session: RuntimeSession, },
+    SessionRestored {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     SessionsListed { sessions: Vec<RuntimeSession>, },
-    SessionResolved { session: RuntimeSession, },
+    SessionResolved {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation; local 1023 names it work.
     #[serde(rename = "AgentWorkUpdated")]
     AgentTaskUpdated {
@@ -265,6 +310,7 @@ pub enum LocalDaemonResponse {
     RoomEnvironmentClipboardRead { content: RoomEnvironmentClipboardText, },
     RoomEnvironmentActionCancellationUpdated { outcome: crate::session::ActionCancellationOutcome, environment: crate::session::RoomEnvironmentSnapshot, },
     MetaagentTaskUpdated {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<crate::session::MetaagentTask>,
@@ -482,12 +528,14 @@ pub enum LocalDaemonResponse {
     ExternalProviderSessionsListed { page: ExternalProviderSessionPage, },
     ExternalProviderSessionsRefreshed { page: ExternalProviderSessionPage, },
     ExternalProviderSessionImported {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
         agent: AgentInstance,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_run: Option<PublicProviderRun>,
     },
     ExternalProviderAgentImported {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
         agent: AgentInstance,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,6 +616,8 @@ pub enum LocalDaemonResponse {
         agents: Vec<SessionHistoryOutlineAgent>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notices: Vec<SessionHistoryPageEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remaining_agent_ids: Vec<String>,
     },
     SessionHistoryBlobContent { blob_id: String, entries: Vec<SessionHistoryPageEntry>, },
     SessionHistoryBlobContents { blobs: Vec<SessionHistoryBlobContentPage>, },
@@ -585,10 +635,25 @@ pub enum LocalDaemonResponse {
     AgentTriggerInvoked { invocation: AgentTriggerInvocation, },
     AgentTriggerReplyRead { reply: AgentTriggerReply, },
     AgentTriggerHttpOptionsRead { enabled: bool, options: crate::session::AgentHttpOptions, },
-    AgentTriggerCreated { trigger: crate::session::AgentTrigger, session: RuntimeSession, },
-    AgentTriggerUpdated { trigger: crate::session::AgentTrigger, session: RuntimeSession, },
-    AgentTriggerDeleted { trigger: crate::session::AgentTrigger, session: RuntimeSession, },
-    TriggerDeliveryResent { session: RuntimeSession, },
+    AgentTriggerCreated {
+        trigger: crate::session::AgentTrigger,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    AgentTriggerUpdated {
+        trigger: crate::session::AgentTrigger,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    AgentTriggerDeleted {
+        trigger: crate::session::AgentTrigger,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    TriggerDeliveryResent {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     RecallEvents { events: Vec<HistoryEvent>, next_sequence: Option<u64>, },
     SemanticRecallEvents {
         results: Vec<SemanticRecallMatch>,
@@ -598,7 +663,10 @@ pub enum LocalDaemonResponse {
         answer: Option<String>,
     },
     RuntimeNotices { notices: Vec<RuntimeNoticeRecord>, },
-    RoomPinned { session: RuntimeSession, },
+    RoomPinned {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     KernelAccessDecisionResponded { interaction_id: String, },
     /// Protocol 1012: a small acknowledgement. The Room state follows on the event stream,
     /// never in this reply (a large Room made it exceed the gateway's reply limit).
@@ -644,9 +712,14 @@ pub enum LocalDaemonResponse {
     QueuedPromptSteered { session_id: String, prompt: PromptReceipt, },
     QueuedPromptCancelled { session_id: String, prompt: PromptReceipt, },
     QueuedPromptUpdated { session_id: String, prompt: PromptReceipt, },
-    SessionConfigUpdated { config: SessionConfigState, session: RuntimeSession, },
+    SessionConfigUpdated {
+        config: SessionConfigState,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     AgentConfigUpdated {
         agent: AgentInstance,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
         #[serde(default, skip_serializing_if = "SettingsApplies::is_now")]
         applies: SettingsApplies,
@@ -661,16 +734,37 @@ pub enum LocalDaemonResponse {
     GitInspected { result: InspectGitResult, },
     ScreenshotCaptured { result: CaptureScreenshotResult, },
     FileTransferred { result: StoredTransferArtifact, },
-    SessionEnded { session: RuntimeSession, },
-    SessionDeleted { session: RuntimeSession, },
-    KernelDeleted { kernel_id: String, deleted_sessions: Vec<RuntimeSession>, },
-    SessionAliased { session: RuntimeSession, },
+    SessionEnded {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    SessionDeleted {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    KernelDeleted {
+        kernel_id: String,
+        #[serde(with = "crate::session::mutation_wire::session_receipt_vec")]
+        deleted_sessions: Vec<RuntimeSession>,
+    },
+    SessionAliased {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     SessionAliasSuggested { workspace_id: String, alias: String, },
-    RoomSetupUpdated { session: RuntimeSession, },
-    AgentAliased { agent: AgentInstance, session: RuntimeSession, },
+    RoomSetupUpdated {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
+    AgentAliased {
+        agent: AgentInstance,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+    },
     AgentSettings { agent: AgentSettings, },
     AgentProfileUpdated {
         agent: AgentInstance,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
         #[serde(default, skip_serializing_if = "SettingsApplies::is_now")]
         applies: SettingsApplies,
@@ -689,6 +783,7 @@ pub enum LocalDaemonResponse {
         source_agent_id: String,
         agent: AgentInstance,
         provider_run: PublicProviderRun,
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
         session: RuntimeSession,
     },
     AgentMovedToRemote { agent: AgentInstance, },
@@ -697,7 +792,11 @@ pub enum LocalDaemonResponse {
     RemoteExtensionManifestSynced { agent: AgentInstance, },
     HomeExtensionAuditListed { events: Vec<crate::durable_state::DurableStateEvent>, },
     SliceAuditListed { events: Vec<crate::durable_state::DurableStateEvent>, },
-    AgentHidden { session: RuntimeSession, agent: AgentInstance, },
+    AgentHidden {
+        #[serde(with = "crate::session::mutation_wire::session_receipt")]
+        session: RuntimeSession,
+        agent: AgentInstance,
+    },
     SubAgentsHidden {
         session_id: String,
         agent_id: String,
@@ -718,11 +817,28 @@ pub enum LocalDaemonResponse {
     AgentExtensionGranted { agent: AgentInstance, },
     AgentExtensionRevoked { agent: AgentInstance, },
     AgentsListed { agents: Vec<AgentInstance>, },
-    WorkflowCreated { workflow: WorkflowDefinition, session: RuntimeSession, },
-    AgentWorkflowCreated { workflow: WorkflowDefinition, endpoint: crate::session::WorkflowEndpointDefinition, session: RuntimeSession, },
+    WorkflowCreated {
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    AgentWorkflowCreated {
+        workflow: WorkflowDefinition,
+        endpoint: crate::session::WorkflowEndpointDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowCodeValidated { result: crate::workflow_code::WorkflowCodeCompileResult, },
-    WorkflowCodeApplied { result: crate::workflow_code::WorkflowCodeCompileAndApplyResult, session: RuntimeSession, },
-    WorkflowCodeRun { result: crate::workflow_code::WorkflowCodeRunResult, session: RuntimeSession, },
+    WorkflowCodeApplied {
+        result: crate::workflow_code::WorkflowCodeCompileAndApplyResult,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowCodeRun {
+        result: crate::workflow_code::WorkflowCodeRunResult,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowRegistryListed { entries: Vec<crate::workflow_code::WorkflowRegistryEntryMetadata>, },
     WorkflowRegistryEntry { entry: crate::workflow_code::WorkflowRegistryEntryMetadata, },
     WorkflowRegistryEntryAdded { entry: crate::workflow_code::WorkflowRegistryEntryMetadata, },
@@ -730,17 +846,20 @@ pub enum LocalDaemonResponse {
     WorkflowRegistryEntryLoaded {
         entry: crate::workflow_code::WorkflowRegistryEntryMetadata,
         result: crate::workflow_code::WorkflowCodeCompileAndApplyResult,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowRegistryEntryRun {
         entry: crate::workflow_code::WorkflowRegistryEntryMetadata,
         result: crate::workflow_code::WorkflowCodeRunResult,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowCodeArtifactCreated { artifact: crate::workflow_code::WorkflowCodeArtifact, },
     WorkflowCodeArtifactUpdated { artifact: crate::workflow_code::WorkflowCodeArtifact, },
     WorkflowCodeSourceBound {
         workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowCodeRebuildPreview {
@@ -749,6 +868,7 @@ pub enum LocalDaemonResponse {
     WorkflowCodeSourceRebuilt {
         preview: crate::workflow_code::WorkflowCodeRebuildPreview,
         result: crate::workflow_code::WorkflowCodeApplyReport,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowCodeSourceUpdatePreview {
@@ -757,6 +877,7 @@ pub enum LocalDaemonResponse {
     WorkflowCodeSourceUpdated {
         preview: crate::workflow_code::WorkflowCodeSourceUpdatePreview,
         workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowCodeArtifact { artifact: crate::workflow_code::WorkflowCodeArtifact, },
@@ -767,12 +888,28 @@ pub enum LocalDaemonResponse {
     WorkflowCodePackageExported { package: crate::workflow_code::WorkflowCodeArtifactPackage, },
     WorkflowCodePackageImported { artifact: crate::workflow_code::WorkflowCodeArtifact, },
     WorkflowCodeSourceExported { export: crate::workflow_code::WorkflowCodeSourceExport, },
-    WorkflowAliased { workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowResponsibleSet { workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowRunAttentionCleared { run: WorkflowRun, session: RuntimeSession, },
+    WorkflowAliased {
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowResponsibleSet {
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowRunAttentionCleared {
+        run: WorkflowRun,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowsListed { workflows: Vec<WorkflowDefinition>, },
     WorkflowResolved { workflow: WorkflowDefinition, },
-    WorkflowPublicationCreated { publication: WorkflowPublicationDefinition, session: RuntimeSession, },
+    WorkflowPublicationCreated {
+        publication: WorkflowPublicationDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowPublicationsListed { publications: Vec<WorkflowPublicationDefinition>, },
     EventGeneratorCatalogPage { page: EventGeneratorCatalogPage, },
     EventGeneratorDetail { detail: EventGeneratorCatalogDetail, },
@@ -802,7 +939,11 @@ pub enum LocalDaemonResponse {
         package_archive_base64: String,
         package_files: Vec<WorkflowPublicationPackageFile>,
     },
-    WorkflowPublicationDisabled { publication: WorkflowPublicationDefinition, session: RuntimeSession, },
+    WorkflowPublicationDisabled {
+        publication: WorkflowPublicationDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowPublicationRuntimeControlled {
         publication: WorkflowPublicationDefinition,
         action: WorkflowPublicationRuntimeAction,
@@ -834,47 +975,120 @@ pub enum LocalDaemonResponse {
         access: String,
         expires_at_ms: Option<u64>,
     },
-    WorkflowPublicationMaterialized { publication_id: String, session: RuntimeSession, agent_id_map: BTreeMap<String, String>, },
+    WorkflowPublicationMaterialized {
+        publication_id: String,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+        agent_id_map: BTreeMap<String, String>,
+    },
     WorkflowPublicationRuntimeActivated { publication_id: String, runtime_keys: Vec<String>, },
-    WorkflowDesignOpAccepted { session: RuntimeSession, event: WorkflowDesignOpForwarded, },
+    WorkflowDesignOpAccepted {
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+        event: WorkflowDesignOpForwarded,
+    },
     WorkflowDesignOpRejected {
         session_id: String,
         origin_client_id: String,
         op_id: String,
         message: String,
     },
-    WorkflowEndpointCreated { endpoint: WorkflowEndpointDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowEndpointAliased { endpoint: WorkflowEndpointDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowEndpointBound { endpoint: WorkflowEndpointDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowNodeAdded { node: WorkflowNodeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowNodeRemoved { node: WorkflowNodeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowNodeInstructionsUpdated { node: WorkflowNodeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowNodeCanCompleteRunUpdated { node: WorkflowNodeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
+    WorkflowEndpointCreated {
+        endpoint: WorkflowEndpointDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowEndpointAliased {
+        endpoint: WorkflowEndpointDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowEndpointBound {
+        endpoint: WorkflowEndpointDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowNodeAdded {
+        node: WorkflowNodeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowNodeRemoved {
+        node: WorkflowNodeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowNodeInstructionsUpdated {
+        node: WorkflowNodeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowNodeCanCompleteRunUpdated {
+        node: WorkflowNodeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowNodeCanEmitIntermediateOutputUpdated {
         node: WorkflowNodeDefinition,
         workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
-    WorkflowNodeWaitForAllInputsUpdated { node: WorkflowNodeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
+    WorkflowNodeWaitForAllInputsUpdated {
+        node: WorkflowNodeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowNodeIntermediateOutputSchemaUpdated {
         node: WorkflowNodeDefinition,
         workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
-    WorkflowNodeMaxTurnsUpdated { node: WorkflowNodeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowEdgeAdded { edge: WorkflowEdgeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowEdgeRemoved { edge: WorkflowEdgeDefinition, workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowCanvasLayoutUpdated { layout: WorkflowCanvasLayout, workflow: WorkflowDefinition, session: RuntimeSession, },
+    WorkflowNodeMaxTurnsUpdated {
+        node: WorkflowNodeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowEdgeAdded {
+        edge: WorkflowEdgeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowEdgeRemoved {
+        edge: WorkflowEdgeDefinition,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowCanvasLayoutUpdated {
+        layout: WorkflowCanvasLayout,
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowRunInvoked {
         workflow_run: WorkflowRun,
         workflow: WorkflowDefinition,
         endpoint: WorkflowEndpointDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowPromptEnqueued {
         queued_prompt: WorkflowQueuedPrompt,
         workflow: WorkflowDefinition,
         endpoint: WorkflowEndpointDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowGateEntries { entries:Vec<crate::durable_state::workflow_gate::Entry>, next_cursor:Option<String> },
@@ -887,40 +1101,106 @@ pub enum LocalDaemonResponse {
         next_cursor: Option<String>,
     },
     WorkflowRun { workflow_run: WorkflowRun, },
-    WorkflowRunCancelled { workflow_run: WorkflowRun, session: RuntimeSession, },
-    WorkflowRunPaused { workflow_run: WorkflowRun, session: RuntimeSession, },
-    WorkflowRunResumed { workflow_run: WorkflowRun, session: RuntimeSession, },
+    WorkflowRunCancelled {
+        workflow_run: WorkflowRun,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowRunPaused {
+        workflow_run: WorkflowRun,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowRunResumed {
+        workflow_run: WorkflowRun,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowWatchdogCreated {
         watchdog: WorkflowWatchdogDefinition,
         workflow: WorkflowDefinition,
         endpoint: WorkflowEndpointDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowWatchdogsListed { watchdogs: Vec<WorkflowWatchdogDefinition>, },
-    WorkflowWatchdogUpdated { watchdog: WorkflowWatchdogDefinition, session: RuntimeSession, },
-    WorkflowWatchdogRemoved { watchdog: WorkflowWatchdogDefinition, session: RuntimeSession, },
+    WorkflowWatchdogUpdated {
+        watchdog: WorkflowWatchdogDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowWatchdogRemoved {
+        watchdog: WorkflowWatchdogDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowScheduleCreated {
         schedule: WorkflowScheduleDefinition,
         workflow: WorkflowDefinition,
         endpoint: WorkflowEndpointDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
         session: RuntimeSession,
     },
     WorkflowSchedulesListed { schedules: Vec<WorkflowScheduleDefinition>, },
-    WorkflowScheduleUpdated { schedule: WorkflowScheduleDefinition, session: RuntimeSession, },
-    WorkflowScheduleRemoved { schedule: WorkflowScheduleDefinition, session: RuntimeSession, },
+    WorkflowScheduleUpdated {
+        schedule: WorkflowScheduleDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowScheduleRemoved {
+        schedule: WorkflowScheduleDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowSchedulePreviewed { preview: WorkflowSchedulePreview, },
-    WorkflowFlushContextUpdated { workflow: WorkflowDefinition, session: RuntimeSession, },
-    WorkflowRunOutputSchemaUpdated { workflow: WorkflowDefinition, session: RuntimeSession, },
+    WorkflowFlushContextUpdated {
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowRunOutputSchemaUpdated {
+        workflow: WorkflowDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowPromptQueuesListed { queues: Vec<WorkflowPromptQueueDefinition>, },
-    WorkflowPromptQueueCreated { queue: WorkflowPromptQueueDefinition, session: RuntimeSession, },
-    WorkflowPromptQueueUpdated { queue: WorkflowPromptQueueDefinition, session: RuntimeSession, },
-    WorkflowPromptQueueRemoved { queue: WorkflowPromptQueueDefinition, session: RuntimeSession, },
+    WorkflowPromptQueueCreated {
+        queue: WorkflowPromptQueueDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowPromptQueueUpdated {
+        queue: WorkflowPromptQueueDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowPromptQueueRemoved {
+        queue: WorkflowPromptQueueDefinition,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     QueuedWorkflowPromptsListed { queued_prompts: Vec<WorkflowQueuedPrompt>, },
-    QueuedWorkflowPromptUpdated { queued_prompt: WorkflowQueuedPrompt, session: RuntimeSession, },
-    QueuedWorkflowPromptRemoved { queued_prompt: WorkflowQueuedPrompt, session: RuntimeSession, },
-    WorkflowPromptQueueCleared { queued_prompts: Vec<WorkflowQueuedPrompt>, session: RuntimeSession, },
+    QueuedWorkflowPromptUpdated {
+        queued_prompt: WorkflowQueuedPrompt,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    QueuedWorkflowPromptRemoved {
+        queued_prompt: WorkflowQueuedPrompt,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
+    WorkflowPromptQueueCleared {
+        queued_prompts: Vec<WorkflowQueuedPrompt>,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
     WorkflowHandoffValidated { valid: bool, warning: Option<String>, },
-    WorkflowTurnAcknowledged { workflow_run: WorkflowRun, session: RuntimeSession, },
+    WorkflowTurnAcknowledged {
+        workflow_run: WorkflowRun,
+        #[serde(with = "crate::session::mutation_wire::workflow_session_receipt")]
+        session: RuntimeSession,
+    },
 }
 
 pub fn event_subscription_failure() -> EventKernelIssue {

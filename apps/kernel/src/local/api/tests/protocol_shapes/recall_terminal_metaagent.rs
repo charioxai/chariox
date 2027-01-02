@@ -730,7 +730,7 @@ fn local_daemon_protocol_metaagent_event_shape_is_versioned() {
     let hash = Sha256::digest(serialized.as_bytes());
     assert_eq!(
         format!("{hash:x}"),
-        "f701bf0fdb534982eb4621507ec66c8a61cc3436fde59c3fd408c0d63f9348e8"
+        "72c96c87cde9eea1717fbc94c23e916096e868b6b36ab2312e04055d85ceefdd"
     );
 }
 

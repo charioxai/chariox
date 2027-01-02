@@ -43,6 +43,11 @@ const MAX_LATEST_PROMPT_COUNT: usize = 20;
 const MAX_OUTLINE_TURNLESS_NOTICES: usize = 16;
 const EXTERNAL_OPEN_OBSERVATION_GRACE_MS: u64 = 5 * 60 * 1_000;
 const MAX_BLOB_CONTENTS_PER_REQUEST: usize = 64;
+const MAX_OUTLINE_AGENTS_PER_PAGE: usize = 32;
+// Stay well below the 1 MiB relay reply ceiling (`MAX_REPLY_BYTES`) after JSON envelope
+// and CXT1 framing overhead, even when `remaining_agent_ids` lists thousands of agents.
+const MAX_OUTLINE_REPLY_BYTES: usize = 700 * 1024;
+const OUTLINE_ENVELOPE_OVERHEAD_BYTES: usize = 256;
 
 #[doc(hidden)]
 pub async fn execute_session_history_outline_request(
@@ -64,15 +69,35 @@ pub async fn execute_scoped_session_history_outline_request(
             .latest_prompt_count
             .unwrap_or(DEFAULT_LATEST_PROMPT_COUNT)
             .clamp(1, MAX_LATEST_PROMPT_COUNT);
+        let notices = if request.cursor.is_none() {
+            load_turnless_room_notices(&operational_history, &request.session_id)?
+        } else {
+            Vec::new()
+        };
+        let notices_bytes = serde_json::to_vec(&notices)
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "encode session history outline notices",
+                message: error.to_string(),
+            })?
+            .len();
+        let mut used_bytes = OUTLINE_ENVELOPE_OVERHEAD_BYTES + notices_bytes;
+        let mut remaining_ids_bytes: usize = agent_ids.iter().map(|id| id.len() + 3).sum();
         let mut agents = Vec::new();
-        for agent_id in agent_ids {
+        let mut remaining_agent_ids = Vec::new();
+        for (index, agent_id) in agent_ids.iter().enumerate() {
+            if !agents.is_empty() && agents.len() >= MAX_OUTLINE_AGENTS_PER_PAGE {
+                remaining_agent_ids.extend(agent_ids[index..].iter().cloned());
+                break;
+            }
+            let id_wire_bytes = agent_id.len() + 3;
+            let tail_ids_bytes = remaining_ids_bytes.saturating_sub(id_wire_bytes);
             let mut agent = load_scoped_agent_outline(
                 &operational_history,
                 &request.session_id,
-                &agent_id,
+                agent_id,
                 latest_prompt_count,
                 request.cursor.as_ref().map(|cursor| cursor.before_sequence),
-                agent_imports.get(&agent_id),
+                agent_imports.get(agent_id),
             )?;
             if request.cursor.is_none() {
                 if let Some(cursors) = &request.after_sequence {
@@ -82,27 +107,55 @@ pub async fn execute_scoped_session_history_outline_request(
                         if request.include_prefetched_content {
                             None
                         } else {
-                            cursors.get(&agent_id)
+                            cursors.get(agent_id)
                         },
                     )?;
                 }
             }
+            let agent_bytes = serde_json::to_vec(&agent)
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "encode session history outline agent",
+                    message: error.to_string(),
+                })?
+                .len()
+                + 1;
+            if !agents.is_empty()
+                && used_bytes + agent_bytes + tail_ids_bytes > MAX_OUTLINE_REPLY_BYTES
+            {
+                remaining_agent_ids.extend(agent_ids[index..].iter().cloned());
+                break;
+            }
+            used_bytes += agent_bytes;
+            remaining_ids_bytes = tail_ids_bytes;
             agents.push(agent);
         }
+        let actual_remaining_bytes = if remaining_agent_ids.is_empty() {
+            0
+        } else {
+            serde_json::to_vec(&remaining_agent_ids)
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "encode remaining session history outline agents",
+                    message: error.to_string(),
+                })?
+                .len()
+                + 32
+        };
         if request.include_prefetched_content {
+            let prefetch_budget =
+                MAX_OUTLINE_REPLY_BYTES.saturating_sub(used_bytes + actual_remaining_bytes);
             prefetch::prefetch_outline_blobs(
                 &operational_history,
                 &request.session_id,
                 &mut agents,
                 &agent_imports,
+                prefetch_budget,
             )?;
         }
-        let notices = if request.cursor.is_none() {
-            load_turnless_room_notices(&operational_history, &request.session_id)?
-        } else {
-            Vec::new()
-        };
-        Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices })
+        Ok(LocalDaemonResponse::SessionHistoryOutline {
+            agents,
+            notices,
+            remaining_agent_ids,
+        })
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {

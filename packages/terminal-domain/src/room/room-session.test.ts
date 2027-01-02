@@ -3670,3 +3670,85 @@ test("row 2162: an open Room on a retired needs-update or access-expired link re
   assert.equal(room.state.get().error, null)
   await room.close()
 })
+
+test("row 3210: opening and refreshing a large Room batches history outlines and follows remaining_agent_ids", async () => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1145 }
+  const allAgents = Array.from({ length: 60 }, (_, i) => ({
+    id: `a${i + 1}`,
+    alias: `Agent ${i + 1}`,
+    provider: "codex",
+    state: "idle",
+  }))
+  const largeState = () => recordedSessionStateReply({
+    session: { id: "r1", alias: "Big Room", status: "Active", agents: allAgents, focused_agent_id: "a1" },
+  })
+  const turnFor = (id: string) => ({
+    agent_id: id,
+    turns: [{
+      turn_id: `t-${id}`,
+      lifecycle: "completed",
+      started_at_ms: 1,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: `hi ${id}` } },
+      summary: { entry_index: 2, entry: { kind: "provider_output", text: `done ${id}` } },
+    }],
+  })
+  const outlineCalls: string[][] = []
+  let splitOnce = true
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-big", session_id: "r1" },
+          state: largeState(),
+          history: { SessionHistoryOutline: { agents: allAgents.slice(0, 6).map(a => turnFor(a.id)) } },
+        },
+      }
+    }
+    if ("GetSessionState" in request) return largeState()
+    if ("GetSessionHistoryOutline" in request) {
+      const ids = (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids
+      outlineCalls.push([...ids])
+      if (ids.length > 24) {
+        throw new Error("the answer is larger than one relay reply; ask for it in pages")
+      }
+      // Simulate kernel byte-budget split on one batch by returning only the first half + remaining_agent_ids.
+      if (splitOnce && ids.length > 10) {
+        splitOnce = false
+        const splitAt = Math.floor(ids.length / 2)
+        return {
+          SessionHistoryOutline: {
+            agents: ids.slice(0, splitAt).map(turnFor),
+            remaining_agent_ids: ids.slice(splitAt),
+          },
+        }
+      }
+      return { SessionHistoryOutline: { agents: ids.map(turnFor) } }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+  })
+  await settle()
+  assert.equal(room.state.get().phase, "ready", "large Room must stay ready after attach + batched missing outline")
+  assert.equal(room.state.get().error, null)
+  assert.ok(outlineCalls.length >= 3, `expected >= 3 batched outline calls, got ${outlineCalls.length}`)
+  assert.ok(outlineCalls.every(batch => batch.length <= 24), `every outline batch must be <= 24 agents: ${outlineCalls.map(b => b.length)}`)
+  assert.equal(Object.keys(room.state.get().transcripts).length, 60, "all 60 agents must have loaded transcripts including kernel-split remaining_agent_ids")
+
+  // Full refresh (same path as reconnect) must also batch GetSessionHistoryOutline and never send an unbatched 60-agent early request.
+  const callsBeforeRefresh = outlineCalls.length
+  await room.refresh()
+  await settle()
+  const refreshCalls = outlineCalls.slice(callsBeforeRefresh)
+  assert.equal(room.state.get().phase, "ready")
+  assert.equal(room.state.get().error, null)
+  assert.ok(refreshCalls.length >= 3, `expected >= 3 batched refresh outline calls, got ${refreshCalls.length}`)
+  assert.ok(refreshCalls.every(batch => batch.length <= 24), `every refresh outline batch must be <= 24 agents: ${refreshCalls.map(b => b.length)}`)
+  await room.close()
+})
