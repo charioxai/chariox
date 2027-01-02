@@ -54,4 +54,21 @@ test("Places 41 & 44 settings-kernel-program keeps steady height as Skills/Addre
     </div></div></body></html>`)
   const s1H = await page.evaluate(() => Math.round(document.querySelector("#s1")!.getBoundingClientRect().height))
   assert.ok(s1H < 300, `stacked sibling .settings-window must not expand to full 640px viewport height: got ${s1H}`)
+
+  // Verify Device Settings wrapper ([data-device-settings-root] > .settings-window) stretches .settings-window to full 640px before and after rows load
+  const deviceHtml = (loaded: boolean) => `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${settingsWindowStyles}</style></head><body>
+    <div class="terminal-os"><div class="settings-view" style="height:640px">
+      <div data-device-settings-root>
+        <div class="settings-window" id="dev-win">
+          <div class="settings-window-section">Sound</div>
+          ${loaded ? '<div style="height:240px">Loaded sound controls</div>' : ""}
+        </div>
+      </div>
+    </div></div></body></html>`
+  await page.setContent(deviceHtml(false))
+  const devBefore = await page.evaluate(() => Math.round(document.querySelector("#dev-win")!.getBoundingClientRect().height))
+  await page.setContent(deviceHtml(true))
+  const devAfter = await page.evaluate(() => Math.round(document.querySelector("#dev-win")!.getBoundingClientRect().height))
+  assert.equal(devBefore, 640, `device settings .settings-window must fill 640px before rows load: got ${devBefore}`)
+  assert.equal(devAfter, 640, `device settings .settings-window must stay 640px after rows load: got ${devAfter}`)
 })

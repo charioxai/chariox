@@ -8,7 +8,9 @@ export const settingsWindowStyles = `
 .terminal-os .settings-view { overflow: auto; }
 .terminal-os .settings-view .loading-mark { background: transparent; }
 .terminal-os .settings-window { box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
-.terminal-os .settings-view > :only-child, .terminal-os .settings-view > :only-child > .settings-window:only-child { box-sizing: border-box; min-height: 100%; }
+.terminal-os .settings-view > :only-child { box-sizing: border-box; min-height: 100%; }
+.terminal-os .settings-view > :only-child:not(.settings-window) { display: flex; flex-direction: column; }
+.terminal-os .settings-view > :only-child > .settings-window:only-child { box-sizing: border-box; flex: 1 0 auto; }
 .terminal-os .settings-window > :not(dialog) { min-width: 0; max-width: calc(var(--room-panel-w) * 4 + var(--density-gap) * 5); }
 .terminal-os .settings-window-section { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .settings-window > .settings-window-section:not(:first-child) { margin-top: calc(var(--density-gap) + var(--density-pad-block)); }
