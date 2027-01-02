@@ -548,6 +548,53 @@ impl KernelRuntimeState {
             "a stale poll left an interruption marker on the replacement turn"
         );
         assert!(storage.waiting_since(run, prompt.id()).is_none());
+        let current = FinishedProviderOutputPollJob {
+            provider_run_id: run.to_owned(),
+            prompt_identity: crate::provider::ProviderOutputPromptIdentity::Captured(
+                prompt.id().to_owned(),
+            ),
+            result: Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                prompt_completed: true,
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: None,
+                    bytes: b"replacement reply".to_vec(),
+                }],
+                ..Default::default()
+            })),
+            publication: None,
+            settlement_retry_attempt: 0,
+        };
+        assert!(
+            self.defer_for_storage(room, run, Some(prompt.id()), vec![current], true)
+                .await
+        );
+        let saved = storage
+            .records
+            .get(&turn_key(room, agent, prompt.id()))
+            .expect("replacement prompt must save its recovery record after a stale wait");
+        assert!(saved.settled());
+        assert!(
+            storage
+                .waiting_since(run, prompt.id())
+                .is_some_and(|(_, saved)| saved),
+            "replacement prompt must surface disk-full wait after a stale wait"
+        );
+        assert!(
+            !storage.cancel(run, "old-prompt"),
+            "old prompt must not cancel the replacement prompt's wait"
+        );
+        assert!(
+            storage.cancel(run, prompt.id()),
+            "Stop must cancel the replacement prompt after a stale wait"
+        );
+        assert!(
+            storage
+                .records
+                .get(&turn_key(room, agent, prompt.id()))
+                .is_some_and(|record| record.stopped()),
+            "Stop must write the stopped marker for the replacement prompt"
+        );
     }
 
     pub fn fill_stale_answer_slots_for_test(&self) {

@@ -145,11 +145,33 @@ impl KernelRuntimeState {
         let key = agent
             .zip(prompt_id.as_deref())
             .map(|(agent, id)| turn_key(session_id, agent, id));
-        let first = !storage
-            .runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(run);
+        // A late poll can reserve the retry lane without owning a turn.
+        // The first refusal for the current turn must still arm recovery and Stop.
+        let (first, retired) = {
+            let mut waits = storage.runs.lock().unwrap_or_else(PoisonError::into_inner);
+            let retired = if key.is_some() && waits.get(run).is_some_and(|w| w.key != key) {
+                waits.remove(run)
+            } else {
+                None
+            };
+            let first = !waits.contains_key(run);
+            let wait = waits.entry(run.to_owned()).or_insert_with(|| Wait {
+                key,
+                saved: false,
+                prompt_id,
+                jobs: Vec::new(),
+                since_ms: crate::session::unix_epoch_ms(),
+                after: Instant::now(),
+                delay: Duration::from_secs(1),
+                cancelled: false,
+            });
+            // The durable writer probes its own volume. A separately full history
+            // volume has no such signal, so back off its probes to once a minute.
+            wait.after = Instant::now() + wait.delay;
+            wait.delay = (wait.delay * 2).min(Duration::from_secs(60));
+            (first, retired)
+        };
+        let retired_key = retired.and_then(|wait| wait.key);
         let pending = if first {
             agent
                 .zip(provider.as_ref())
@@ -172,23 +194,12 @@ impl KernelRuntimeState {
         };
         {
             let mut waits = storage.runs.lock().unwrap_or_else(PoisonError::into_inner);
-            let wait = waits.entry(run.to_owned()).or_insert_with(|| Wait {
-                key,
-                saved: false,
-                prompt_id,
-                jobs: Vec::new(),
-                since_ms: crate::session::unix_epoch_ms(),
-                after: Instant::now(),
-                delay: Duration::from_secs(1),
-                cancelled: false,
-            });
-            if !wait.cancelled {
+            if let Some(wait) = waits
+                .get_mut(run)
+                .filter(|w| !w.cancelled && (key.is_none() || w.key == key))
+            {
                 wait.jobs.extend(jobs);
             }
-            // The durable writer probes its own volume. A separately full history
-            // volume has no such signal, so back off its probes to once a minute.
-            wait.after = Instant::now() + wait.delay;
-            wait.delay = (wait.delay * 2).min(Duration::from_secs(60));
         }
         if let Some((key, record)) = pending {
             let storage = storage.clone();
@@ -196,6 +207,9 @@ impl KernelRuntimeState {
             // The record lock orders this write with Stop and clear. Never
             // hold the shared activity map across file I/O or a blocking join.
             if let Err(error) = tokio::task::spawn_blocking(move || {
+                if let Some(old) = retired_key {
+                    storage.records.write(old, None);
+                }
                 let current = |w: &Wait| !w.cancelled && w.key == Some(key);
                 let saved = storage.records.write_if(key, Some(&record), || {
                     storage
