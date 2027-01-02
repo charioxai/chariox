@@ -5,7 +5,7 @@ import { existsSync } from "node:fs"
 import test from "node:test"
 import { tokenStyles } from "../../../styles/tokens.js"
 import { terminalOsStyles } from "../../styles.js"
-import { filesStyles } from "./files-styles.js"
+import { filesStyles, phoneFilesStyles } from "./files-styles.js"
 
 const chromiumPath = () =>
   [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
@@ -23,13 +23,13 @@ test("Files transfer percent readout keeps constant width from 0% to 100%", asyn
 
   for (const width of [1200, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 800 }, reducedMotion: "reduce" })
-    const html = (pct: string) => `<!doctype html><html data-theme="light"><head><style>${tokenStyles}${terminalOsStyles}${filesStyles}</style></head><body>
+    const html = (pct: string) => `<!doctype html><html data-theme="light"><head><style>${tokenStyles}${terminalOsStyles}${filesStyles}${phoneFilesStyles}</style></head><body>
       <div class="terminal-os"><div class="shell"><div class="files-toolbar" style="display:flex;align-items:center;gap:8px;width:360px">
-        <button type="button" class="window-action files-toolbar-action" data-files-transfers-toggle data-files-transfers-running="">
+        <button type="button" class="button-secondary files-toolbar-action" data-files-transfers-toggle data-files-transfers-running="">
           <span class="files-transfer-spinner"></span>
           <span class="files-transfers-percent" data-pct>${pct}</span>
         </button>
-        <button type="button" class="window-action files-toolbar-action" data-neighbor>New</button>
+        <button type="button" class="button-secondary files-toolbar-action" data-neighbor>New</button>
       </div></div></div></body></html>`
 
     const measure = () => page.evaluate(() => ({
