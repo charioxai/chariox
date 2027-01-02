@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { NavRowButton } from "../../design-system/NavRowButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { agentDisplayName } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
@@ -25,8 +26,8 @@ export const WorkflowMemberPicker = memo(function WorkflowMemberPicker({ session
   }
   const available = session.agents?.filter(agent => !workflow.nodes?.some(node => node.agent_id === agent.id)) ?? []
   const choices = <>
-    <ActionControl action="workflow.node"><button type="button" className="inner-list-row nav-row" disabled={busy} onClick={() => add(() => controller.addAgentNode(workflow.id))}><Icon name="plus" /><span>Create agent</span></button></ActionControl>
-    {available.map(agent => <ActionControl key={agent.id} action="workflow.node"><button type="button" className="inner-list-row nav-row" disabled={busy} aria-label={`Add ${agentDisplayName(agent)} from Room`} onClick={() => add(() => controller.design({ kind: "node_add", workflow_id: workflow.id, node: { id: crypto.randomUUID(), agent_id: agent.id, label: agentDisplayName(agent) } }))}><Icon name="agent" /><span>{agentDisplayName(agent)}</span><small>From Room</small></button></ActionControl>)}
+    <ActionControl action="workflow.node"><NavRowButton className="inner-list-row" disabled={busy} onClick={() => add(() => controller.addAgentNode(workflow.id))}><Icon name="plus" /><span>Create agent</span></NavRowButton></ActionControl>
+    {available.map(agent => <ActionControl key={agent.id} action="workflow.node"><NavRowButton className="inner-list-row" disabled={busy} aria-label={`Add ${agentDisplayName(agent)} from Room`} onClick={() => add(() => controller.design({ kind: "node_add", workflow_id: workflow.id, node: { id: crypto.randomUUID(), agent_id: agent.id, label: agentDisplayName(agent) } }))}><Icon name="agent" /><span>{agentDisplayName(agent)}</span><small>From Room</small></NavRowButton></ActionControl>)}
   </>
   return phone ? <Overlay label="Add to workflow" className="phone-workflow-picker" deferFocus="after-transition" onClose={added}>{choices}</Overlay>
     : <div ref={menu} role="menu" className="workflow-member-picker" aria-label="Add to workflow">{choices}</div>

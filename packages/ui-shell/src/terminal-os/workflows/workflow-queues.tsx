@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { Checkbox } from "../../design-system/Checkbox.js"
+import { TextField } from "../../design-system/TextField.js"
 import { memo, useEffect, useState } from "react"
 import type { RuntimeSessionSummary, RuntimeWorkflowPromptQueueDefinition } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
@@ -25,11 +28,11 @@ export const WorkflowQueues = memo(function WorkflowQueues({ session, workflowId
   }
   return <>
     <section className="workflow-settings-section" aria-label="Queues">
-      <header><span>Queues</span><ActionControl action="workflow.queue"><button type="button" className="button-secondary button-compact" disabled={busy} onClick={() => run(async () => { setBusy(true); try { await controller.refresh() } finally { setBusy(false) } })}><Icon name="history" /><span>Refresh</span></button></ActionControl></header>
+      <header><span>Queues</span><ActionControl action="workflow.queue"><ActionButton kind="secondary" compact disabled={busy} onClick={() => run(async () => { setBusy(true); try { await controller.refresh() } finally { setBusy(false) } })}><Icon name="history" /><span>Refresh</span></ActionButton></ActionControl></header>
       <div className="workflow-queue-create">
-        <input className="ui-input ui-input-compact" value={alias} aria-label="New queue alias" placeholder="Queue alias" onChange={event => setAlias(event.target.value)} />
-        <input className="ui-input ui-input-compact" value={priority} aria-label="New queue priority" type="number" step="1" onChange={event => setPriority(event.target.value)} />
-        <ActionControl action="workflow.queue"><button type="button" className="button-inverted button-compact" disabled={!alias.trim() || !priorityValue(priority)} onClick={() => { const name = alias.trim(); setAlias(""); void actions.add(name, Number(priority)).then(added => { if (!added) setAlias(now => now || name) }) }}><Icon name="plus" /><span>Add</span></button></ActionControl>
+        <TextField compact value={alias} aria-label="New queue alias" placeholder="Queue alias" onChange={event => setAlias(event.target.value)} />
+        <TextField compact value={priority} aria-label="New queue priority" type="number" step="1" onChange={event => setPriority(event.target.value)} />
+        <ActionControl action="workflow.queue"><ActionButton kind="inverted" compact disabled={!alias.trim() || !priorityValue(priority)} onClick={() => { const name = alias.trim(); setAlias(""); void actions.add(name, Number(priority)).then(added => { if (!added) setAlias(now => now || name) }) }}><Icon name="plus" /><span>Add</span></ActionButton></ActionControl>
       </div>
       <div className="workflow-queue-list">{queues.map(queue => {
         const id = queue.id
@@ -48,15 +51,15 @@ const QueueRow = memo(function QueueRow({ queue, id, hasPrompts, actions }: { re
   const name = queue.alias ?? id
   return <article className="workflow-queue-row" data-workflow-queue={id}>
     <div className="workflow-queue-fields">
-      <input className="ui-input ui-input-compact" value={alias} aria-label={`Alias for ${name} queue`} disabled={disabled} onChange={event => setAlias(event.target.value)} />
-      <input className="ui-input ui-input-compact" value={priority} aria-label={`Priority for ${name} queue`} type="number" step="1" disabled={disabled} onChange={event => setPriority(event.target.value)} />
+      <TextField compact value={alias} aria-label={`Alias for ${name} queue`} disabled={disabled} onChange={event => setAlias(event.target.value)} />
+      <TextField compact value={priority} aria-label={`Priority for ${name} queue`} type="number" step="1" disabled={disabled} onChange={event => setPriority(event.target.value)} />
     </div>
     <div className="workflow-queue-controls">
-      <label className="workflow-inspector-check"><input type="checkbox" aria-label={`Enable ${name} queue`} checked={queue.enabled !== false} disabled={disabled} onChange={event => void actions.edit(queue, { enabled: event.target.checked })} /><span>Enabled</span></label>
+      <label className="workflow-inspector-check"><Checkbox aria-label={`Enable ${name} queue`} checked={queue.enabled !== false} disabled={disabled} onChange={event => void actions.edit(queue, { enabled: event.target.checked })} /><span>Enabled</span></label>
       <span>
-        <ActionControl action="workflow.queue"><button type="button" className="button-inverted button-compact" disabled={disabled || !alias.trim() || !priorityValue(priority)} onClick={() => void actions.edit(queue, { alias: alias.trim(), priority: Number(priority) })}>Save</button></ActionControl>
-        <ActionControl action="workflow.queue"><button type="button" className="button-secondary button-compact" disabled={disabled} onClick={() => void actions.clear(queue)}>Clear</button></ActionControl>
-        {id !== "default" && queue.alias !== "default" ? <ActionControl action="workflow.queue"><button type="button" className="button-danger button-compact" disabled={disabled} aria-label={`Delete ${name} queue`} onClick={() => void actions.remove(queue, hasPrompts)}><Icon name="trash" /></button></ActionControl> : null}
+        <ActionControl action="workflow.queue"><ActionButton kind="inverted" compact disabled={disabled || !alias.trim() || !priorityValue(priority)} onClick={() => void actions.edit(queue, { alias: alias.trim(), priority: Number(priority) })}>Save</ActionButton></ActionControl>
+        <ActionControl action="workflow.queue"><ActionButton kind="secondary" compact disabled={disabled} onClick={() => void actions.clear(queue)}>Clear</ActionButton></ActionControl>
+        {id !== "default" && queue.alias !== "default" ? <ActionControl action="workflow.queue"><ActionButton kind="danger" compact disabled={disabled} aria-label={`Delete ${name} queue`} onClick={() => void actions.remove(queue, hasPrompts)}><Icon name="trash" /></ActionButton></ActionControl> : null}
       </span>
     </div>
   </article>
