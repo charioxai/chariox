@@ -137,44 +137,33 @@ impl KernelRuntimeState {
             effort,
             service_tier,
         };
-        let staged = owned
-            .prompt_state_owner
-            .with_active_prompt(session, agent_id, |active| {
-                if active.is_none() {
-                    return Ok(None);
-                }
-                let mut agents = owned.agent_store.write();
-                let current = agents.get_agent(agent_id)?;
-                let requested_matches = pending.provider == current.provider()
-                    && pending.model.as_deref() == current.model()
-                    && pending.effort.as_deref() == current.effort()
-                    && pending.service_tier.as_deref() == current.service_tier()
-                    && pending.account_profile == current.provider_account_profile();
-                let mut updated = current.clone();
-                updated.set_pending_profile((!requested_matches).then_some(pending));
-                let pending_commit = if updated != current {
-                    Some(owned.enqueue_agent_profile_record(&updated)?)
-                } else {
-                    None
-                };
-                Ok(Some((
-                    current,
-                    agents.restore_agent(updated),
-                    pending_commit,
-                )))
-            })?;
-        let Some((current, updated, pending_commit)) = staged else {
+        let staged = {
+            let _durable_guard = owned.agent_store.lock_durable_profile_write();
+            owned
+                .prompt_state_owner
+                .with_active_prompt(session, agent_id, |active| {
+                    if active.is_none() {
+                        return Ok(None);
+                    }
+                    let current = owned.agent_store.get_agent(agent_id)?;
+                    let requested_matches = pending.provider == current.provider()
+                        && pending.model.as_deref() == current.model()
+                        && pending.effort.as_deref() == current.effort()
+                        && pending.service_tier.as_deref() == current.service_tier()
+                        && pending.account_profile == current.provider_account_profile();
+                    let mut updated = current.clone();
+                    updated.set_pending_profile((!requested_matches).then_some(pending));
+                    if updated != current {
+                        owned.persist_agent_profile_record(&updated)?;
+                        let committed = owned.agent_store.write().restore_agent(updated);
+                        return Ok(Some((current, committed)));
+                    }
+                    Ok(Some((current, updated)))
+                })?
+        };
+        let Some((current, updated)) = staged else {
             return Ok(None);
         };
-        if let Some(pending_commit) = pending_commit {
-            if let Err(error) = pending_commit.wait() {
-                let mut agents = owned.agent_store.write();
-                if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                    agents.restore_agent(current);
-                }
-                return Err(error);
-            }
-        }
 
         let Some(pending) = updated.pending_profile() else {
             return Ok(Some(updated));
@@ -372,19 +361,12 @@ impl KernelRuntimeOwnedState {
         Ok(ended_run_id)
     }
 
-    pub fn enqueue_agent_profile_record(
-        &self,
-        agent: &AgentInstance,
-    ) -> Result<crate::durable_state::PendingDurableEvent, DaemonError> {
-        self.durable_state_store.enqueue_event(
+    pub fn persist_agent_profile_record(&self, agent: &AgentInstance) -> Result<(), DaemonError> {
+        self.durable_state_store.append_event(
             "agent.updated",
             Some(agent.id().to_string()),
             serde_json::json!({ "agent": agent, "capability_name": null }),
-        )
-    }
-
-    pub fn persist_agent_profile_record(&self, agent: &AgentInstance) -> Result<(), DaemonError> {
-        self.enqueue_agent_profile_record(agent)?.wait()?;
+        )?;
         Ok(())
     }
 
@@ -406,57 +388,50 @@ impl KernelRuntimeOwnedState {
         if let Some(pending) = before.pending_profile() {
             self.protect_deferred_window_downshift(session.id(), &before, pending)?;
         }
-        let applied = self
-            .prompt_state_owner
-            .with_active_prompt(session, agent_id, |active| {
-                if active.is_some() {
-                    return Ok(None);
-                }
-                let agent = self.agent_store.get_agent(agent_id)?;
-                let Some(pending) = agent.pending_profile() else {
-                    return Ok(None);
-                };
-                let source_account = self.agent_profile_source_account(&agent);
-                self.provider_store
-                    .mark_agent_runs_settings_stale(session.id(), agent_id);
+        let applied = {
+            let _durable_guard = self.agent_store.lock_durable_profile_write();
+            self.prompt_state_owner
+                .with_active_prompt(session, agent_id, |active| {
+                    if active.is_some() {
+                        return Ok(false);
+                    }
+                    let agent = self.agent_store.get_agent(agent_id)?;
+                    let Some(pending) = agent.pending_profile() else {
+                        return Ok(false);
+                    };
+                    let source_account = self.agent_profile_source_account(&agent);
+                    self.provider_store
+                        .mark_agent_runs_settings_stale(session.id(), agent_id);
 
-                let mut agents = self.agent_store.write();
-                let previous = agents.get_agent(agent_id)?;
-                if previous.pending_profile() != Some(pending) {
-                    return Ok(None);
-                }
-                let mut current = previous.clone();
-                let resume = current.provider_resume_state().after_profile_change(
-                    current.provider(),
-                    &source_account,
-                    current.model(),
-                    &pending.provider,
-                    &pending.account_profile,
-                    pending.model.as_deref(),
-                );
-                current.set_provider(pending.provider.clone());
-                current.set_account_profile(Some(pending.account_profile.clone()));
-                current.set_model(pending.model.clone());
-                current.set_effort(pending.effort.clone());
-                current.set_service_tier(pending.service_tier.clone());
-                current.set_provider_resume_state(resume);
-                current.set_pending_profile(None);
-                let pending_commit = self.enqueue_agent_profile_record(&current)?;
-                let updated = agents.restore_agent(current);
-                Ok(Some((previous, updated, pending_commit)))
-            })?;
-        let Some((previous, updated, pending_commit)) = applied else {
-            return Ok(false);
+                    let previous = self.agent_store.get_agent(agent_id)?;
+                    if previous.pending_profile() != Some(pending) {
+                        return Ok(false);
+                    }
+                    let mut current = previous.clone();
+                    let resume = current.provider_resume_state().after_profile_change(
+                        current.provider(),
+                        &source_account,
+                        current.model(),
+                        &pending.provider,
+                        &pending.account_profile,
+                        pending.model.as_deref(),
+                    );
+                    current.set_provider(pending.provider.clone());
+                    current.set_account_profile(Some(pending.account_profile.clone()));
+                    current.set_model(pending.model.clone());
+                    current.set_effort(pending.effort.clone());
+                    current.set_service_tier(pending.service_tier.clone());
+                    current.set_provider_resume_state(resume);
+                    current.set_pending_profile(None);
+                    self.persist_agent_profile_record(&current)?;
+                    self.agent_store.write().restore_agent(current);
+                    Ok(true)
+                })?
         };
-        if let Err(error) = pending_commit.wait() {
-            let mut agents = self.agent_store.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
+        if applied {
+            self.invalidate_workflow_copies_after_source_agent_change(session.id(), agent_id)?;
         }
-        self.invalidate_workflow_copies_after_source_agent_change(session.id(), agent_id)?;
-        Ok(true)
+        Ok(applied)
     }
 
     /// A deferred model change moves a settled session onto the new profile. When that is a

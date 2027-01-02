@@ -21,6 +21,9 @@ pub struct AgentServiceStore {
     inner: Arc<Mutex<AgentService>>,
     // Membership order is independent of roster reads while an addition commits to disk.
     membership_changes: Arc<Mutex<()>>,
+    // Serializes durable profile commits without blocking `agent_store` readers during disk I/O.
+    // Lock order: `durable_profile_writes` -> `prompt_state_owner` -> `provider_store` -> `agent_store`.
+    durable_profile_writes: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,24 @@ impl AgentServiceStore {
         Self {
             inner: Arc::new(Mutex::new(service)),
             membership_changes: Arc::new(Mutex::new(())),
+            durable_profile_writes: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn lock_durable_profile_write(&self) -> MutexGuard<'_, ()> {
+        crate::runtime::checked_lock::lock_watched(
+            "agent_durable_profile_writes",
+            &self.durable_profile_writes,
+        )
+        .expect("agent durable profile write lock poisoned")
+    }
+
+    fn install_committed_agent(&self, agent_id: &str, updated: AgentInstance) -> AgentInstance {
+        let mut agents = self.write();
+        if agents.get_agent(agent_id).is_ok() {
+            agents.restore_agent(updated)
+        } else {
+            updated
         }
     }
 
@@ -144,21 +165,23 @@ impl AgentServiceStore {
         old: &str,
         stored: &AgentInstance,
     ) -> Result<(), DaemonError> {
-        let pending = {
-            let mut agents = self.write();
-            agents.enroll_agent_owner(stored.id(), old, stored.owner_user_id());
-            match agents.get_agent(stored.id()) {
-                Ok(current) if current != *stored => Some(durable_state_store.enqueue_event(
-                    "agent.updated",
-                    Some(stored.id().to_owned()),
-                    serde_json::json!({ "agent": &current }),
-                )?),
-                // The same, or removed meanwhile.
-                _ => None,
-            }
+        let _durable_guard = self.lock_durable_profile_write();
+        let Ok(previous) = self.get_agent(stored.id()) else {
+            return Ok(());
         };
-        if let Some(pending) = pending {
-            pending.wait()?;
+        let mut updated = previous.clone();
+        if updated.owner_user_id() == old {
+            updated.set_owner_user_id(stored.owner_user_id());
+        }
+        if updated != *stored {
+            durable_state_store.append_event(
+                "agent.updated",
+                Some(stored.id().to_owned()),
+                serde_json::json!({ "agent": &updated }),
+            )?;
+        }
+        if updated != previous {
+            let _ = self.install_committed_agent(stored.id(), updated);
         }
         Ok(())
     }
@@ -398,16 +421,16 @@ impl AgentServiceStore {
         provider_run_id: Option<&str>,
         reason: Option<&str>,
     ) -> Result<AgentInstance, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
-        let updated = agents.set_agent_runtime_profile_with_account_profile(
-            agent_id,
-            provider,
-            model,
-            effort,
-            account_profile,
-            resume_state,
-        )?;
+        let _durable_guard = self.lock_durable_profile_write();
+        let previous = self.get_agent(agent_id)?;
+        let mut updated = previous.clone();
+        updated.set_provider(provider.to_string());
+        updated.set_model(model);
+        updated.set_effort(effort);
+        if account_profile.is_some() {
+            updated.set_account_profile(account_profile);
+        }
+        updated.set_provider_resume_state(resume_state);
         // Every provider poll repeats the resume state; only a change is history.
         if updated == previous {
             return Ok(updated);
@@ -419,26 +442,12 @@ impl AgentServiceStore {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        let pending = match durable_state_store.enqueue_event(
+        durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             payload,
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
-        Ok(updated)
+        )?;
+        Ok(self.install_committed_agent(agent_id, updated))
     }
 
     /// Syncs an agent's durable runtime profile from a provider run that just finished launching.
@@ -451,12 +460,13 @@ impl AgentServiceStore {
         agent_id: &str,
         run: &crate::provider::RuntimeProviderRun,
     ) -> Result<AgentInstance, DaemonError> {
+        let _durable_guard = self.lock_durable_profile_write();
         let account_selection =
             crate::account_profile::provider_account_selection_for_run(run).to_string();
-        let (mut agents, previous, updated) = {
-            // Re-check live `settings_stale` and `Ended` under `provider_store` before acquiring
+        let (previous, updated) = {
+            // Re-check live `settings_stale` and `Ended` under `provider_store` before reading
             // `agent_store` (matching `provider_store` -> `agent_store` lock order), then
-            // release `provider_store` before appending to SQLite.
+            // release both locks before appending to SQLite.
             let providers = provider_store.map(crate::provider::ProviderProcessServiceStore::read);
             let run_settings_stale = run.settings_stale()
                 || run.state() == crate::provider::ProviderRunState::Ended
@@ -466,9 +476,10 @@ impl AgentServiceStore {
                             || live.state() == crate::provider::ProviderRunState::Ended
                     })
                 });
-            let mut agents = self.write();
-            let previous = agents.get_agent(agent_id)?;
-            let updated = if run_settings_stale {
+            let previous = self.get_agent(agent_id)?;
+            drop(providers);
+            let mut updated = previous.clone();
+            if run_settings_stale {
                 if (previous.provider(), previous.provider_account_profile())
                     != (run.provider(), account_selection.as_str())
                     || run.resume_state().is_empty()
@@ -478,7 +489,7 @@ impl AgentServiceStore {
                 let merged_resume = run
                     .resume_state()
                     .with_preserved_remembered_sessions(previous.provider_resume_state());
-                agents.set_agent_provider_resume_state(agent_id, merged_resume)?
+                updated.set_provider_resume_state(merged_resume);
             } else {
                 let same_provider_family =
                     crate::provider::canonical_provider_family(run.provider())
@@ -509,41 +520,23 @@ impl AgentServiceStore {
                     run.resume_state()
                         .with_preserved_remembered_sessions(&transitioned)
                 };
-                agents.set_agent_runtime_profile_with_account_profile(
-                    agent_id,
-                    run.provider(),
-                    model,
-                    effort,
-                    Some(account_selection),
-                    merged_resume,
-                )?
-            };
-            drop(providers);
-            (agents, previous, updated)
+                updated.set_provider(run.provider().to_string());
+                updated.set_model(model);
+                updated.set_effort(effort);
+                updated.set_account_profile(Some(account_selection));
+                updated.set_provider_resume_state(merged_resume);
+            }
+            (previous, updated)
         };
         if updated == previous {
             return Ok(updated);
         }
-        let pending = match durable_state_store.enqueue_event(
+        durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": run.id() }),
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
-        Ok(updated)
+        )?;
+        Ok(self.install_committed_agent(agent_id, updated))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -559,8 +552,8 @@ impl AgentServiceStore {
         effort: Option<String>,
         service_tier: Option<String>,
     ) -> Result<AgentInstance, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
+        let _durable_guard = self.lock_durable_profile_write();
+        let previous = self.get_agent(agent_id)?;
         if previous.provider() != expected_provider
             || previous.provider_account_profile() != expected_account_profile
             || previous.model() != expected_model
@@ -568,38 +561,29 @@ impl AgentServiceStore {
         {
             return Ok(previous);
         }
-        let updated = agents.set_agent_model_selection(agent_id, model, effort, service_tier)?;
+        let mut updated = previous.clone();
+        updated.set_model(model);
+        updated.set_effort(effort);
+        if service_tier.is_some() {
+            updated.set_service_tier(service_tier);
+        }
         if updated == previous {
             return Ok(updated);
         }
-        let pending = match durable_state_store.enqueue_event(
+        durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated }),
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
-        Ok(updated)
+        )?;
+        Ok(self.install_committed_agent(agent_id, updated))
     }
 
     /// MP-08 / MP-10 / MP-11: native identity confirmation does not change
     /// the selected provider, model, effort or account, including on workers.
     /// A process launched under another provider or account than the agent now selects (the
     /// selection changed while its turn ran) reports an identity that belongs to the old
-    /// selection: it is not recorded. The check shares the lock with the write, so a profile
-    /// change cannot land between them.
+    /// selection: it is not recorded. The check shares the durable profile write lock with
+    /// the commit, so a profile change cannot land between them.
     pub fn set_agent_provider_resume_state_durably(
         &self,
         durable_state_store: &DurableKernelStateStore,
@@ -608,41 +592,28 @@ impl AgentServiceStore {
         provider_run_id: &str,
         run_selection: (&str, &str),
     ) -> Result<AgentInstance, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
+        let _durable_guard = self.lock_durable_profile_write();
+        let previous = self.get_agent(agent_id)?;
         if (previous.provider(), previous.provider_account_profile()) != run_selection {
             return Ok(previous);
         }
         let merged_resume =
             resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
-        let updated = agents.set_agent_provider_resume_state(agent_id, merged_resume)?;
+        let mut updated = previous.clone();
+        updated.set_provider_resume_state(merged_resume);
         if updated == previous {
             return Ok(updated);
         }
-        let pending = match durable_state_store.enqueue_event(
+        durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": provider_run_id }),
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
-        Ok(updated)
+        )?;
+        Ok(self.install_committed_agent(agent_id, updated))
     }
 
     /// Atomically updates only a single provider session identity inside `provider_resume_state`
-    /// under `agent_store.write()` while verifying `(provider, account_profile)` still matches.
+    /// under `durable_profile_writes` while verifying `(provider, account_profile)` still matches.
     pub fn set_agent_provider_session_id_durably(
         &self,
         durable_state_store: &DurableKernelStateStore,
@@ -652,8 +623,8 @@ impl AgentServiceStore {
         expected_selection: (&str, &str),
         reason: Option<&str>,
     ) -> Result<AgentInstance, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
+        let _durable_guard = self.lock_durable_profile_write();
+        let previous = self.get_agent(agent_id)?;
         if (previous.provider(), previous.provider_account_profile()) != expected_selection {
             return Ok(previous);
         }
@@ -666,7 +637,8 @@ impl AgentServiceStore {
         }
         let merged_resume =
             resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
-        let updated = agents.set_agent_provider_resume_state(agent_id, merged_resume)?;
+        let mut updated = previous.clone();
+        updated.set_provider_resume_state(merged_resume);
         if updated == previous {
             return Ok(updated);
         }
@@ -674,26 +646,12 @@ impl AgentServiceStore {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        let pending = match durable_state_store.enqueue_event(
+        durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             payload,
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
-        Ok(updated)
+        )?;
+        Ok(self.install_committed_agent(agent_id, updated))
     }
 
     pub fn clear_provider_resume_state_durably_if_matches(
@@ -705,8 +663,8 @@ impl AgentServiceStore {
         provider_run_id: &str,
         reason: &str,
     ) -> Result<ProviderResumeClearOutcome, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
+        let _durable_guard = self.lock_durable_profile_write();
+        let previous = self.get_agent(agent_id)?;
         let current_provider_session_id = previous
             .provider_resume_state()
             .provider_session_id(provider)
@@ -730,8 +688,9 @@ impl AgentServiceStore {
         let replacement_resume_state = previous
             .provider_resume_state()
             .without_provider_session_id(provider);
-        let updated = agents.set_agent_provider_resume_state(agent_id, replacement_resume_state)?;
-        let pending = match durable_state_store.enqueue_event(
+        let mut updated = previous.clone();
+        updated.set_provider_resume_state(replacement_resume_state);
+        durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({
@@ -739,21 +698,8 @@ impl AgentServiceStore {
                 "provider_run_id": provider_run_id,
                 "reason": reason,
             }),
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
+        )?;
+        let _ = self.install_committed_agent(agent_id, updated);
         Ok(ProviderResumeClearOutcome::Cleared)
     }
 
@@ -880,31 +826,19 @@ impl AgentServiceStore {
         agent_id: &str,
         next: impl FnOnce(&AgentInstance) -> Option<Option<UsageLimitStop>>,
     ) -> Result<Option<AgentInstance>, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
-        let Some(updated) = agents.change_usage_limit_stop(agent_id, |_| next(&previous))? else {
+        let _durable_guard = self.lock_durable_profile_write();
+        let previous = self.get_agent(agent_id)?;
+        let Some(changed) = next(&previous) else {
             return Ok(None);
         };
-        let pending = match durable_state_store.enqueue_event(
+        let mut updated = previous.clone();
+        updated.set_usage_limit_stop(changed);
+        durable_state_store.append_event(
             "agent.updated",
             Some(agent_id.to_string()),
             serde_json::json!({ "agent": &updated }),
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                agents.restore_agent(previous);
-                return Err(error);
-            }
-        };
-        drop(agents);
-        if let Err(error) = pending.wait() {
-            let mut agents = self.write();
-            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
-                agents.restore_agent(previous);
-            }
-            return Err(error);
-        }
-        Ok(Some(updated))
+        )?;
+        Ok(Some(self.install_committed_agent(agent_id, updated)))
     }
 
     pub fn set_agent_substitution_timeout(

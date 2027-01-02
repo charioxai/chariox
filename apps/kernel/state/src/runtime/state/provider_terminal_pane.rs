@@ -78,27 +78,13 @@ impl KernelRuntimeState {
             )?;
         }
         if let Some(service_tier) = service_tier {
-            let pending_commit = {
-                let mut agents = owned.agent_store.write();
-                let previous = agents.get_agent(&agent_id)?;
-                if previous.service_tier() != Some(service_tier.as_str()) {
-                    let mut current = previous.clone();
-                    current.set_service_tier(Some(service_tier));
-                    let pending = owned.enqueue_agent_profile_record(&current)?;
-                    let updated = agents.restore_agent(current);
-                    Some((previous, updated, pending))
-                } else {
-                    None
-                }
-            };
-            if let Some((previous, updated, pending)) = pending_commit {
-                if let Err(error) = pending.wait() {
-                    let mut agents = owned.agent_store.write();
-                    if agents.get_agent(&agent_id).is_ok_and(|cur| cur == updated) {
-                        agents.restore_agent(previous);
-                    }
-                    return Err(error);
-                }
+            let _durable_guard = owned.agent_store.lock_durable_profile_write();
+            let previous = owned.agent_store.get_agent(&agent_id)?;
+            if previous.service_tier() != Some(service_tier.as_str()) {
+                let mut current = previous.clone();
+                current.set_service_tier(Some(service_tier));
+                owned.persist_agent_profile_record(&current)?;
+                owned.agent_store.write().restore_agent(current);
             }
         }
         let scope_changed = execution_mode.is_some() || permission_level.is_some();

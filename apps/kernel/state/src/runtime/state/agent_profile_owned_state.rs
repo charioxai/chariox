@@ -479,22 +479,17 @@ impl KernelRuntimeOwnedState {
     }
 
     /// MP-08 / MP-10 / MP-11: an idle native run may confirm another identity
-    /// after a selection-only commit. Read the current agent and enqueue its
-    /// `agent.updated` event into the durable writer FIFO while holding
-    /// `agent_store.read()` (non-blocking `try_send`), then drop the lock
-    /// before waiting for the disk commit so stalled storage cannot starve
-    /// reads or writes.
+    /// after a selection-only commit. Serialize against concurrent durable
+    /// profile writers via `durable_profile_writes` without holding
+    /// `agent_store` across disk I/O so readers stay unblocked when storage
+    /// stalls.
     pub fn persist_current_local_agent_profile(
         &self,
         agent_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let (agent, pending) = {
-            let agents = self.agent_store.read();
-            let agent = agents.get_agent(agent_id)?;
-            let pending = self.enqueue_agent_profile_record(&agent)?;
-            (agent, pending)
-        };
-        pending.wait()?;
+        let _durable_guard = self.agent_store.lock_durable_profile_write();
+        let agent = self.agent_store.get_agent(agent_id)?;
+        self.persist_agent_profile_record(&agent)?;
         Ok(agent)
     }
 

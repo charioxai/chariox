@@ -1370,6 +1370,46 @@ async fn row2841_persist_current_local_agent_profile_does_not_hold_agent_store_l
     assert_eq!(native_updated.model(), Some("concurrent-confirmed-model"));
     let _ = native_enqueued_rx.recv();
 
+    // Verify that a failed durable profile commit never exposes uncommitted state in agent_store.
+    router
+        .runtime_state()
+        .durable_state_store()
+        .set_writer_fatal_for_test(true);
+    let failed_update = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_durably(
+            router.runtime_state().durable_state_store(),
+            &agent_id,
+            &provider,
+            Some("uncommitted-failed-model".to_string()),
+            None,
+            None,
+            crate::provider::ProviderResumeState::from_codex_thread_id("uncommitted-conv"),
+            Some("provider-run-failed"),
+            Some("failed write must not mutate live agent_store"),
+        );
+    assert!(
+        failed_update.is_err(),
+        "fenced writer must reject profile write"
+    );
+    let live_after_failure = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent remains readable");
+    assert_eq!(
+        live_after_failure.model(),
+        Some("concurrent-confirmed-model"),
+        "failed durable profile write must leave live agent_store at last committed state"
+    );
+    assert_eq!(
+        live_after_failure.provider_resume_state().codex_thread_id(),
+        Some("native-conv-row2841"),
+    );
+
     // Restart from durable SQLite and verify the native confirmation's model and conversation
     // binding are preserved (FIFO order kept agent.updated ahead of agent.runtime_profile_updated).
     drop(router);
