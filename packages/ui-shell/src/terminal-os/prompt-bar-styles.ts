@@ -37,7 +37,8 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus, .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
 .terminal-os .prompt-bar .prompt-unlocked-talk-lead { display: flex; align-items: center; gap: var(--size-8); flex: 1 1 auto; min-width: 0; min-height: var(--density-row); }
 .terminal-os .prompt-bar .prompt-unlocked-talk-status { flex: 0 0 auto; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.terminal-os .prompt-bar .prompt-unlocked-talk-lead .dictation-waveform { flex: 1 1 auto; min-width: 0; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-words { flex: 1 1 auto; min-width: 0; color: var(--ink); white-space: nowrap; overflow: hidden; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-lead .dictation-waveform { flex: 0 1 72px; min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { grid-column: auto; grid-row: auto; flex: 0 0 auto; gap: var(--size-2); }
 .terminal-os .prompt-bar .prompt-setting > :is(.icon, .provider-icon, .kernel-status-dot) { flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-setting > .provider-icon:empty { display: none; }

@@ -994,7 +994,7 @@ test("Row 2501: unlocked Nothing heard. banner in Prompt bar clears on next pres
   assert.equal(bannerText(), null)
 })
 
-test("row 2557: on a phone, listening hint names microphone-done and power-cancel, and tapping mic finishes instead of swiping", async t => {
+test("row 2557 / 2562: on a phone, listening hint names Power or tap when done, and tapping mic finishes instead of swiping", async t => {
   const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
   const asked: unknown[] = []
   let shown: Record<string, unknown> | undefined
@@ -1026,7 +1026,7 @@ test("row 2557: on a phone, listening hint names microphone-done and power-cance
 
   assert.equal(
     shell.doc.querySelector(".device-lock-talk-hint")?.textContent,
-    "Tap the microphone when done. Press the power button to cancel.",
+    "Press the power button or tap when done.",
   )
   assert.equal(
     shell.doc.querySelector("[data-action='lock-talk-stop']")?.getAttribute("aria-label"),
@@ -1076,6 +1076,73 @@ test("row 2562: unlocked Talk listening shows Done speaking and moves status to 
     shell.doc.querySelector("[data-unlocked-talk-status]")?.textContent,
     "Understanding…",
     "tapping Done speaking while listening moves status to Understanding…",
+  )
+})
+
+test("row 2562: lock screen listening hint says Power or tap when done, never cancel", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
+  const says = async (lock: Record<string, unknown>) => {
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed",
+        resource: "device_area",
+        params: { area: "lock" },
+        revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await says(locked)
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-device-lock-screen]"); i++) await says(locked)
+  await says({ ...locked, talk: { state: "listening", words: "Check my calendar today.", agent: "Sol", levels: [20, 40] } })
+  assert.equal(
+    shell.doc.querySelector(".device-lock-talk-hint")?.textContent,
+    "Press the power button or tap when done.",
+    "lock screen listening hint on phone must say Power finishes, not cancels",
+  )
+  await says({ ...locked, talk: { state: "answering", words: "Check my calendar today.", agent: "Sol", answer: "You have one meeting." } })
+  assert.equal(
+    shell.doc.querySelector(".device-lock-talk-hint")?.textContent,
+    "Press the power button or tap to stop.",
+  )
+})
+
+test("row 3150: unlocked prompt bar keeps understood words in sight while listening", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
+  const unlocked = { ...locked, locked: false, chariox_locked: false, talk_while_locked: false }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await act(async () => {
+    shell.kernel.emit({
+      event: "kernel_resource_changed",
+      resource: "device_area",
+      params: { area: "lock" },
+      revision: "r3150-words",
+      body: {
+        snapshot: {
+          data: {
+            result: {
+              op: "lock",
+              lock: {
+                ...unlocked,
+                talk: { state: "listening", agent: "Sol", words: "Check my calendar today.", levels: [20, 40] },
+              },
+            },
+          },
+        },
+      },
+    } as never)
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(
+    shell.doc.querySelector("[data-unlocked-talk-words]")?.textContent,
+    "Check my calendar today.",
+    "unlocked Prompt bar must keep understood words visibly in sight while listening",
   )
 })
 
