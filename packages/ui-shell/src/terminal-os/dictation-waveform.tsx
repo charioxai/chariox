@@ -203,17 +203,16 @@ export const DictationInlineControls = memo(function DictationInlineControls({
       ) : null}
       <DictationWaveform phase={phase} levels={levels} levelFeed={levelFeed} />
       {phase === "listening" ? (
-        <button
-          type="button"
+        <ToolbarButton
           className="dictation-inline-stop"
           data-action={stopAction}
-          aria-label="Stop microphone"
+          label="Stop microphone"
           onMouseDown={event => event.preventDefault()}
           onPointerDown={event => event.preventDefault()}
           onClick={onStop}
         >
           Stop
-        </button>
+        </ToolbarButton>
       ) : null}
     </div>
   )

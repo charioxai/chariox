@@ -3,6 +3,7 @@
 // The ancestry of a sub-agent in its pane's header, from the Room agent down: "agent-1 > planner > search". Every
 // ancestor opens its own pane (including depth-2+ and finished parents); long names clip individually so no parent is
 // ever hidden behind a non-clickable ellipsis, while the whole path stays in the tooltip.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { memo } from "react"
 import type { AgentPathStep } from "./sub-agent-path.js"
@@ -22,7 +23,7 @@ export const AgentPath = memo(function AgentPath({ path, open }: { readonly path
     <strong className="agent-path" data-agent-path data-tooltip={full} data-tooltip-overflow data-tooltip-placement="bottom">
       {ancestors.map(step => (
         <span key={step.id} className="agent-path-step">
-          <ActionControl action="room.agent_select"><button type="button" className="agent-path-link" data-action="open-ancestor" data-agent-id={step.id} aria-label={`Open ${step.name}`} onPointerDown={event => event.stopPropagation()} onClick={() => open(step.id)}>{clip(step.name, ancestorRoom)}</button></ActionControl>
+          <ActionControl action="room.agent_select"><ToolbarButton className="agent-path-link" data-action="open-ancestor" data-agent-id={step.id} label={`Open ${step.name}`} onPointerDown={event => event.stopPropagation()} onClick={() => open(step.id)}>{clip(step.name, ancestorRoom)}</ToolbarButton></ActionControl>
           <span className="agent-path-sep" aria-hidden="true"> &gt; </span>
         </span>
       ))}

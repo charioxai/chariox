@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { noteMime, noteOnlyPrompt, type PendingUserPrompt, type PromptAttachment } from "@chariox/terminal-domain"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { formatSentAt } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 import { PaneImage } from "./pane-images.js"
 import { PromptWithCode, promptHasCode } from "./room-transcript.js"
@@ -123,14 +124,13 @@ const PendingTurn = memo(function PendingTurn({ row, starting, stopping }: { rea
     <TurnMeta>
       <span className="ap-meta-text">{pendingMeta(row, slow, starting, stopping)}</span>
       {row.cancel ? (
-        <button
-          type="button"
+        <OpenArea
           className="ap-meta-cancel"
           data-action="cancel-pending-upload"
           onClick={event => { event.stopPropagation(); row.cancel?.() }}
         >
           Cancel
-        </button>
+        </OpenArea>
       ) : null}
     </TurnMeta>
   </article>

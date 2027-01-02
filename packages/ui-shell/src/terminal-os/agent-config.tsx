@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The provider icon in a pane header. Its menu lists the agent's settings and the Archive and Delete actions.
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 
 import type { AgentRef, Navigator, RoomAgent, RoomSession, RoomTranscript } from "@chariox/terminal-domain"
 
@@ -34,8 +35,8 @@ export const AgentConfig = memo(function AgentConfig({ ready = true, agent, sess
     <span className="agent-config">
       <span className="pane-status" data-idle={idle ? "true" : undefined}>{status}</span>
       <span className="agent-config-details">
-        <ActionControl action="agent.setting"><button ref={trigger} type="button" className="agent-config-menu-trigger" data-tooltip-shortcut="agentSettings" data-tooltip={`${agent.provider} options`} aria-label={`${agent.provider} options for ${agent.name}`} aria-haspopup="menu" aria-expanded={menu}
-          onPointerDown={event => event.stopPropagation()} onClick={() => setMenu(open => !open)}><ProviderIcon provider={agent.provider} /></button></ActionControl>
+        <ActionControl action="agent.setting"><ToolbarButton ref={trigger} className="agent-config-menu-trigger" data-tooltip-shortcut="agentSettings" data-tooltip={`${agent.provider} options`} label={`${agent.provider} options for ${agent.name}`} aria-haspopup="menu" aria-expanded={menu}
+          onPointerDown={event => event.stopPropagation()} onClick={() => setMenu(open => !open)}><ProviderIcon provider={agent.provider} /></ToolbarButton></ActionControl>
       </span>
       {menu && deskActive && trigger.current ? <OpenAgentMenu session={session} agent={agent} ready={ready} navigator={navigator} target={target} trigger={trigger.current} onClose={close} /> : null}
     </span>
@@ -52,8 +53,8 @@ export const SubAgentConfig = memo(function SubAgentConfig({ deskActive = true, 
     <span className="agent-config">
       <span className="pane-status" data-idle={idle ? "true" : undefined}>{status}</span>
       <span className="agent-config-details">
-        <ActionControl action="agent.setting"><button ref={trigger} type="button" className="agent-config-menu-trigger" data-tooltip-shortcut="agentSettings" data-tooltip={`${settings.provider} options`} aria-label={`${settings.provider} options for ${name}`} aria-haspopup="menu" aria-expanded={menu}
-          onPointerDown={event => event.stopPropagation()} onClick={() => setMenu(open => !open)}><ProviderIcon provider={settings.provider} /></button></ActionControl>
+        <ActionControl action="agent.setting"><ToolbarButton ref={trigger} className="agent-config-menu-trigger" data-tooltip-shortcut="agentSettings" data-tooltip={`${settings.provider} options`} label={`${settings.provider} options for ${name}`} aria-haspopup="menu" aria-expanded={menu}
+          onPointerDown={event => event.stopPropagation()} onClick={() => setMenu(open => !open)}><ProviderIcon provider={settings.provider} /></ToolbarButton></ActionControl>
       </span>
       {menu && deskActive && trigger.current ? <subAgentOptionsMenuSurface.Surface name={name} settings={settings} trigger={trigger.current} onClose={close} /> : null}
     </span>

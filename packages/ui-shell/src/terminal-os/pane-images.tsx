@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useContext, useEffect, useRef, useState } from "react"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -57,7 +58,7 @@ export const PaneImage = memo(function PaneImage({ src, caption, drawn = false, 
   const picture = preview?.pictures[preview.index]
   return <>
     <span ref={figure} className={drawn ? "ap-figure drawn" : "ap-figure"}>
-      <ActionControl action="pane.image_preview"><button ref={buttonRef} type="button" className={src ? "ap-thumbnail" : "ap-thumbnail ap-image-loading"} disabled={!src} aria-busy={!src} data-pane-image={src} data-image-caption={caption} aria-label={src ? `Preview ${caption || "image"}` : `Loading ${caption}`} onClick={event => {
+      <ActionControl action="pane.image_preview"><OpenArea ref={buttonRef} className={src ? "ap-thumbnail" : "ap-thumbnail ap-image-loading"} disabled={!src} aria-busy={!src} data-pane-image={src} data-image-caption={caption} aria-label={src ? `Preview ${caption || "image"}` : `Loading ${caption}`} onClick={event => {
         event.preventDefault(); event.stopPropagation()
         openPreview(event.currentTarget)
       }} onKeyDown={event => {
@@ -65,7 +66,7 @@ export const PaneImage = memo(function PaneImage({ src, caption, drawn = false, 
         if (event.key === " ") { event.preventDefault(); event.currentTarget.click() }
       }}>
         {src ? <img src={src} alt={caption} loading="lazy" decoding="async" onError={() => { reportUiError("pane-image", src); setFailed(true) }} /> : null}
-      </button></ActionControl>
+      </OpenArea></ActionControl>
       {showCaption && src ? <span className="ap-image-caption">{caption}</span> : null}
     </span>
     {picture ? <Overlay label="Image preview" className="app-popup ap-image-preview" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={close}>

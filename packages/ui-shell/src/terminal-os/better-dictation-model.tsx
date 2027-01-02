@@ -3,6 +3,7 @@
 // On a phone: the better speech model beside the small one, what it needs, and the way back.
 import { useState } from "react"
 import type { DictationBetterModel } from "@chariox/terminal-domain"
+import { NavRowButton } from "../design-system/NavRowButton.js"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
@@ -28,13 +29,13 @@ export function BetterDictationModel({ better, busy, download, use }: {
     if (better.inUse && !better.smallModelReady) return <div className="status-row" role="status"><Icon name="mic" /><span>Using the better model</span></div>
     return <>
       <div className="status-row" role="status"><Icon name="mic" /><span>{better.inUse ? "Using the better model" : "Using the small model"}</span></div>
-      <ActionControl action="dictation.configure"><button type="button" className="nav-row nav-row-primary" data-action="change-dictation-model" disabled={busy} onClick={() => use(!better.inUse)}><span>{better.inUse ? "Use the small model" : "Use the better model"}</span></button></ActionControl>
+      <ActionControl action="dictation.configure"><NavRowButton className="nav-row-primary" data-action="change-dictation-model" disabled={busy} onClick={() => use(!better.inUse)}><span>{better.inUse ? "Use the small model" : "Use the better model"}</span></NavRowButton></ActionControl>
     </>
   }
   return <>
     <p className="menu-status-note" data-better-model-note>A better model makes about half as many mistakes. It needs {gigabytes(better.freeBytesNeeded)} of free space, and {gigabytes(better.memoryBytes)} of memory while it listens. Parakeet v3 by NVIDIA, licence CC BY 4.0.</p>
     {better.model.state === "failed" ? <div className="status-row" role="alert"><span>{better.model.reason}</span></div> : null}
     {askMobileData ? <div className="status-row" role="alert"><span>This phone is not on Wi-Fi.</span></div> : null}
-    <ActionControl action="dictation.configure"><button type="button" className="nav-row nav-row-primary" data-action="download-better-dictation-model" disabled={busy} onClick={() => start(askMobileData)}><Icon name="mic" /><span>{askMobileData ? `Download over mobile data (${megabytes(better.sizeBytes)})` : `Download the better model (${megabytes(better.sizeBytes)})`}</span></button></ActionControl>
+    <ActionControl action="dictation.configure"><NavRowButton className="nav-row-primary" data-action="download-better-dictation-model" disabled={busy} onClick={() => start(askMobileData)}><Icon name="mic" /><span>{askMobileData ? `Download over mobile data (${megabytes(better.sizeBytes)})` : `Download the better model (${megabytes(better.sizeBytes)})`}</span></NavRowButton></ActionControl>
   </>
 }

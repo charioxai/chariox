@@ -3,6 +3,7 @@
 // The stripe of an agent pane for a provider usage limit that stopped its turn. The kernel owns the stop and answers each
 // decision by updating the agent, so every client of the Room shows the same stripe and nothing here is remembered.
 import { memo } from "react"
+import { ActionButton } from "../design-system/ActionButton.js"
 import type { AgentRef, Navigator, RoomAgent, RoomSession, RoomUsageLimit, UsageLimitAction } from "@chariox/terminal-domain"
 import { usageLimitWording } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -14,7 +15,7 @@ export const UsageLimitStripe = memo(function UsageLimitStripe({ navigator, sess
   const decision = useUsageLimitDecision(navigator, agent, session)
   const alternatives = useUsageLimitAlternatives(navigator, agent, model, limit)
   const button = (action: UsageLimitAction, label: string, primary = false) => (
-    <ActionControl key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} action="agent.usage_limit"><button type="button" className={primary ? "button-inverted button-compact" : "button-secondary button-compact"} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</button></ActionControl>
+    <ActionControl key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} action="agent.usage_limit"><ActionButton kind={primary ? "inverted" : "secondary"} compact data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</ActionButton></ActionControl>
   )
   const nowMs = Date.now()
   const wording = usageLimitWording(limit, localTime, nowMs)
