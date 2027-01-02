@@ -191,6 +191,9 @@ class OwnPicture:
             place = self._place(look["box"], size)
             self._buttons[part] = self._button(part, buttons[part], call, look, base, place)
             self._box.put(self._buttons[part], place["x"], place["y"])
+        if "hang_up_icon" in parts and "box" in parts["hang_up_icon"]:
+            place = self._place(parts["hang_up_icon"]["box"], size)
+            self._box.put(self._icon("hang_up_icon", base, place), place["x"], place["y"])
         if before is not None:
             self._window.remove(before)
             before.destroy()
@@ -215,9 +218,9 @@ class OwnPicture:
             "avatar": initials(name),
         }
         two_lines = "name" in parts and self._two_lines(texts["name"], parts["name"], size)
-        buttons = {"answer", "decline", "hang_up"}
+        fixed_parts = {"answer", "decline", "hang_up", "hang_up_icon"}
         for part, look in parts.items():
-            if "box" not in look or part in buttons or (part == "time" and not self._status_height):
+            if "box" not in look or part in fixed_parts or (part == "time" and not self._status_height):
                 continue
             place = self._place(look["box"], size, two_lines)
             if "svg" in look:
