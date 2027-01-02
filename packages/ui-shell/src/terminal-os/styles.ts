@@ -195,9 +195,15 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .app-install-title-group { min-width: 0; display: grid; gap: calc(var(--px) * 2); }
 .terminal-os .app-install-heading { margin: 0; font-weight: 600; color: var(--ink); line-height: 1.3; }
 .terminal-os .app-install-machine { display: block; margin: 0; color: var(--muted); }
-.terminal-os .notice-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--density-gap); }
-.terminal-os .notice-detail-source { min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
-.terminal-os .notice-detail-time { flex: none; margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.terminal-os [data-notice-detail] > .app-popup-body { grid-template-columns: minmax(0, 1fr); }
+.terminal-os .notice-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--density-gap); min-width: 0; }
+.terminal-os .notice-detail-head:has(.center-origin-badge) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--density-gap); row-gap: calc(var(--density-pad-block) * 0.35); }
+.terminal-os .notice-detail-head:has(.center-origin-badge) > .notice-detail-source, .terminal-os .notice-detail-head:has(.center-origin-badge) .center-origin-badge { display: contents; }
+.terminal-os .notice-detail-head:has(.center-origin-badge) .center-origin-head { grid-column: 1; grid-row: 1; }
+.terminal-os .notice-detail-head:has(.center-origin-badge) > .notice-detail-time { grid-column: 2; grid-row: 1; justify-self: end; margin-left: 0; }
+.terminal-os .notice-detail-head:has(.center-origin-badge) .center-origin-context { grid-column: 1 / -1; grid-row: 2; display: flex; width: 100%; max-width: 100%; }
+.terminal-os .notice-detail-source { flex: 1 1 auto; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.terminal-os .notice-detail-time { flex: none; margin-left: auto; white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .notice-detail-title { margin: 0; color: var(--ink); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .terminal-os .sudo-card-title { margin: 0 0 var(--density-pad-block); color: var(--ink); font-weight: 600; line-height: 1.35; }
 .terminal-os .sudo-card-labels { display: flex; flex-wrap: wrap; gap: calc(var(--density-pad-block) * 1.25); margin: 0 0 var(--density-gap); }
