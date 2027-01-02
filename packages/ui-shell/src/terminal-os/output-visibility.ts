@@ -49,14 +49,20 @@ export function watchOutput(element: Element, margin: string, update: Visibility
 }
 
 /** Read-only stripes, and older long answers, fetch the contents of stored rows as they approach the person’s viewport. */
-export function useVisibleOutput(waits: boolean, margin = "240px 0px") {
+export function useVisibleOutput(waits: boolean, margin = "240px 0px", onNear?: () => void) {
   const row = useRef<HTMLElement>(null)
   const [visible, setVisible] = useState(false)
   useEffect(() => {
-    if (!waits || visible) return
+    // A read stays enabled once started. Re-expanding a pending answer, however,
+    // needs a new intersection after the reader scrolls away.
+    if (!waits || (visible && !onNear)) return
     const element = row.current
     if (!element) { setVisible(true); return }
-    return watchOutput(element, margin, near => { if (near) setVisible(true) })
-  }, [waits, visible, margin])
+    return watchOutput(element, margin, near => {
+      if (!near) return
+      setVisible(true)
+      onNear?.()
+    })
+  }, [waits, visible, margin, onNear])
   return { row, visible: !waits || visible }
 }

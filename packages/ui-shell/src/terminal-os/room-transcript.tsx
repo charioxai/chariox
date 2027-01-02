@@ -155,8 +155,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
       const isUsageTurn = turn.turn_id === activeUsageTurnId
-      const Turn = !readOnly && hasStoredAnswer(turn) ? LongAnswerTurn : RoomTurn
-      return <Turn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} {...turn.blobs?.length ? { wholeAnswers } : {}} />
+      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} {...turn.blobs?.length ? { wholeAnswers } : {}} />
     })}
     {!agentWorking && usageLimit && !activeUsageTurnId && !usageLimitSuperseded ? <TurnFailure outcome={{ kind: "usage_limit", retryable: true, reason: "" }} kernelId={session.kernelId} agentId={agentId} session={session} usageLimit={usageLimit} usageLimitControls={ownUsageControls} /> : null}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
@@ -174,7 +173,6 @@ type RoomTurnProps = {
   readonly readOnly: boolean
   readonly suppressLiveWait: boolean
   readonly wholeAnswers?: boolean
-  readonly comeNear?: (article: HTMLElement) => void
   readonly statusSinceMs?: number | undefined
   readonly liveness?: RoomLiveness | undefined
   readonly hideClock?: boolean
@@ -229,25 +227,22 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
   return true
 }
 
-// Only turns backed by output blobs need a visibility subscription. Once expanded,
-// watch the article itself so a reader anywhere in a tall answer keeps its text.
-const LongAnswerTurn = memo(function LongAnswerTurn(props: RoomTurnProps) {
-  const [article, setArticle] = useState<HTMLElement | null>(null)
-  useEffect(() => {
-    if (article) return watchOutput(article, "100% 0px", near => { if (!near) setArticle(null) })
-  }, [article])
-  return <RoomTurn {...props} wholeAnswers={props.wholeAnswers || !!article} comeNear={setArticle} />
-}, roomTurnPropsEqual)
-
 // Memoized: a progressive chunk or streamed token changes only the affected turn.
-const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, hideOutcome = false, hideErrorNotices = false, usageLimit, usageLimitControls, readOnly, suppressLiveWait, wholeAnswers, comeNear, limit, onParts }: RoomTurnProps) {
+const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, hideOutcome = false, hideErrorNotices = false, usageLimit, usageLimitControls, readOnly, suppressLiveWait, wholeAnswers, limit, onParts }: RoomTurnProps) {
   const article = useRef<HTMLElement | null>(null)
   const continuePending = useRef(false)
   const [continuing, setContinuing] = useState(false)
   const outcome = turn.lifecycle !== "open" ? turn.outcome : undefined
   const failed = outcome ? turnOutcomeFailed(outcome) : false
   useEffect(() => { if (outcome && failed) reportUiError("turn.failed", `${outcome.kind}${outcome.reason ? ` · ${outcome.reason}` : ""}`) }, [turn.turn_id, outcome?.kind, failed])
-  const whole = !comeNear || wholeAnswers || latest || readOnly || turn.lifecycle === "open"
+  // A streaming turn can acquire its first blob without losing the article or the reader's selection.
+  // Once expanded, watch the entire article so any part of a tall answer keeps it open.
+  const [near, setNear] = useState(false)
+  const comeNear = useCallback(() => setNear(true), [])
+  useEffect(() => {
+    if (near && article.current) return watchOutput(article.current, "100% 0px", visible => { if (!visible) setNear(false) })
+  }, [near])
+  const whole = near || wholeAnswers || latest || readOnly || turn.lifecycle === "open" || !hasStoredAnswer(turn)
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
   const inputs: unknown[] = [turn, agentId, catalog, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])]
   const { absorbed, entries, content, replaced } = useUnchanged(inputs, () => turnContent(turn, transcript, agentId, catalog))
@@ -385,7 +380,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
         const { item } = part.item
         const unconfirmed = item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole === "steering" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
         const nextUnconfirmed = item.kind === "blob" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
-        if (!whole && comeNear && item.kind === "entry" && item.entry.role === "assistant" && replaced.has(item.entry.sequence)) {
+        if (!whole && item.kind === "entry" && item.entry.role === "assistant" && replaced.has(item.entry.sequence)) {
           body = <AnswerText entry={item.entry} comeNear={comeNear} />
         } else body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly && !wholeAnswers} live={turn.lifecycle === "open"} comeNear={!whole && isAnswer(item.message) ? comeNear : undefined} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
       } else {
@@ -767,12 +762,8 @@ const isAnswer = (message: LongMessage) => message.blobs[0]?.kind === "provider_
 /** How often the rest of a message is asked for: one the machine no longer finds would otherwise be asked for without end. */
 const REST_ASKS = 5
 
-const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript, session, readOnly, live, comeNear }: { readonly message: LongMessage; /** The turn is still open: its text moves on by itself, so nothing is said about a rest being read. */ readonly live: boolean; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean; /** Set while the answer is held at its beginning: called once the reader is within a screen of its rest. */ readonly comeNear?: ((article: HTMLElement) => void) | undefined }) {
-  const { row, visible } = useVisibleOutput(readOnly || comeNear !== undefined, readOnly ? undefined : "100% 0px")
-  useEffect(() => {
-    const article = row.current?.closest<HTMLElement>(".ap-turn")
-    if (visible && article) comeNear?.(article)
-  }, [visible, comeNear, row])
+const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript, session, readOnly, live, comeNear }: { readonly message: LongMessage; /** The turn is still open: its text moves on by itself, so nothing is said about a rest being read. */ readonly live: boolean; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean; /** Set while the answer is held at its beginning: called once the reader is within a screen of its rest. */ readonly comeNear?: (() => void) | undefined }) {
+  const { row, visible } = useVisibleOutput(readOnly || comeNear !== undefined, readOnly ? undefined : "100% 0px", comeNear)
   const missing = message.blobs.filter(blob => !transcript.blobs[blob.blob_id])
   const key = missing.map(blob => blob.blob_id).join()
   const [asked, setAsked] = useState({ times: 1, round: 0 })
@@ -923,12 +914,11 @@ const UserPrompt = memo(function UserPrompt({ entry, system: systemTurn = false,
 
 // A single text node keeps a loaded answer available to native readers without
 // retaining a potentially large Markdown tree for every turn in the Room.
-function AnswerText({ entry, comeNear }: { entry: TerminalOutputEntry; comeNear: (article: HTMLElement) => void }) {
+function AnswerText({ entry, comeNear }: { entry: TerminalOutputEntry; comeNear: () => void }) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const element = ref.current
-    const article = element?.closest<HTMLElement>(".ap-turn")
-    if (element && article) return watchOutput(element, "100% 0px", near => { if (near) comeNear(article) })
+    if (element) return watchOutput(element, "100% 0px", near => { if (near) comeNear() })
   }, [comeNear])
   return <div ref={ref} data-answer-text data-entry-key={entry.key} data-seq={entryHistorySequences(entry)} className="pane-transcript-reply">{entry.sourceText ?? entry.text}</div>
 }
