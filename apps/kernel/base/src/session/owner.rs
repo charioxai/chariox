@@ -73,7 +73,7 @@ impl SessionStateStore {
     }
 
     pub fn reserve_prompt_id(&self) -> String {
-        self.service().reserve_prompt_id()
+        self.prompt_id_allocator().next_prompt_id()
     }
 
     pub fn retire_ended_session(&self, session_id: &str) {

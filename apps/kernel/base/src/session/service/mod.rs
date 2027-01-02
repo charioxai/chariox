@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
@@ -32,6 +33,7 @@ use super::{
 use super::{PromptAttachment, PromptSubmissionOutcome};
 
 const PROMPT_ID_RESERVATION_BLOCK: u64 = 4_096;
+const PROMPT_ID_RESERVATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct PromptIdAllocator {
@@ -42,6 +44,7 @@ pub struct PromptIdAllocator {
 struct PromptIdAllocatorInner {
     state: Mutex<PromptIdAllocatorState>,
     counter_path: Option<PathBuf>,
+    reservation_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -64,6 +67,7 @@ impl Default for PromptIdAllocator {
                     reserved_until: u64::MAX,
                 }),
                 counter_path: None,
+                reservation_timeout: PROMPT_ID_RESERVATION_TIMEOUT,
             }),
         }
     }
@@ -71,13 +75,46 @@ impl Default for PromptIdAllocator {
 
 impl PromptIdAllocator {
     pub fn persistent(counter_path: PathBuf) -> Self {
+        Self::persistent_with_timeout(counter_path, PROMPT_ID_RESERVATION_TIMEOUT)
+    }
+
+    pub(crate) fn persistent_with_timeout(
+        counter_path: PathBuf,
+        reservation_timeout: Duration,
+    ) -> Self {
+        // Reserve the initial block at kernel startup so the first prompts
+        // after a clean restart perform no filesystem I/O on the request path.
+        let initial_state = match reserve_prompt_id_block_bounded(
+            &counter_path,
+            0,
+            reservation_timeout,
+        ) {
+            Ok((first, reserved_until)) => PromptIdAllocatorState {
+                last_issued: first.saturating_sub(1),
+                reserved_until,
+            },
+            Err(error) => {
+                let fallback = super::unix_epoch_ms().saturating_mul(1_000_000).max(1);
+                crate::logging::warn_with_fields(
+                    "durable_state.prompt_id",
+                    "failed to reserve initial durable prompt id block; using process-local high-water fallback",
+                    serde_json::json!({
+                        "counter_path": counter_path.display().to_string(),
+                        "error": error.to_string(),
+                        "fallback_prompt_number": fallback,
+                    }),
+                );
+                PromptIdAllocatorState {
+                    last_issued: fallback.saturating_sub(1),
+                    reserved_until: u64::MAX,
+                }
+            }
+        };
         Self {
             inner: Arc::new(PromptIdAllocatorInner {
-                state: Mutex::new(PromptIdAllocatorState {
-                    last_issued: 0,
-                    reserved_until: 0,
-                }),
+                state: Mutex::new(initial_state),
                 counter_path: Some(counter_path),
+                reservation_timeout,
             }),
         }
     }
@@ -90,7 +127,11 @@ impl PromptIdAllocator {
             .expect("prompt id allocator lock poisoned");
         if state.last_issued >= state.reserved_until {
             if let Some(counter_path) = self.inner.counter_path.as_deref() {
-                match reserve_prompt_id_block(counter_path, state.last_issued) {
+                match reserve_prompt_id_block_bounded(
+                    counter_path,
+                    state.last_issued,
+                    self.inner.reservation_timeout,
+                ) {
                     Ok((first, reserved_until)) => {
                         state.last_issued = first.saturating_sub(1);
                         state.reserved_until = reserved_until;
@@ -119,6 +160,16 @@ impl PromptIdAllocator {
         format!("prompt-{next}")
     }
 
+    #[cfg(test)]
+    pub(crate) fn exhaust_reserved_block_for_test(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("prompt id allocator lock poisoned");
+        state.last_issued = state.reserved_until;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn observe_prompt_id(&self, prompt_id: &str) {
         if let Some(number) = prompt_id_number(prompt_id) {
@@ -134,6 +185,33 @@ impl PromptIdAllocator {
             .lock()
             .expect("prompt id allocator lock poisoned");
         state.last_issued = state.last_issued.max(number);
+    }
+}
+
+fn reserve_prompt_id_block_bounded(
+    path: &Path,
+    minimum: u64,
+    timeout: Duration,
+) -> std::io::Result<(u64, u64)> {
+    let path = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("chariox-prompt-id-reserve".to_string())
+        .spawn(move || {
+            let _ = tx.send(reserve_prompt_id_block(&path, minimum));
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out reserving durable prompt id block after {}ms",
+                timeout.as_millis()
+            ),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "durable prompt id reservation worker exited unexpectedly",
+        )),
     }
 }
 
