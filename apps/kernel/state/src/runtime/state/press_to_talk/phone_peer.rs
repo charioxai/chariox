@@ -14,6 +14,7 @@ struct Phone<'a> {
     target: &'a LockTalkAgent,
     words: &'a str,
     locked: bool,
+    talk_owner: crate::device::TalkDisplayToken,
 }
 
 struct Session<'a> {
@@ -39,79 +40,58 @@ impl Drop for Session<'_> {
     }
 }
 
+pub(in super::super) struct RemoteSpokenHandle {
+    home: String,
+    link: mpsc::Sender<SpokenEvent>,
+    root: Option<String>,
+    pub(super) target: LockTalkAgent,
+    pub(super) words: String,
+    pub(super) locked: bool,
+    requires_phone_pin: bool,
+}
+
+impl Drop for RemoteSpokenHandle {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            let _ = self.link.try_send(SpokenEvent {
+                destination: self.home.clone(),
+                spoken_op_id: uuid::Uuid::new_v4().to_string(),
+                body: Body::Request(Operation::Read {
+                    root,
+                    after: 0,
+                    stop: true,
+                }),
+            });
+        }
+    }
+}
+
 impl KernelRuntimeState {
-    pub(super) async fn answer_remote(
+    /// Hands off spoken words to a remote agent and returns as soon as `Operation::Start` is
+    /// answered (`cal1` 1014670 #4 & #6): keeps the target from when the talk began even if the
+    /// person later switched agents, and never waits for the remote answer in the FIFO queue.
+    pub(super) async fn begin_remote_spoken(
         &self,
         owner: &str,
         target: &LockTalkAgent,
         words: String,
         locked: bool,
-    ) {
-        let phone = Phone {
-            runtime: self,
-            owner,
-            target,
-            words: &words,
-            locked,
-        };
-        phone.show(LockTalkState::Thinking, "");
-        let (say, rx) = mpsc::unbounded_channel();
-        let (outcome, _) = tokio::join!(
-            phone.listen(say),
-            self.say_sentences(owner, rx, Instant::now())
-        );
-        match outcome {
-            Ok(answer) => phone.show(LockTalkState::Answered, &answer),
-            Err(state) => {
-                phone.show(state, "");
-                let reason = match state {
-                    LockTalkState::RemoteOlder => {
-                        "Update this agent’s machine to talk to it from the phone."
-                    }
-                    LockTalkState::RemoteUnreachable => "I can’t reach this agent’s machine.",
-                    LockTalkState::DeliveryUncertain => "I can’t tell whether the message arrived.",
-                    _ => "That did not work.",
-                };
-                self.speak_locked_notice_aloud(owner, reason).await;
-            }
-        }
-    }
-}
-
-impl Phone<'_> {
-    fn show(&self, state: LockTalkState, answer: &str) {
-        let device = self.runtime.device_services();
-        if self.locked == device.is_locked() {
-            device.show_talk(Some(LockTalk {
-                agent: self
-                    .target
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| self.target.agent_id.clone()),
-                words: self.words.into(),
-                answer: answer.into(),
-                ..LockTalk::new(state)
-            }));
-        }
-    }
-
-    async fn listen(&self, say: mpsc::UnboundedSender<String>) -> Result<String, LockTalkState> {
+    ) -> Result<RemoteSpokenHandle, LockTalkState> {
         use LockTalkState::{DeliveryUncertain, Failed, RemoteOlder, RemoteUnreachable as Offline};
-        let r = self.runtime;
-        let home = self.target.kernel_id.as_deref().ok_or(Offline)?;
-        r.ensure_notification_home_role().map_err(|_| Offline)?;
-        let config = r.owned.config_projection.snapshot();
+        let home = target.kernel_id.as_deref().ok_or(Offline)?;
+        self.ensure_notification_home_role().map_err(|_| Offline)?;
+        let config = self.owned.config_projection.snapshot();
         if home.is_empty()
             || home == config.daemon_id
             || home.starts_with("slice:")
             || !crate::runtime::cloud_relay_control::active_cloud_profile(&config)
-                .is_some_and(|p| p.user_id == self.owner)
+                .is_some_and(|p| p.user_id == owner)
         {
             return Err(Offline);
         }
         let value = uuid::Uuid::new_v4().to_string();
-        let ping = r.send_same_owner_peer_request(
-            self.owner,
+        let ping = self.send_same_owner_peer_request(
+            owner,
             home,
             RelayPeerRequest::Ping {
                 value: value.clone(),
@@ -132,29 +112,35 @@ impl Phone<'_> {
         if relay_peer_protocol_version.unwrap_or_default() < VERSION {
             return Err(RemoteOlder);
         }
-        let mut session = Session {
-            phone: self,
+        let link = self.remote_spoken.channel().ok_or(Offline)?;
+        let phone = Phone {
+            runtime: self,
+            owner,
+            target,
+            words: &words,
+            locked,
+            talk_owner: crate::device::TalkDisplayToken::default(),
+        };
+        let session = Session {
+            phone: &phone,
             home,
-            link: r.remote_spoken.channel().ok_or(Offline)?,
+            link: link.clone(),
             root: None,
         };
         if !matches!(session.call(Operation::Probe).await, Some(Outcome::Ready)) {
             return Err(Offline);
         }
-        let device = r.device_services();
-        if device.is_locked() != self.locked
-            || device.talk_to().as_ref() != Some(self.target)
-            || self.owner != r.kernel_owner_user_id()
-        {
+        let device = self.device_services();
+        if owner != self.kernel_owner_user_id() {
             return Err(Failed);
         }
-        let requires_phone_pin = self.locked && device.is_pin_configured();
+        let requires_phone_pin = device.is_locked() && device.is_pin_configured();
         let start = Start {
             request_id: uuid::Uuid::new_v4().to_string(),
-            room: self.target.session_id.clone(),
-            agent: self.target.agent_id.clone(),
-            words: self.words.into(),
-            locked: self.locked,
+            room: target.session_id.clone(),
+            agent: target.agent_id.clone(),
+            words: words.clone(),
+            locked: device.is_locked(),
             requires_phone_pin,
         };
         let root = match session.call(Operation::Start(start)).await {
@@ -162,14 +148,147 @@ impl Phone<'_> {
             Some(Outcome::Refused) => return Err(Failed),
             _ => return Err(DeliveryUncertain),
         };
-        session.root = Some(root.clone());
+        drop(session);
+        Ok(RemoteSpokenHandle {
+            home: home.to_owned(),
+            link,
+            root: Some(root),
+            target: target.clone(),
+            words,
+            locked,
+            requires_phone_pin,
+        })
+    }
+
+    pub(super) async fn show_remote_spoken_error(
+        &self,
+        owner: &str,
+        target: &LockTalkAgent,
+        words: &str,
+        locked: bool,
+        talk_owner: crate::device::TalkDisplayToken,
+        state: LockTalkState,
+    ) {
+        let device = self.device_services();
+        let may_draw = device.is_locked() == locked;
+        let may_speak = locked || !device.is_locked();
+        if !may_draw && !may_speak {
+            return;
+        }
+        if may_draw {
+            let phone = Phone {
+                runtime: self,
+                owner,
+                target,
+                words,
+                locked,
+                talk_owner,
+            };
+            phone.show(state, "");
+        }
+        if !may_speak {
+            return;
+        }
+        let reason = match state {
+            LockTalkState::RemoteOlder => {
+                "Update this agent’s machine to talk to it from the phone."
+            }
+            LockTalkState::RemoteUnreachable => "I can’t reach this agent’s machine.",
+            LockTalkState::DeliveryUncertain => "I can’t tell whether the message arrived.",
+            _ => "That did not work.",
+        };
+        self.speak_locked_notice_aloud(owner, reason).await;
+    }
+
+    pub(super) async fn stream_remote_spoken(
+        &self,
+        owner: &str,
+        mut handle: RemoteSpokenHandle,
+        talk_owner: crate::device::TalkDisplayToken,
+        notice: &str,
+    ) {
+        let phone = Phone {
+            runtime: self,
+            owner,
+            target: &handle.target,
+            words: &handle.words,
+            locked: handle.locked,
+            talk_owner,
+        };
+        let (say, rx) = mpsc::unbounded_channel();
+        if !notice.is_empty() {
+            phone.show(LockTalkState::Thinking, notice);
+            let _ = say.send(notice.to_owned());
+        }
+        let root = handle.root.take().unwrap_or_default();
+        let mut session = Session {
+            phone: &phone,
+            home: &handle.home,
+            link: handle.link.clone(),
+            root: Some(root.clone()),
+        };
+        let prestarted_speaker = self.prestart_talk_speaker(owner);
+        let (outcome, _) = tokio::join!(
+            phone.read_started(&mut session, root, handle.requires_phone_pin, say),
+            self.say_sentences_with_speaker(owner, rx, Instant::now(), prestarted_speaker)
+        );
+        match outcome {
+            Ok(answer) => phone.show(LockTalkState::Answered, &answer),
+            Err(state) => {
+                self.show_remote_spoken_error(
+                    owner,
+                    &handle.target,
+                    &handle.words,
+                    handle.locked,
+                    talk_owner,
+                    state,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+impl Phone<'_> {
+    fn show(&self, state: LockTalkState, answer: &str) {
+        let device = self.runtime.device_services();
+        if self.locked == device.is_locked() {
+            device.show_talk_for(
+                self.talk_owner,
+                Some(LockTalk {
+                    agent: self
+                        .target
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| self.target.agent_id.clone()),
+                    words: self.words.into(),
+                    answer: answer.into(),
+                    ..LockTalk::new(state)
+                }),
+            );
+        }
+    }
+
+    async fn read_started(
+        &self,
+        session: &mut Session<'_>,
+        root: String,
+        requires_phone_pin: bool,
+        say: mpsc::UnboundedSender<String>,
+    ) -> Result<String, LockTalkState> {
+        use LockTalkState::{Failed, RemoteUnreachable as Offline};
+        let device = self.runtime.device_services();
         let mut after = 0;
         let mut answer = String::new();
         let mut waiting = None;
         let mut cancel = device.subscribe_pin_wait_cancelled();
         cancel.borrow_and_update();
         let mut lock = device.subscribe_lock_changes();
+        let may_speak = || self.locked || !device.is_locked();
         loop {
+            if !may_speak() {
+                return Ok(answer);
+            }
             let read = Operation::Read {
                 root: root.clone(),
                 after,
@@ -179,6 +298,9 @@ impl Phone<'_> {
                 return Err(Offline);
             };
             for (seq, text) in page.pieces {
+                if !may_speak() {
+                    return Ok(answer);
+                }
                 if seq <= after {
                     continue;
                 }

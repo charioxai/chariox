@@ -437,14 +437,15 @@ async fn a_held_card_is_settled_by_the_kernel_once_the_hold_limit_passes() {
 
 #[test]
 fn the_claude_permission_hook_outwaits_every_card_the_kernel_holds() {
-    let handler = include_str!("../../../base/src/provider/claude/native_tui_hook.mjs");
-    let wait_ms = crate::provider::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS * 1000;
-    assert!(handler.contains(&format!(r#"const deadline = input.tool_name === "AskUserQuestion" ? Infinity : Date.now() + {wait_ms}"#)));
+    let wait = crate::provider::permission_hook_wait_duration();
+    assert_eq!(
+        wait,
+        Duration::from_secs(crate::provider::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS)
+    );
     assert!(
-        Duration::from_millis(wait_ms)
-            > PROVIDER_TERMINAL_HOLD_LIMIT
-                + Duration::from_secs(crate::provider::CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS)
-                + REMOTE_NATIVE_INTERACTION_RESPONSE_BUFFER,
+        wait > PROVIDER_TERMINAL_HOLD_LIMIT
+            + Duration::from_secs(crate::provider::CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS)
+            + REMOTE_NATIVE_INTERACTION_RESPONSE_BUFFER,
         "the hook still waits when the kernel settles a held card"
     );
 }

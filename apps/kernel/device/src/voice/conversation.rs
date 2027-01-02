@@ -205,29 +205,42 @@ enum ActiveResponse {
     Readback,
 }
 
+/// Base sequence number for detached post-reconnect readbacks sent from `conversation.rs` so
+/// they never collide with per-session tool readback IDs allocated by `DuplexSessionManager`.
+const DETACHED_READBACK_ID_BASE: u64 = 1 << 62;
+
 /// Tracks whether the live voice's current spoken reply is reading aloud an answer that already
-/// stands in the agent's pane history, so pane history keeps each answer once by origin rather
-/// than by comparing text.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// stands in the agent's pane history, keyed by each answer's `readback_id` so overlapping or
+/// late readbacks never collide with intervening in-band replies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AgentReadbackState {
-    /// True once a pane-stored agent answer has been handed to the live voice and its readback
-    /// response has not yet started.
-    pending_readback: bool,
+    /// Sequence numbers of pane-stored agent answers handed to the live voice whose readback
+    /// response has not yet started (bounded so stale entries cannot accumulate unboundedly).
+    pending_readbacks: std::collections::BTreeSet<u64>,
     /// Mirror decision bound to the response currently in flight, if any.
     active_response: Option<ActiveResponse>,
 }
 
 impl AgentReadbackState {
-    fn expect_readback(&mut self) {
-        self.pending_readback = true;
+    const MAX_PENDING_READBACKS: usize = 64;
+
+    fn expect_readback(&mut self, readback_id: u64) {
+        if self.pending_readbacks.len() >= Self::MAX_PENDING_READBACKS {
+            let _ = self.pending_readbacks.pop_first();
+        }
+        self.pending_readbacks.insert(readback_id);
     }
 
     fn on_response_started(&mut self) {
-        self.active_response = Some(if std::mem::take(&mut self.pending_readback) {
-            ActiveResponse::Readback
+        self.active_response = Some(ActiveResponse::Mirror);
+    }
+
+    fn on_readback_response_started(&mut self, readback_id: u64) {
+        if self.pending_readbacks.remove(&readback_id) {
+            self.active_response = Some(ActiveResponse::Readback);
         } else {
-            ActiveResponse::Mirror
-        });
+            self.active_response = Some(ActiveResponse::Mirror);
+        }
     }
 
     fn on_out_of_band_response_started(&mut self) {
@@ -239,13 +252,7 @@ impl AgentReadbackState {
     }
 
     fn should_mirror_voice(&mut self) -> bool {
-        let active = self.active_response.get_or_insert_with(|| {
-            if std::mem::take(&mut self.pending_readback) {
-                ActiveResponse::Readback
-            } else {
-                ActiveResponse::Mirror
-            }
-        });
+        let active = self.active_response.get_or_insert(ActiveResponse::Mirror);
         matches!(active, ActiveResponse::Mirror)
     }
 }
@@ -267,6 +274,7 @@ pub struct Shared {
     in_flight_agent_work: AtomicUsize,
     pending_agent_answers: Mutex<VecDeque<AgentToolOutcome>>,
     agent_answer_ready: Notify,
+    next_detached_readback_id: AtomicU64,
     agent_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     closed: AtomicBool,
 }
@@ -302,9 +310,17 @@ impl Shared {
             in_flight_agent_work: AtomicUsize::new(0),
             pending_agent_answers: Mutex::new(VecDeque::new()),
             agent_answer_ready: Notify::new(),
+            next_detached_readback_id: AtomicU64::new(1),
             agent_tasks: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         })
+    }
+
+    fn allocate_detached_readback_id(&self) -> u64 {
+        DETACHED_READBACK_ID_BASE
+            + self
+                .next_detached_readback_id
+                .fetch_add(1, Ordering::SeqCst)
     }
 
     fn set_active_session_id(&self, session_id: Option<String>) {
@@ -1587,9 +1603,15 @@ impl TalkReplies {
                     let _ = shared.feed.send(caption);
                 }
             }
-            DuplexAction::AgentToolCompleted { stored_in_pane, .. } => {
+            DuplexAction::AgentToolCompleted {
+                stored_in_pane,
+                readback_id,
+                ..
+            } => {
                 if stored_in_pane {
-                    self.readback.expect_readback();
+                    if let Some(readback_id) = readback_id {
+                        self.readback.expect_readback(readback_id);
+                    }
                 }
             }
             DuplexAction::UserTurnCommitted { item_id } => {
@@ -1642,6 +1664,12 @@ impl TalkReplies {
                 DuplexMark::CallerWordless => {}
                 DuplexMark::ResponseStarted => {
                     self.readback.on_response_started();
+                    self.response_active = true;
+                    self.deferred_user_reply = None;
+                    self.pending_turns.on_response_started();
+                }
+                DuplexMark::ReadbackResponseStarted { readback_id } => {
+                    self.readback.on_readback_response_started(readback_id);
                     self.response_active = true;
                     self.deferred_user_reply = None;
                     self.pending_turns.on_response_started();
@@ -1790,6 +1818,7 @@ async fn run_live_conversation(
     let mut uncommitted = UncommittedUserAudio::default();
     let mut turn_tracker = TurnReplyTracker::default();
     let mut pending_resume: Option<ResumePrompt> = None;
+    let mut resumed_readback_id: Option<u64> = None;
     let mut policy = ReconnectPolicy::new(TurnEnd::Certain);
 
     let end_reason: Option<String> = 'session: loop {
@@ -1830,17 +1859,24 @@ async fn run_live_conversation(
 
         if initial_failure.is_none() {
             while let Some(answer) = shared.pop_pending_agent_answer() {
-                let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+                let readback_id = answer
+                    .stored_in_pane
+                    .then(|| shared.allocate_detached_readback_id());
+                let mut guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+                if let Some(id) = readback_id {
+                    guidance = guidance.with_readback_id(id);
+                }
                 match plan
                     .sessions
                     .send_guidance(&plan.owner_id, &session_id, guidance)
                     .await
                 {
                     Ok(()) => {
-                        if answer.stored_in_pane {
-                            replies.readback.expect_readback();
+                        if let Some(id) = readback_id {
+                            replies.readback.expect_readback(id);
                         }
                         pending_resume = None;
+                        resumed_readback_id = None;
                         turn_tracker.mark_resume_sent();
                         clear_thinking_if_idle(&shared);
                     }
@@ -1864,13 +1900,19 @@ async fn run_live_conversation(
                          Briefly finish your answer naturally."
                     }
                 };
-                let guidance = DuplexGuidance::new(prompt_text).with_speak_now(true);
+                let mut guidance = DuplexGuidance::new(prompt_text).with_speak_now(true);
+                if let Some(id) = resumed_readback_id {
+                    guidance = guidance.with_readback_id(id);
+                }
                 match plan
                     .sessions
                     .send_guidance(&plan.owner_id, &session_id, guidance)
                     .await
                 {
                     Ok(()) => {
+                        if let Some(id) = resumed_readback_id.take() {
+                            replies.readback.expect_readback(id);
+                        }
                         pending_resume = None;
                         turn_tracker.mark_resume_sent();
                         clear_thinking_if_idle(&shared);
@@ -1943,15 +1985,22 @@ async fn run_live_conversation(
                     () = shared.agent_answer_ready.notified() => {
                         let mut send_err = None;
                         while let Some(answer) = shared.pop_pending_agent_answer() {
-                            let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+                            let readback_id = answer
+                                .stored_in_pane
+                                .then(|| shared.allocate_detached_readback_id());
+                            let mut guidance =
+                                DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+                            if let Some(id) = readback_id {
+                                guidance = guidance.with_readback_id(id);
+                            }
                             match plan
                                 .sessions
                                 .send_guidance(&plan.owner_id, &session_id, guidance)
                                 .await
                             {
                                 Ok(()) => {
-                                    if answer.stored_in_pane {
-                                        replies.readback.expect_readback();
+                                    if let Some(id) = readback_id {
+                                        replies.readback.expect_readback(id);
                                     }
                                     turn_tracker.mark_resume_sent();
                                     clear_thinking_if_idle(&shared);
@@ -2002,7 +2051,10 @@ async fn run_live_conversation(
                             DuplexAction::UserTurnCommitted { .. } => uncommitted.clear(),
                             DuplexAction::StopPlayback => turn_tracker.on_stop_playback(),
                             DuplexAction::Mark(DuplexMark::CallerSpeechStarted | DuplexMark::CallerWords) => turn_tracker.on_user_speech_activity(),
-                            DuplexAction::Mark(DuplexMark::ResponseStarted) => {
+                            DuplexAction::Mark(
+                                DuplexMark::ResponseStarted
+                                | DuplexMark::ReadbackResponseStarted { .. },
+                            ) => {
                                 uncommitted.clear();
                                 turn_tracker.on_response_started(false);
                             }
@@ -2150,7 +2202,9 @@ async fn run_live_conversation(
                 if matches!(pending_resume, Some(ResumePrompt::InterruptedReply))
                     && replies.readback.active_response == Some(ActiveResponse::Readback)
                 {
-                    replies.readback.expect_readback();
+                    resumed_readback_id = Some(shared.allocate_detached_readback_id());
+                } else if !matches!(pending_resume, Some(ResumePrompt::InterruptedReply)) {
+                    resumed_readback_id = None;
                 }
                 replies.readback.on_response_finished();
                 continue 'session;
@@ -2245,6 +2299,7 @@ async fn read_aloud(
                     unsaid = true;
                     splitter.pieces(&piece)
                 }
+                ReplySignal::BlockBoundary => splitter.flush_finished_sentences(),
                 ReplySignal::TurnComplete => {
                     unsaid = false;
                     splitter.finish_turn()

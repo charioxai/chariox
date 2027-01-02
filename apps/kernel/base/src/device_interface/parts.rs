@@ -157,6 +157,9 @@ pub const KIOSK_SCREEN_STATE_FILE: &str = "chariox-kiosk-screen.json";
 /// Runtime signal file written by the kernel when "Hey phone" accepts the owner's voice so
 /// `kiosk_screen.py` wakes the locked display immediately.
 pub const KIOSK_WAKE_TALK_FILE: &str = "chariox-kiosk-wake-talk";
+/// Authoritative kernel talk-state file read by `kiosk_screen.py` (`active`, `pid`,
+/// `talk_pressed_ms`, `updated_ms`) so only the person or the kernel ends Talk.
+pub const KIOSK_TALK_STATE_FILE: &str = "chariox-kiosk-talk-state";
 
 #[derive(serde::Deserialize)]
 struct KioskScreenState {
@@ -285,6 +288,45 @@ impl KioskScreenFile {
         ));
         let payload = format!("{{\"wake_talk_ms\":{now_ms}}}\n");
         if std::fs::write(&tmp, payload.as_bytes()).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &target).is_ok()
+    }
+
+    /// Atomically publishes the kernel's authoritative Talk state (`active`, `pid`,
+    /// `talk_pressed_ms`, `updated_ms`) beside `chariox-kiosk-wake-talk` so `kiosk_screen.py`
+    /// clears `talking` whenever Talk finishes, is refused, or the kernel restarts.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn write_talk_state(
+        runtime_dir: Option<&Path>,
+        active: bool,
+        talk_pressed_ms: Option<u64>,
+    ) -> bool {
+        let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
+            return false;
+        };
+        let Some(updated_ms) = since_boot_ms() else {
+            return false;
+        };
+        let pid = std::process::id();
+        let target = dir.join(KIOSK_TALK_STATE_FILE);
+        let tmp = dir.join(format!(".{KIOSK_TALK_STATE_FILE}.tmp.{pid}"));
+        let payload = serde_json::json!({
+            "active": active,
+            "pid": pid,
+            "talk_pressed_ms": talk_pressed_ms,
+            "updated_ms": updated_ms,
+        });
+        let Ok(mut bytes) = serde_json::to_vec(&payload) else {
+            return false;
+        };
+        bytes.push(b'\n');
+        if std::fs::write(&tmp, &bytes).is_err() {
             return false;
         }
         #[cfg(unix)]

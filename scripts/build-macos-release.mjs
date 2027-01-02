@@ -29,12 +29,14 @@ export const RUST_BINARIES = [
   'chariox-app-package',
   'chariox-app-wasm-worker',
   'chariox-app-node-worker',
+  'chariox-claude-hook',
 ];
 export const MACOS_RELEASE_BINARIES = [
   'chariox',
   'chariox-app-node-worker',
   'chariox-app-package',
   'chariox-app-wasm-worker',
+  'chariox-claude-hook',
   'chariox-kernel',
   'chariox-relay',
   'chariox-setup',
@@ -172,6 +174,7 @@ export async function buildMacosRelease(options, deps = {}) {
       '-p', 'chariox-app-package',
       '-p', 'chariox-app-wasm-worker',
       '-p', 'chariox-app-node-worker',
+      '-p', 'chariox-claude-hook',
       ...RUST_BINARIES.map(name => `--bin=${name}`),
     ];
     const cargoTargetDir = baseEnv.CARGO_TARGET_DIR

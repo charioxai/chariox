@@ -94,6 +94,7 @@ function parseTalk(value: unknown): LockTalk | undefined {
     ...(typeof value.words === "string" ? { words: value.words } : {}),
     ...(typeof value.agent === "string" ? { agent: value.agent } : {}),
     ...(typeof value.answer === "string" ? { answer: value.answer } : {}),
+    ...(value.auto_ends === true ? { auto_ends: true } : {}),
     ...(Array.isArray(value.levels) ? { levels: value.levels.filter(level => typeof level === "number") } : {}),
   }
 }
@@ -109,6 +110,7 @@ function parseTalkAgent(value: unknown): LockTalkAgent | undefined {
     ...(typeof value.kernel_id === "string" ? { kernel_id: value.kernel_id } : {}),
     ...(typeof value.kernel_id === "string" && value.follows_default === true ? { follows_default: true } : {}),
     ...(typeof value.name === "string" ? { name: value.name } : {}),
+    ...(typeof value.room_title === "string" && value.room_title.trim() ? { room_title: value.room_title } : {}),
   }
 }
 
@@ -234,6 +236,7 @@ export interface KernelDeviceLock {
   lock(): Promise<DeviceLockState>
   unlock(pin: string): Promise<DeviceLockState>
   talk(on: boolean): Promise<DeviceLockState>
+  cancelTalk(): Promise<DeviceLockState>
   talkTo(agent: LockTalkAgent | null): Promise<DeviceLockState>
   setTalkWhileLocked(on: boolean): Promise<DeviceLockState>
   setHeyPhoneWhileLocked(on: boolean): Promise<DeviceLockState>
@@ -254,6 +257,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
     lock: () => call({ action: "lock" }),
     unlock: pin => call({ action: "unlock", pin }),
     talk: on => call({ action: "talk", on }),
+    cancelTalk: () => call({ action: "cancel_talk" }),
     talkTo: agent => call(agent ? { action: "talk_to", agent } : { action: "talk_to" }),
     setTalkWhileLocked: on => call({ action: "set_talk_while_locked", on }),
     setHeyPhoneWhileLocked: on => call({ action: "set_hey_phone_while_locked", on }),

@@ -857,6 +857,7 @@ impl KernelRuntimeOwnedState {
             settlement_status.as_str(),
             failure.as_ref(),
         );
+        let clean_completion = failure.is_none() && provider_termination.is_none();
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -870,6 +871,15 @@ impl KernelRuntimeOwnedState {
                 failure,
             );
         if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Completed {
+            if clean_completion {
+                self.apply_completed_explicit_clear(
+                    session_id,
+                    agent_id,
+                    completed_prompt.id(),
+                    completed_prompt.prompt(),
+                    provider_run_id,
+                );
+            }
             self.voice.replies().publish_turn_complete_for_prompt(
                 session_id,
                 agent_id,

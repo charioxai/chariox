@@ -265,8 +265,15 @@ function ListensMark() {
 const talkBars = 36
 const restingLevels: readonly number[] = Array.from({ length: talkBars }, () => 0)
 
-function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
+export interface LockScreenTalkTarget {
+  readonly name: string
+  readonly roomName?: string | null | undefined
+  readonly machineName?: string | null | undefined
+}
+
+function LockTalkPanel({ talk, talkTarget, time, asked, onPhone, onStop }: {
   readonly talk: LockTalk
+  readonly talkTarget?: LockScreenTalkTarget | null | undefined
   readonly time: string
   /** What the person pressed last, until the phone does it. */
   readonly asked: string | null
@@ -276,6 +283,9 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
   const listening = talk.state === "listening"
   const answers = talk.state === "thinking" || talk.state === "answering"
   const notice = isTalkNotice(talk) ? talk.answer!.trim() : null
+  const displayAgent = talk.agent || talkTarget?.name || ""
+  const displayRoom = talkTarget?.roomName || null
+  const displayMachine = talkTarget?.machineName || null
   const text = useRef<HTMLDivElement>(null)
   // What is said now is in view.
   useLayoutEffect(() => { if (text.current) text.current.scrollTop = !notice && talk.answer ? text.current.scrollHeight : 0 }, [notice, talk.answer])
@@ -297,7 +307,14 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
       >
         {answers ? <IconPlayerStop size={28} stroke={1.8} aria-hidden="true" /> : <IconMicrophone size={28} stroke={1.8} aria-hidden="true" />}
       </button>
-      {talk.agent ? <h1 className="device-lock-talk-agent">{talk.agent}</h1> : null}
+      {displayAgent ? <h1 className="device-lock-talk-agent">{displayAgent}</h1> : null}
+      {displayRoom || displayMachine ? (
+        <p className="device-lock-talk-meta" data-lock-talk-meta>
+          {displayRoom ? <span className="device-lock-talk-room" data-lock-talk-room-name>{displayRoom}</span> : null}
+          {displayRoom && displayMachine ? <span className="device-lock-talk-sep" aria-hidden="true">·</span> : null}
+          {displayMachine ? <span className="device-lock-talk-machine" data-lock-talk-machine-name>{displayMachine}</span> : null}
+        </p>
+      ) : null}
       <p className="device-lock-talk-status" role="status">{asked ?? notice ?? talkStatus(talk.state)}</p>
       <div className="device-lock-talk-level" aria-hidden="true">
         {listening ? <DictationWaveform phase="listening" levels={levels} /> : null}
@@ -307,7 +324,7 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
         <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{notice ? "" : talk.answer}</p>
       </div>
       <small className="device-lock-talk-hint">
-        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Tap the microphone when done. Press the power button to cancel." : "Tap the microphone when done."}
+        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening || talk.auto_ends ? null : onPhone ? "Press the power button or tap when done." : "Tap the microphone when done."}
       </small>
     </div>
   )
@@ -318,6 +335,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   kernelId,
   machineName: _machineName,
   initialState,
+  talkTarget,
   notificationTargets,
   onPhone = false,
   onOpenCamera,
@@ -332,6 +350,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   readonly kernelId: KernelId
   readonly machineName: string
   readonly initialState: DeviceLockState
+  /** Target agent/assistant shown on the lock screen and locked listening screen (row 3427). */
+  readonly talkTarget?: LockScreenTalkTarget | null | undefined
   readonly notificationTargets?: LockNotificationTargetHandlers | undefined
   /** The page runs on a phone's own screen: there is a power button to press. */
   readonly onPhone?: boolean | undefined
@@ -1055,7 +1075,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
         <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
           <ListensMark />
           <IconMicrophone size={16} stroke={1.9} aria-hidden="true" />
-          <span>{onPhone ? "Listening. Press the power button to stop." : "Listening."}</span>
+          <span>{onPhone && !talk.auto_ends ? "Listening. Press the power button to stop." : "Listening."}</span>
         </div>
       ) : null}
       {blanked ? null : stage === "cover" ? (
@@ -1063,6 +1083,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
           {talk && !shellOnlyLock ? (
             <LockTalkPanel
               talk={talk}
+              talkTarget={talkTarget}
               time={clock.time}
               asked={talkAsked}
               onPhone={onPhone}
@@ -1075,6 +1096,18 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
             </div>
             <div className="device-lock-date" data-lock-date>{clock.date}</div>
             <h1 className="device-lock-time" data-lock-clock>{clock.time}</h1>
+            {!shellOnlyLock && talkTarget?.name ? (
+              <div className="device-lock-talk-target" data-lock-talk-target>
+                <span className="device-lock-talk-target-name" data-lock-talk-target-name>{talkTarget.name}</span>
+                {talkTarget.roomName || talkTarget.machineName ? (
+                  <span className="device-lock-talk-target-sub" data-lock-talk-target-sub>
+                    {talkTarget.roomName ? <span className="device-lock-talk-target-room" data-lock-talk-target-room>{talkTarget.roomName}</span> : null}
+                    {talkTarget.roomName && talkTarget.machineName ? <span className="device-lock-talk-sep" aria-hidden="true">·</span> : null}
+                    {talkTarget.machineName ? <span className="device-lock-talk-target-machine" data-lock-talk-target-machine>{talkTarget.machineName}</span> : null}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </header>
 
           {shellOnlyLock ? (

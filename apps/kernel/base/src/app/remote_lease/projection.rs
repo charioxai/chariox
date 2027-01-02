@@ -932,11 +932,23 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
         if !completions.is_empty() {
             if backing_prompt_active {
-                let _ = self.app.complete_active_prompt(
+                let completed = self.app.complete_active_prompt(
                     &leased_agent.backing_session_id,
                     &leased_agent.backing_agent_id,
                     Some(provider_run_id),
                 )?;
+                let clean_completion = completions
+                    .last()
+                    .is_some_and(|c| c.failure.is_none() && c.provider_termination.is_none());
+                if clean_completion {
+                    mark_leased_run_stale_after_explicit_clear(
+                        self.app,
+                        &leased_agent.backing_session_id,
+                        &leased_agent.backing_agent_id,
+                        provider_run_id,
+                        &completed.completed,
+                    );
+                }
             }
             let completion_keys = completions
                 .iter()
@@ -1239,11 +1251,20 @@ impl<'a> RemoteLeaseRuntime<'a> {
         ) {
             return Ok(false);
         }
-        let _ = self.app.complete_active_prompt(
+        let completed = self.app.complete_active_prompt(
             &leased_agent.backing_session_id,
             &leased_agent.backing_agent_id,
             Some(provider_run_id),
         )?;
+        if active_prompt.status() != PromptStatus::Cancelling {
+            mark_leased_run_stale_after_explicit_clear(
+                self.app,
+                &leased_agent.backing_session_id,
+                &leased_agent.backing_agent_id,
+                provider_run_id,
+                &completed.completed,
+            );
+        }
         Ok(true)
     }
 
@@ -5876,5 +5897,120 @@ mod mp11_projection_admission_tests {
             !outcome.accepted,
             "a local agent accepted a remote projection"
         );
+    }
+
+    #[test]
+    fn row_3349_leased_projection_explicit_clear_marks_unrotated_worker_run_stale() {
+        let mut app =
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "row3349-leased-clear",
+                "row3349-leased-clear",
+            ))
+            .unwrap();
+        let mut resume_state = crate::provider::ProviderResumeState::default();
+        resume_state.set_provider_session_id("codex", "thread-T1");
+        let request = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "codex",
+            "codex",
+            "default",
+            "gpt-6",
+        )
+        .with_agent_id(agent.id())
+        .with_resume_state(resume_state);
+        let mut codex_run = crate::provider::RuntimeProviderRun::new(
+            "run-leased-codex",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "codex:codex:gpt-6".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        codex_run.set_provider_session_id(Some("thread-T1".to_string()));
+        app.providers_mut().insert_run_for_test(codex_run);
+        let clear_prompt = crate::session::PromptQueueItem::new(
+            "prompt-clear",
+            "att-1",
+            agent.id(),
+            "/clear",
+            crate::session::PromptStatus::Running,
+        );
+        super::mark_leased_run_stale_after_explicit_clear(
+            &mut app,
+            session.id(),
+            agent.id(),
+            "run-leased-codex",
+            &clear_prompt,
+        );
+        let updated = app.providers.get_run("run-leased-codex").unwrap();
+        assert!(
+            updated.settings_stale(),
+            "leased projection /clear must mark unrotated Codex worker run settings_stale"
+        );
+        assert_eq!(
+            updated.provider_session_id(),
+            None,
+            "leased projection /clear must clear unrotated provider_session_id"
+        );
+    }
+}
+
+fn mark_leased_run_stale_after_explicit_clear(
+    app: &mut crate::DaemonApp,
+    backing_session_id: &str,
+    backing_agent_id: &str,
+    provider_run_id: &str,
+    completed_prompt: &crate::session::PromptQueueItem,
+) {
+    if !crate::history::is_explicit_clear_prompt(completed_prompt.prompt()) {
+        return;
+    }
+    let Some((is_claude, live_session)) = app.providers.get_run(provider_run_id).ok().map(|run| {
+        (
+            crate::provider::canonical_provider_family(run.provider()) == Some("claude"),
+            run.provider_session_id().map(str::to_string),
+        )
+    }) else {
+        return;
+    };
+    let session_used_before_clear = live_session.as_deref().is_some_and(|current| {
+        app.operational_history_store()
+            .load_session_events(backing_session_id, Some(backing_agent_id))
+            .map(|events| {
+                events.iter().any(|event| {
+                    event.prompt_id.as_deref() != Some(completed_prompt.id())
+                        && event.provider_session_id.as_deref() == Some(current)
+                })
+            })
+            .unwrap_or(true)
+    });
+    let rotated_native_session = is_claude && live_session.is_some() && !session_used_before_clear;
+    if rotated_native_session {
+        return;
+    }
+    let updated = {
+        let mut providers = app.providers.write();
+        providers.get_run_mut(provider_run_id).ok().map(|run| {
+            let mut next_resume = run.resume_state().for_launch();
+            if next_resume.required_native_session().is_none() {
+                next_resume = next_resume.without_provider_session_id(run.adapter_key());
+                run.set_provider_session_id(None);
+            }
+            run.mark_settings_stale();
+            run.set_resume_state(next_resume);
+            run.clone()
+        })
+    };
+    if let Some(updated) = updated {
+        app.update_provider_run_projection(updated);
     }
 }

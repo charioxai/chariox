@@ -50,6 +50,10 @@ pub fn read_prompt_hook_events(
         if let Some(event) = event {
             if event["hook_event_name"] == DELIVERED_EVENT {
                 batch.hook_context_delivered = true;
+                let at_ms = event["at_ms"]
+                    .as_u64()
+                    .unwrap_or_else(crate::session::unix_epoch_ms);
+                batch.hook_context_delivered_at_ms.get_or_insert(at_ms);
             }
             if let Some(request) = notification_request(&event) {
                 // Leave the request unread until the preceding turn's completion

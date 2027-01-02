@@ -191,23 +191,8 @@ impl KernelFacts {
                 .unwrap_or_default();
             lines.push(format!("Worktree: {worktree}{branch}"));
         }
-        for (label, paths) in [
-            ("Files modified", &self.modified),
-            ("Files read", &self.read),
-        ] {
-            if !paths.is_empty() {
-                let shown = &paths[paths.len().saturating_sub(MAX_PATHS)..];
-                lines.push(format!("{label} ({}): {}", paths.len(), shown.join(", ")));
-            }
-        }
-        if !self.commands.is_empty() {
-            lines.push(format!(
-                "Commands run (last {} of {}):",
-                self.commands.len(),
-                self.command_count
-            ));
-            lines.extend(self.commands.iter().cloned());
-        }
+        // Open interactions and queued prompts go before file/command lists so a long job's
+        // path list never crowds out open questions or pending requests under MAX_FACTS_BYTES.
         for (label, items) in [
             (
                 "Open interactions awaiting the user",
@@ -226,6 +211,23 @@ impl KernelFacts {
                         .map(|item| format!("- {}", truncate_bytes(&single_line(item), 500))),
                 );
             }
+        }
+        for (label, paths) in [
+            ("Files modified", &self.modified),
+            ("Files read", &self.read),
+        ] {
+            if !paths.is_empty() {
+                let shown = &paths[paths.len().saturating_sub(MAX_PATHS)..];
+                lines.push(format!("{label} ({}): {}", paths.len(), shown.join(", ")));
+            }
+        }
+        if !self.commands.is_empty() {
+            lines.push(format!(
+                "Commands run (last {} of {}):",
+                self.commands.len(),
+                self.command_count
+            ));
+            lines.extend(self.commands.iter().cloned());
         }
         truncate_bytes(&lines.join("\n"), max_bytes.min(MAX_FACTS_BYTES))
     }
@@ -322,5 +324,49 @@ mod tests {
         let line = call.transcript_line(300);
         assert!(line.starts_with("Bash ls /missing -> error: x"), "{line}");
         assert!(line.len() < 400, "{}", line.len());
+    }
+
+    #[test]
+    fn open_interactions_and_queued_prompts_survive_long_file_and_command_lists() {
+        let mut facts = KernelFacts {
+            worktree: Some("/work/app".to_string()),
+            branch: Some("main".to_string()),
+            ..KernelFacts::default()
+        };
+        for i in 0..MAX_PATHS {
+            facts.modified.push(format!(
+                "/work/app/packages/long_module_directory_{i:02}/subcomponent_alpha_beta_gamma/implementation_file_{i:02}.rs"
+            ));
+            facts.read.push(format!(
+                "/work/app/packages/long_reference_directory_{i:02}/subcomponent_delta_epsilon_zeta/reference_file_{i:02}.rs"
+            ));
+        }
+        for i in 0..MAX_COMMANDS {
+            facts.commands.push(format!(
+                "- `cargo test --package chariox-kernel-state long_job_case_{i:02}` -> exit 0"
+            ));
+        }
+        facts.command_count = MAX_COMMANDS;
+        facts
+            .open_interactions
+            .push("Approve release window 10:00Z?".to_string());
+        facts
+            .queued_prompts
+            .push("Verify rollback after update".to_string());
+
+        let rendered = facts.render(MAX_FACTS_BYTES);
+        assert!(
+            rendered.len() <= MAX_FACTS_BYTES,
+            "facts must remain within MAX_FACTS_BYTES (got {})",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("Approve release window 10:00Z?"),
+            "open card must not be truncated by long path/command lists:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Verify rollback after update"),
+            "queued prompt must not be truncated by long path/command lists:\n{rendered}"
+        );
     }
 }

@@ -300,6 +300,13 @@ impl KernelRuntimeState {
                 }),
             );
         }
+        let history_store = self.owned.operational_history_store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(_guard) = history_store.lock_public_history() {
+                let _ = history_store.advance_public_history_rebuild_locked(1_000);
+            }
+        })
+        .await;
         self.schedule_idle_compaction(now_ms);
         Ok(summary)
     }

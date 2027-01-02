@@ -14,7 +14,6 @@
 //! - Zero audio leaves the phone before BOTH wake word and owner's voice check pass in memory.
 
 use std::future::Future;
-use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -45,6 +44,10 @@ pub const MAX_TRIGGER_PCM_BYTES: usize = BYTES_PER_SECOND * 2;
 /// to the KWS worker stdin, matching the OS pipe / KWS decode lag window so words spoken right
 /// after "Hey phone" are never lost when `worker.stdin` closes on `HRD0`.
 pub const KWS_LAG_TAIL_BYTES: usize = BYTES_PER_SECOND * 2;
+/// Trailing PCM (`200 ms` / 6,400 bytes, aligned to 2-byte s16le samples) handed off to locked
+/// double-press when `"Hey phone"` yields its already-open `pw-record` stream, covering press-2
+/// debounce/IPC without pulling earlier unrelated room audio.
+pub const PRESS_HANDOFF_PRE_ROLL_BYTES: usize = BYTES_PER_SECOND / 5;
 /// Hard cap (`10.0 s` / 320 KB) on the strictly-in-memory `Zeroizing` post-wake buffer held only
 /// after `HRD0` while owner-voice verification runs.
 pub const MAX_POST_WAKE_BUFFER_BYTES: usize = BYTES_PER_SECOND * 10;
@@ -77,9 +80,11 @@ pub const MAX_WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum healthy streaming duration before consecutive worker failure backoff resets to base.
 pub const WORKER_HEALTHY_RESET: Duration = Duration::from_secs(10);
 
-/// Default keyword spotter score and threshold for `zh-en-3M` (mailgoogle final es_zh, max_paths=6).
+/// Default keyword spotter score, base threshold, and beam width for `zh-en-3M`
+/// (row 3216: 9 calibrated EN/ES spellings with per-line `#threshold`, `max_active_paths = 10`).
 pub const KWS_KEYWORDS_SCORE: &str = "1.5";
 pub const KWS_KEYWORDS_THRESHOLD: &str = "0.15";
+pub const KWS_MAX_ACTIVE_PATHS: &str = "10";
 
 const WAKE_WORD_WORKER_PY: &str = include_str!("wake_word.py");
 const WAKE_WORD_KEYWORDS_TXT: &str = include_str!("wake_word_keywords.txt");
@@ -192,19 +197,29 @@ pub enum WakeOutcome {
         /// speech was verified in memory before opening dictation.
         used_follow_up: bool,
     },
+    /// A locked double-press arrived while the pinned recorder was already open; hand the live
+    /// recorder and up to `PRESS_HANDOFF_PRE_ROLL_BYTES` of trailing PCM straight to
+    /// press-to-talk without tearing down and cold-spawning `pw-record`.
+    HandedOff {
+        recorder: Box<dyn AsyncRead + Send + Unpin>,
+        pre_roll: Vec<u8>,
+    },
     Stopped,
 }
 
 /// Prepends an in-memory PCM prefix ahead of a live `AsyncRead` stream without copying on each read.
+/// Zeroizes the in-memory prefix when dropped.
 pub struct PreRollAudio<S> {
-    prefix: Cursor<Vec<u8>>,
+    prefix: Zeroizing<Vec<u8>>,
+    pos: usize,
     live: S,
 }
 
 impl<S> PreRollAudio<S> {
     pub fn new(pre_roll: Vec<u8>, live: S) -> Self {
         Self {
-            prefix: Cursor::new(pre_roll),
+            prefix: Zeroizing::new(pre_roll),
+            pos: 0,
             live,
         }
     }
@@ -216,12 +231,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreRollAudio<S> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        let remaining = self.prefix.get_ref().len() - (self.prefix.position() as usize);
+        let remaining = self.prefix.len().saturating_sub(self.pos);
         if remaining > 0 {
             let max = buf.remaining().min(remaining);
-            let mut slice = vec![0u8; max];
-            let read = Read::read(&mut self.prefix, &mut slice).unwrap_or(0);
-            buf.put_slice(&slice[..read]);
+            buf.put_slice(&self.prefix[self.pos..self.pos + max]);
+            self.pos += max;
             return std::task::Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.live).poll_read(cx, buf)
@@ -402,6 +416,7 @@ impl ProcessKwsPipe {
             .arg(keywords_file)
             .arg(KWS_KEYWORDS_SCORE)
             .arg(KWS_KEYWORDS_THRESHOLD)
+            .arg(KWS_MAX_ACTIVE_PATHS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -540,12 +555,20 @@ impl KwsModelPaths {
     }
 }
 
+/// Presence and default status of a pinned PipeWire `Audio/Source` from a single query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeSourceStatus {
+    pub present: bool,
+    pub is_default: bool,
+}
+
 /// PipeWire microphone discovery and strictly-pinned capture boundary.
 pub trait WakeSourceMonitor: Send + Sync {
     /// Current default PipeWire `Audio/Source` `node.name` used ONLY when pinning initially.
     fn default_source(&self) -> BoxFuture<'_, Option<String>>;
-    /// Whether `node_name` is currently present as an `Audio/Source`.
-    fn source_present<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, bool>;
+    /// Whether `node_name` is currently present as an `Audio/Source` and whether it is the default,
+    /// answered from one PipeWire snapshot.
+    fn source_status<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, WakeSourceStatus>;
     /// Opens a raw 16 kHz mono s16le capture stream pinned strictly to `target_node_name`.
     fn open_pinned_recorder(
         &self,
@@ -1353,6 +1376,48 @@ async fn write_to_worker_draining_stdout(
     WorkerWriteOutcome::Written
 }
 
+fn trailing_press_pre_roll(sent_tail: &[u8], stream_bytes_read: u64) -> Vec<u8> {
+    let take = sent_tail.len().min(PRESS_HANDOFF_PRE_ROLL_BYTES);
+    let mut start_in_tail = sent_tail.len() - take;
+    let tail_start = stream_bytes_read.saturating_sub(sent_tail.len() as u64);
+    if (tail_start.saturating_add(start_in_tail as u64)) % 2 == 1 && start_in_tail < sent_tail.len()
+    {
+        start_in_tail += 1;
+    }
+    sent_tail[start_in_tail..].to_vec()
+}
+
+/// Tees every byte read from the live recorder during owner-voice verification into a bounded
+/// `Zeroizing` ring outside the verification future so a double-press handoff mid-verification
+/// preserves the trailing `PRESS_HANDOFF_PRE_ROLL_BYTES` window even after cancellation.
+struct TrailingTapReader<'a, R: ?Sized> {
+    inner: &'a mut R,
+    tail: &'a mut Zeroizing<Vec<u8>>,
+    stream_bytes_read: &'a mut u64,
+    cap: usize,
+}
+
+impl<R: AsyncRead + Unpin + ?Sized> AsyncRead for TrailingTapReader<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *this.inner).poll_read(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) {
+            let filled = &buf.filled()[before..];
+            if !filled.is_empty() {
+                append_bounded(this.tail, filled, this.cap);
+                *this.stream_bytes_read =
+                    this.stream_bytes_read.saturating_add(filled.len() as u64);
+            }
+        }
+        res
+    }
+}
+
 /// Runs the pinned wake-word loop until either `"Hey phone"` + owner voice both pass (returning
 /// the live pinned recorder + any in-memory pre-roll) or the caller cancels this future.
 ///
@@ -1369,30 +1434,93 @@ pub async fn wait_for_wake(
     is_locked: impl Fn() -> bool,
     on_status: impl Fn(Option<String>),
 ) -> WakeOutcome {
+    wait_for_wake_with_handoff(
+        pinned_source,
+        monitor,
+        worker_factory,
+        owner_voice,
+        timings,
+        is_locked,
+        on_status,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+fn finish_press_handoff(
+    recorder: Box<dyn AsyncRead + Send + Unpin>,
+    pre_roll: Vec<u8>,
+    target_is_default: bool,
+) -> WakeOutcome {
+    if target_is_default {
+        WakeOutcome::HandedOff { recorder, pre_roll }
+    } else {
+        drop(recorder);
+        WakeOutcome::Stopped
+    }
+}
+
+/// Like `wait_for_wake`, but when `handoff` resolves while the pinned recorder is already open,
+/// closes only the KWS worker and returns `WakeOutcome::HandedOff` with the live recorder and up
+/// to `PRESS_HANDOFF_PRE_ROLL_BYTES` of trailing PCM so locked double-press captures byte 0 with
+/// zero PipeWire teardown/re-open gap.
+#[allow(clippy::too_many_arguments)]
+pub async fn wait_for_wake_with_handoff(
+    pinned_source: &mut Option<String>,
+    monitor: &dyn WakeSourceMonitor,
+    worker_factory: &dyn KwsWorkerFactory,
+    owner_voice: Arc<dyn CallerVoiceCheck>,
+    timings: WakeTimings,
+    is_locked: impl Fn() -> bool,
+    on_status: impl Fn(Option<String>),
+    handoff: impl Future<Output = ()>,
+) -> WakeOutcome {
+    tokio::pin!(handoff);
     let mut consecutive_worker_failures: u32 = 0;
     loop {
         let target = match pinned_source.as_deref() {
             Some(existing) => existing.to_owned(),
-            None => match monitor.default_source().await {
-                Some(source) => {
-                    *pinned_source = Some(source.clone());
-                    source
+            None => {
+                let source = tokio::select! {
+                    biased;
+                    () = &mut handoff => return WakeOutcome::Stopped,
+                    source = monitor.default_source() => source,
+                };
+                match source {
+                    Some(source) => {
+                        *pinned_source = Some(source.clone());
+                        source
+                    }
+                    None => {
+                        on_status(Some(WakePauseReason::NoMicrophone.message().to_owned()));
+                        tokio::select! {
+                            biased;
+                            () = &mut handoff => return WakeOutcome::Stopped,
+                            () = tokio::time::sleep(timings.source_retry_interval) => {}
+                        }
+                        continue;
+                    }
                 }
-                None => {
-                    on_status(Some(WakePauseReason::NoMicrophone.message().to_owned()));
-                    tokio::time::sleep(timings.source_retry_interval).await;
-                    continue;
-                }
-            },
+            }
         };
 
-        if !monitor.source_present(&target).await {
+        let status = tokio::select! {
+            biased;
+            () = &mut handoff => return WakeOutcome::Stopped,
+            status = monitor.source_status(&target) => status,
+        };
+        if !status.present {
             on_status(Some(
                 WakePauseReason::PinnedMicrophoneLost.message().to_owned(),
             ));
-            tokio::time::sleep(timings.source_retry_interval).await;
+            tokio::select! {
+                biased;
+                () = &mut handoff => return WakeOutcome::Stopped,
+                () = tokio::time::sleep(timings.source_retry_interval) => {}
+            }
             continue;
         }
+        let mut target_is_default = status.is_default;
 
         let mut recorder = match monitor.open_pinned_recorder(&target) {
             Ok(recorder) => recorder,
@@ -1400,12 +1528,23 @@ pub async fn wait_for_wake(
                 on_status(Some(
                     WakePauseReason::PinnedMicrophoneLost.message().to_owned(),
                 ));
-                tokio::time::sleep(timings.source_retry_interval).await;
+                tokio::select! {
+                    biased;
+                    () = &mut handoff => return WakeOutcome::Stopped,
+                    () = tokio::time::sleep(timings.source_retry_interval) => {}
+                }
                 continue;
             }
         };
 
-        let mut worker = match worker_factory.start().await {
+        let worker_res = tokio::select! {
+            biased;
+            () = &mut handoff => {
+                return finish_press_handoff(recorder, Vec::new(), target_is_default);
+            }
+            res = worker_factory.start() => res,
+        };
+        let mut worker = match worker_res {
             Ok(worker) => worker,
             Err(_) => {
                 drop(recorder);
@@ -1418,16 +1557,31 @@ pub async fn wait_for_wake(
                     timings.max_worker_retry_interval,
                     consecutive_worker_failures,
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    () = &mut handoff => return WakeOutcome::Stopped,
+                    () = tokio::time::sleep(delay) => {}
+                }
                 continue;
             }
         };
 
-        let ready = tokio::time::timeout(
-            timings.ready_timeout,
-            read_ready_frame(worker.stdout_reader()),
-        )
-        .await;
+        let ready = {
+            let ready_fut = tokio::time::timeout(
+                timings.ready_timeout,
+                read_ready_frame(worker.stdout_reader()),
+            );
+            tokio::select! {
+                biased;
+                () = &mut handoff => None,
+                res = ready_fut => Some(res),
+            }
+        };
+        let Some(ready) = ready else {
+            worker.close_stdin();
+            drop(worker);
+            return finish_press_handoff(recorder, Vec::new(), target_is_default);
+        };
         if !matches!(ready, Ok(Ok(()))) {
             worker.close_stdin();
             drop(worker);
@@ -1441,7 +1595,11 @@ pub async fn wait_for_wake(
                 timings.max_worker_retry_interval,
                 consecutive_worker_failures,
             );
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                biased;
+                () = &mut handoff => return WakeOutcome::Stopped,
+                () = tokio::time::sleep(delay) => {}
+            }
             continue;
         }
 
@@ -1460,10 +1618,17 @@ pub async fn wait_for_wake(
         let mut stream_bytes_sent: u64 = 0;
         let mut sent_tail: Zeroizing<Vec<u8>> =
             Zeroizing::new(Vec::with_capacity(KWS_LAG_TAIL_BYTES));
+        // Tracks bytes read from the live recorder independently of `stream_bytes_sent`: audio
+        // drained during owner-voice verification is never written to `worker.stdin`, so keeping
+        // the recorder's trailing press-handoff window separate preserves worker-relative offsets.
+        let mut recorder_bytes_read: u64 = 0;
+        let mut press_tail: Zeroizing<Vec<u8>> =
+            Zeroizing::new(Vec::with_capacity(PRESS_HANDOFF_PRE_ROLL_BYTES + 2));
         let mut room_vad = BargeInDetector::for_phone_mic();
         let mut room_hpf = FollowUpSpeechTracker::new(None);
         loop {
             enum Step {
+                Handoff,
                 Audio(std::io::Result<usize>),
                 Heard(std::io::Result<Option<HeardTrigger>>),
                 CheckSource,
@@ -1474,6 +1639,7 @@ pub async fn wait_for_wake(
                 let stdout = worker.stdout_reader();
                 tokio::select! {
                     biased;
+                    () = &mut handoff => Step::Handoff,
                     heard = heard_buf.read_next(stdout) => Step::Heard(heard),
                     _ = source_check.tick() => Step::CheckSource,
                     audio = recorder.read(&mut chunk) => Step::Audio(audio),
@@ -1481,11 +1647,34 @@ pub async fn wait_for_wake(
                 }
             };
             let trigger = match step {
+                Step::Handoff => {
+                    worker.close_stdin();
+                    drop(worker);
+                    return finish_press_handoff(
+                        recorder,
+                        trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                        target_is_default,
+                    );
+                }
                 Step::CheckSource => {
-                    if !monitor.source_present(&target).await {
+                    let status = tokio::select! {
+                        biased;
+                        () = &mut handoff => {
+                            worker.close_stdin();
+                            drop(worker);
+                            return finish_press_handoff(
+                                recorder,
+                                trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                                target_is_default,
+                            );
+                        }
+                        status = monitor.source_status(&target) => status,
+                    };
+                    if !status.present {
                         pinned_lost = true;
                         break;
                     }
+                    target_is_default = status.is_default;
                     None
                 }
                 Step::AudioStalled => {
@@ -1510,14 +1699,32 @@ pub async fn wait_for_wake(
                     room_hpf.observe_idle_pcm(&chunk[..read]);
                     append_bounded(&mut sent_tail, &chunk[..read], KWS_LAG_TAIL_BYTES);
                     stream_bytes_sent = stream_bytes_sent.saturating_add(read as u64);
-                    match write_to_worker_draining_stdout(
-                        &mut *worker,
-                        &mut heard_buf,
+                    append_bounded(
+                        &mut press_tail,
                         &chunk[..read],
-                        timings.worker_write_timeout,
-                    )
-                    .await
-                    {
+                        PRESS_HANDOFF_PRE_ROLL_BYTES + 2,
+                    );
+                    recorder_bytes_read = recorder_bytes_read.saturating_add(read as u64);
+                    let write_outcome = tokio::select! {
+                        biased;
+                        () = &mut handoff => None,
+                        outcome = write_to_worker_draining_stdout(
+                            &mut *worker,
+                            &mut heard_buf,
+                            &chunk[..read],
+                            timings.worker_write_timeout,
+                        ) => Some(outcome),
+                    };
+                    let Some(write_outcome) = write_outcome else {
+                        worker.close_stdin();
+                        drop(worker);
+                        return finish_press_handoff(
+                            recorder,
+                            trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                            target_is_default,
+                        );
+                    };
+                    match write_outcome {
                         WorkerWriteOutcome::Written => {
                             if worker_started_at.elapsed() >= timings.worker_healthy_reset {
                                 consecutive_worker_failures = 0;
@@ -1568,12 +1775,23 @@ pub async fn wait_for_wake(
                         );
                     }
                 }
+                // Retain the trailing handoff window outside the verification future so a
+                // double-press during owner-voice comparison (or NotSure follow-up) hands off
+                // both the live recorder and the most recent 200 ms already drained from it,
+                // without advancing `stream_bytes_sent` (which tracks only bytes sent to KWS).
                 let mut mic_lost_during_verify = false;
+                let mut handed_off_during_verify = false;
                 let gate = {
+                    let mut tap_recorder = TrailingTapReader {
+                        inner: &mut *recorder,
+                        tail: &mut press_tail,
+                        stream_bytes_read: &mut recorder_bytes_read,
+                        cap: PRESS_HANDOFF_PRE_ROLL_BYTES + 2,
+                    };
                     let verify = verify_wake_owner_voice(
                         trigger.pcm,
                         post_wake,
-                        &mut *recorder,
+                        &mut tap_recorder,
                         &owner_voice,
                         room_hpf.floor_dbfs(),
                         timings.extra_voice_bytes,
@@ -1584,16 +1802,38 @@ pub async fn wait_for_wake(
                     loop {
                         tokio::select! {
                             biased;
+                            () = &mut handoff => {
+                                handed_off_during_verify = true;
+                                break None;
+                            }
                             outcome = &mut verify => break Some(outcome),
                             _ = source_check.tick() => {
-                                if !monitor.source_present(&target).await {
+                                let status = tokio::select! {
+                                    biased;
+                                    () = &mut handoff => {
+                                        handed_off_during_verify = true;
+                                        break None;
+                                    }
+                                    status = monitor.source_status(&target) => status,
+                                };
+                                if !status.present {
                                     mic_lost_during_verify = true;
                                     break None;
                                 }
+                                target_is_default = status.is_default;
                             }
                         }
                     }
                 };
+                if handed_off_during_verify {
+                    worker.close_stdin();
+                    drop(worker);
+                    return finish_press_handoff(
+                        recorder,
+                        trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                        target_is_default,
+                    );
+                }
                 if mic_lost_during_verify {
                     pinned_lost = true;
                     break;
@@ -1678,7 +1918,11 @@ pub async fn wait_for_wake(
         } else {
             timings.source_retry_interval
         };
-        tokio::time::sleep(retry_delay).await;
+        tokio::select! {
+            biased;
+            () = &mut handoff => return WakeOutcome::Stopped,
+            () = tokio::time::sleep(retry_delay) => {}
+        }
     }
 }
 

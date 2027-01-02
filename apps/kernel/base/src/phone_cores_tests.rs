@@ -26,7 +26,7 @@ fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<Vec<usize>> {
     );
     SpeechCores::of(&chassis, &cpus)
         .0
-        .map(|cores| cores.to_vec())
+        .map(|cores| cores.small.to_vec())
 }
 
 #[test]
@@ -134,4 +134,156 @@ fn row_1409_on_a_phone_one_model_loads_after_the_other() {
     drop(first);
     seen.recv_timeout(Duration::from_secs(20)).unwrap();
     second.join().unwrap();
+}
+
+#[test]
+fn row_3205_short_decode_bursts_two_big_cores_only_when_cool_and_short() {
+    let phone = [407, 407, 407, 407, 1024, 1024, 1024, 1024];
+    let dir = machine(Some("handset"), &phone);
+    let cores = SpeechCores::of(&dir.path().join("chassis-type"), &dir.path().join("cpus"));
+    let five_secs = 5 * crate::local::DICTATION_SAMPLE_RATE_HZ as usize;
+    let seven_secs = 7 * crate::local::DICTATION_SAMPLE_RATE_HZ as usize;
+
+    // Cool phone + short final piece -> exactly 2 big cores.
+    assert_eq!(
+        cores.short_decode_burst_cores_at(five_secs, Some(54.0)),
+        Some(&[4, 5][..])
+    );
+    assert_eq!(
+        cores.short_decode_burst_cores_at(SHORT_DECODE_MAX_SAMPLES, Some(59.9)),
+        Some(&[4, 5][..])
+    );
+    // Warm phone (>= 60 C) or unreadable sensor -> stays on small cores.
+    assert_eq!(
+        cores.short_decode_burst_cores_at(five_secs, Some(60.0)),
+        None
+    );
+    assert_eq!(
+        cores.short_decode_burst_cores_at(five_secs, Some(65.0)),
+        None
+    );
+    assert_eq!(cores.short_decode_burst_cores_at(five_secs, None), None);
+    // Empty or long (> 6 s) audio -> stays on small cores.
+    assert_eq!(cores.short_decode_burst_cores_at(0, Some(45.0)), None);
+    assert_eq!(
+        cores.short_decode_burst_cores_at(seven_secs, Some(45.0)),
+        None
+    );
+    // Non-phone machine -> never uses phone burst.
+    assert_eq!(
+        SpeechCores(None).short_decode_burst_cores_at(five_secs, Some(40.0)),
+        None
+    );
+}
+
+#[test]
+fn row_3205_thread_short_decode_burst_demotes_after_limit_and_restores_on_drop() {
+    let before = affinity(0).unwrap();
+    if before.len() < 3 {
+        return;
+    }
+    let small = vec![before[0]];
+    let big = vec![before[1], before[2]];
+    let cores = SpeechCores::handset(&small, &big);
+    let three_secs = 3 * crate::local::DICTATION_SAMPLE_RATE_HZ as usize;
+
+    // Warm phone stays on small cores.
+    {
+        let (_held, threads) =
+            cores.hold_this_thread_for_decode_with(three_secs, Some(61.0), Duration::from_secs(1));
+        assert_eq!(affinity(0).unwrap(), small);
+        assert_eq!(threads, WARM_PHONE_THREADS);
+    }
+    assert_eq!(affinity(0).unwrap(), before);
+
+    // Cool phone bursts onto 2 big cores, then automatically demotes both calling thread and
+    // any child worker thread back to small cores once the burst limit elapses.
+    {
+        let (_held, threads) = cores.hold_this_thread_for_decode_with(
+            three_secs,
+            Some(52.0),
+            Duration::from_millis(80),
+        );
+        assert_eq!(threads, SHORT_DECODE_BURST_CORES);
+        assert_eq!(affinity(0).unwrap(), big);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let initial = affinity(0).unwrap();
+            tx.send(initial).unwrap();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            affinity(0).unwrap()
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), big);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && affinity(0).unwrap() != small {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(affinity(0).unwrap(), small);
+        stop_tx.send(()).unwrap();
+        assert_eq!(child.join().unwrap(), small);
+    }
+    assert_eq!(affinity(0).unwrap(), before);
+}
+
+#[test]
+fn row_3205_worker_pid_short_decode_boost_demotes_on_drop_and_timeout() {
+    let before = affinity(0).unwrap();
+    if before.len() < 3 {
+        return;
+    }
+    let small = vec![before[0]];
+    let big = vec![before[1], before[2]];
+    let cores = SpeechCores::handset(&small, &big);
+    let three_secs = 3 * crate::local::DICTATION_SAMPLE_RATE_HZ as usize;
+
+    let mut worker = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import time; print('ready', flush=True); time.sleep(60)",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(worker.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+
+    cores.hold(worker.id());
+    assert_eq!(cores_of(worker.id()), vec![small.clone()]);
+
+    // Immediate drop returns worker to small cores.
+    {
+        let _guard = cores.boost_pid_for_decode_with(
+            worker.id(),
+            three_secs,
+            Some(50.0),
+            Duration::from_secs(5),
+        );
+        assert_eq!(cores_of(worker.id()), vec![big.clone()]);
+    }
+    assert_eq!(cores_of(worker.id()), vec![small.clone()]);
+
+    // Timeout automatically demotes worker back to small cores even while guard is still held.
+    {
+        let _guard = cores.boost_pid_for_decode_with(
+            worker.id(),
+            three_secs,
+            Some(50.0),
+            Duration::from_millis(80),
+        );
+        assert_eq!(cores_of(worker.id()), vec![big.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && cores_of(worker.id()) != vec![small.clone()] {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(cores_of(worker.id()), vec![small.clone()]);
+    }
+
+    worker.kill().unwrap();
+    worker.wait().unwrap();
 }

@@ -1356,3 +1356,107 @@ async fn a_conflicting_tail_does_not_prevent_admission_of_the_leading_phone_mess
     r.remote_batch_for_test(&lead, &mut batch);
     assert!(batch.is_empty());
 }
+
+#[tokio::test]
+async fn structured_provider_tool_flushes_pre_tool_sentence_before_turn_end() {
+    use crate::runtime::state::prompt_transcript_owned_state::TerminalOutputBatchAppend;
+    use crate::terminal::TerminalOutputKind;
+    use crate::voice::replies::{ReplySignal, SentenceSplitter};
+
+    let f = Fixture::with_child_provider("dev-stub");
+    let mut rx = f
+        .runtime
+        .voice_service()
+        .replies()
+        .listen(&f.room, &f.parent);
+
+    // 1. Pre-tool sentence arrives with no trailing space.
+    f.runtime.owned.fan_out_terminal_outputs(
+        &f.room,
+        vec![TerminalOutputBatchAppend {
+            sequence: None,
+            prompt: None,
+            provider_run_id: "run-1".into(),
+            agent_id: Some(f.parent.clone()),
+            kind: TerminalOutputKind::ProviderOutput,
+            merge_key: Some("block-1".into()),
+            bytes: b"I'm ringing the dentist.".to_vec(),
+        }],
+    );
+    let mut splitter = SentenceSplitter::starting_early();
+    let chunk = rx
+        .try_recv()
+        .expect("pre-tool text chunk must reach voice replies");
+    assert_eq!(chunk.signal, ReplySignal::Chunk);
+    assert!(splitter.pieces(&chunk).is_empty());
+
+    // 2. Tool starts: finished sentence must flush immediately while tool runs.
+    f.runtime.owned.fan_out_terminal_outputs(
+        &f.room,
+        vec![TerminalOutputBatchAppend {
+            sequence: None,
+            prompt: None,
+            provider_run_id: "run-1".into(),
+            agent_id: Some(f.parent.clone()),
+            kind: TerminalOutputKind::ProviderTool,
+            merge_key: Some("tool-1".into()),
+            bytes: br#"{"id":"tool-1","tool":"chariox.call.request","status":"running"}"#.to_vec(),
+        }],
+    );
+    let boundary = rx
+        .try_recv()
+        .expect("ProviderTool must publish a BlockBoundary on voice replies");
+    assert_eq!(boundary.signal, ReplySignal::BlockBoundary);
+    assert!(
+        boundary.text.is_empty() && boundary.merge_key.is_none(),
+        "tool name, command and result must never enter voice replies"
+    );
+    let flushed: Vec<String> = splitter
+        .pieces(&boundary)
+        .into_iter()
+        .map(|p| p.text)
+        .collect();
+    assert_eq!(flushed, vec!["I'm ringing the dentist."]);
+
+    // 3. Post-tool reply arrives in a new block: no duplicate, order preserved.
+    f.runtime.owned.fan_out_terminal_outputs(
+        &f.room,
+        vec![TerminalOutputBatchAppend {
+            sequence: None,
+            prompt: None,
+            provider_run_id: "run-1".into(),
+            agent_id: Some(f.parent.clone()),
+            kind: TerminalOutputKind::ProviderOutput,
+            merge_key: Some("block-2".into()),
+            bytes: b"The line was busy. ".to_vec(),
+        }],
+    );
+    let after = rx
+        .try_recv()
+        .expect("post-tool text chunk must reach voice replies");
+    let after_pieces: Vec<String> = splitter
+        .pieces(&after)
+        .into_iter()
+        .map(|p| p.text)
+        .collect();
+    assert_eq!(after_pieces, vec!["The line was busy."]);
+    assert!(splitter.last_pieces().is_empty());
+
+    // 4. Voice conversation captions (`voice:` provider run) must never echo boundaries or chunks.
+    f.runtime.owned.fan_out_terminal_outputs(
+        &f.room,
+        vec![TerminalOutputBatchAppend {
+            sequence: None,
+            prompt: None,
+            provider_run_id: "voice:vc-1:t1".into(),
+            agent_id: Some(f.parent.clone()),
+            kind: TerminalOutputKind::ProviderTool,
+            merge_key: Some("voice-tool".into()),
+            bytes: br#"{"id":"vt-1","tool":"ask","status":"running"}"#.to_vec(),
+        }],
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "voice: runs must not publish onto voice replies"
+    );
+}

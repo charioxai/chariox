@@ -92,7 +92,7 @@ test('MP-08 / MP-11 owned bus names stay bounded and distinct for long state roo
 });
 test('MP-08 desktop is lazy and failed start cleans its private runtime', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'culinux-unit-'));
-  const desktop = new LinuxOwnedDesktop(root, { uid: 1000, commands: { Xvfb: '/does/not/exist' } });
+  const desktop = new LinuxOwnedDesktop(root, { uid: 1000, screen: { offer: () => ({ kind: 'software', reason: 'no_render_node' }), log: () => {} }, commands: { Xvfb: '/does/not/exist' } });
   try {
     assert.equal(desktop.binding(), null);
     await assert.rejects(desktop.start(), /desktop/);
@@ -151,7 +151,7 @@ test('MP-11 stale root identity cannot acquire descendants or signal a replaceme
 
 test('MP-08 / MP-11 Xvfb uses owned private tmp without global socket or keymap writes', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'culinux-private-tmp-'));
-  const desktop = new LinuxOwnedDesktop(root, {size:{width:1920,height:1167}});
+  const desktop = new LinuxOwnedDesktop(root, { size: { width: 1920, height: 1167 }, screen: { offer: () => ({ kind: 'software', reason: 'no_render_node' }), log: () => {} } });
   desktop.uid = 1000;
   let launched;
   desktop.launch = async (name, args, env) => {

@@ -70,6 +70,7 @@ COPY packages/app-wasm-worker packages/app-wasm-worker
 COPY packages/app-node-worker packages/app-node-worker
 COPY packages/app-sdk-rust packages/app-sdk-rust
 COPY packages/app-sdk-tools packages/app-sdk-tools
+COPY packages/claude-hook packages/claude-hook
 COPY apps/kernel/slice-linux-docker/prebuilt /opt/chariox-prebuilt
 RUN cargo metadata --locked --no-deps --format-version 1 > /dev/null
 ARG CHARIOX_PREBUILT_RUNTIME=0
@@ -412,6 +413,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-cdp.mjs \
      apps/kernel/slice-linux-docker/docker/browser-renderer-recovery.mjs \
      apps/kernel/slice-linux-docker/docker/linux-browser-user.mjs \
      apps/kernel/slice-linux-docker/docker/linux-owned-desktop.mjs \
+     apps/kernel/slice-linux-docker/docker/linux-owned-screen.mjs \
      apps/kernel/slice-linux-docker/docker/browser-capture-presentation.mjs \
      apps/kernel/slice-linux-docker/docker/desktop-applications.mjs \
      apps/kernel/slice-linux-docker/docker/desktop-applications.py \

@@ -31,12 +31,36 @@ pub struct ProviderAssistantCompletion {
     pub completed_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderContextTokens {
+    pub kept: Option<u64>,
+    pub new: Option<u64>,
+}
+
+impl ProviderContextTokens {
+    pub fn has_any(self) -> bool {
+        self.kept.is_some() || self.new.is_some()
+    }
+
+    pub fn from_accounting(usage: crate::usage_accounting::Usage) -> Option<Self> {
+        let kept = usage.cached_input;
+        let new = usage
+            .input
+            .zip(usage.cached_input)
+            .and_then(|(input, cached)| input.checked_sub(cached));
+        let breakdown = Self { kept, new };
+        breakdown.has_any().then_some(breakdown)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProviderPromptSignalBatch {
     /// Official completed instruction-tool responses; not transcript availability.
     pub skill_tool_delivery_acknowledgements: Vec<super::SkillToolDeliveryAcknowledgement>,
     /// Claude's prompt hook reported its additionalContext delivered to the model.
     pub hook_context_delivered: bool,
+    /// When Claude's prompt hook finished delivering context (unix ms), when reported.
+    pub hook_context_delivered_at_ms: Option<u64>,
     pub claude_notification_context: Option<ClaudeNotificationContext>,
     /// Claude streamed these native compactions, by the ID its transcript observer uses.
     pub native_compactions: Vec<String>,
@@ -65,6 +89,8 @@ pub struct ProviderPromptSignalBatch {
     pub resolved_variant: Option<String>,
     pub resolved_usage_tokens_total: Option<u64>,
     pub resolved_usage: Option<ProviderRunTokenUsage>,
+    /// Provider-reported per-turn/per-request split of kept (cached) vs new input context tokens.
+    pub context_tokens_breakdown: Option<ProviderContextTokens>,
     pub model_usage: Vec<super::ModelTurnUsage>,
     pub account_usage: Option<crate::account_profile::ProviderAccountUsageSnapshot>,
     pub resolved_resume_state: Option<ProviderResumeState>,

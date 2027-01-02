@@ -99,6 +99,29 @@ function resolveLiveAudioWorkletUrl(): string | null {
 
 export function createBrowserLiveAudioDriver(): LiveAudioDriver {
   let downlinkActiveUntilMs = 0
+  let sharedCtx: AudioContext | null = null
+  let sharedCtxUsers = 0
+  // Share ONE hardware AudioContext across live Talk downlink and uplink so the browser opens
+  // only one audio output stream and native AEC shares one hardware clock.
+  const acquireContext = (AudioCtx: typeof AudioContext): AudioContext => {
+    if (!sharedCtx || sharedCtx.state === "closed") {
+      sharedCtx = new AudioCtx()
+      sharedCtxUsers = 0
+    }
+    sharedCtxUsers += 1
+    return sharedCtx
+  }
+  const releaseContext = (ctx: AudioContext): void => {
+    if (ctx !== sharedCtx) {
+      void ctx.close().catch(() => {})
+      return
+    }
+    sharedCtxUsers = Math.max(0, sharedCtxUsers - 1)
+    if (sharedCtxUsers === 0) {
+      sharedCtx = null
+      void ctx.close().catch(() => {})
+    }
+  }
   const markDownlinkActive = (durationMs: number) => {
     const until = Date.now() + Math.max(0, Math.ceil(durationMs)) + DOWNLINK_ECHO_TAIL_MS
     if (until > downlinkActiveUntilMs) downlinkActiveUntilMs = until
@@ -115,9 +138,9 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       if (!AudioCtx) {
         return { playFrame() {}, flush() {}, stop() {} }
       }
-      // Run downlink on the hardware AudioContext directly (no ScriptProcessorNode tap) so the browser's
-      // native echo canceller sees a low-jitter playback reference at the hardware clock.
-      const ctx = new AudioCtx()
+      // Run downlink on the shared hardware AudioContext directly (no ScriptProcessorNode tap) so
+      // the browser opens one output stream and native AEC sees a low-jitter playback reference.
+      const ctx = acquireContext(AudioCtx)
       let bus = ctx.createGain()
       bus.gain.value = 1
       bus.connect(ctx.destination)
@@ -181,7 +204,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           nextStart = 0
           clearScheduledSources()
           trimDownlinkTail()
-          void ctx.close().catch(() => {})
+          releaseContext(ctx)
         },
       }
     },
@@ -219,7 +242,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       let silentGain: GainNode | null = null
       try {
         publishLiveVoiceTelemetry(new Float32Array(0), new Float32Array(0), true)
-        ctx = new AudioCtx()
+        ctx = acquireContext(AudioCtx)
         if (ctx.state === "suspended") await ctx.resume().catch(() => {})
         source = ctx.createMediaStreamSource(activeStream)
         silentGain = ctx.createGain()
@@ -339,7 +362,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
             try { activeProcessor?.disconnect() } catch { /* already disconnected */ }
             try { activeGain.disconnect() } catch { /* already disconnected */ }
             for (const track of activeStream.getTracks()) track.stop()
-            void activeCtx.close().catch(() => {})
+            releaseContext(activeCtx)
           },
         }
       } catch (err) {
@@ -350,7 +373,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         try { processor?.disconnect() } catch { /* ignore */ }
         try { silentGain?.disconnect() } catch { /* ignore */ }
         for (const track of activeStream.getTracks()) track.stop()
-        void ctx?.close().catch(() => {})
+        if (ctx) releaseContext(ctx)
         throw err
       }
     },

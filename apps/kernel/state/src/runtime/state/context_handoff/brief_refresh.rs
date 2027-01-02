@@ -14,7 +14,7 @@ use crate::error::DaemonError;
 use crate::history::{AgentHandoffBrief, HistoryEventKind};
 use crate::provider::{ProviderUtilityExecutionPolicy, RuntimeProviderRun};
 use crate::runtime::agent_utility_executor::{
-    run_provider_utility_prompt_with_admission, AgentUtilityPromptParts,
+    run_provider_utility_prompt_with_admission_and_stop, AgentUtilityPromptParts,
 };
 
 use super::super::metadata_utility_scratch::MetadataUtilityScratch;
@@ -121,9 +121,11 @@ impl KernelRuntimeOwnedState {
         // Reconstruct an older-format summary from its protected source, rather
         // than preserving values that its old renderer already changed or lost.
         let stored = stored.filter(|stored| current_brief(&stored.brief));
+        let clear = history.load_agent_clear_boundary(session_id, agent_id)?;
         let after = stored
             .as_ref()
-            .map_or(0, |stored| stored.covered_through_sequence);
+            .map_or(0, |stored| stored.covered_through_sequence)
+            .max(clear.as_ref().map_or(0, |clear| clear.sequence));
         let mut events = match loaded {
             Some(loaded) => loaded
                 .iter()
@@ -139,6 +141,9 @@ impl KernelRuntimeOwnedState {
                 )?,
             ),
         };
+        if let Some(clear_prompt_id) = clear.as_ref().and_then(|clear| clear.prompt_id.as_deref()) {
+            events.retain(|event| event.prompt_id.as_deref() != Some(clear_prompt_id));
+        }
         // The dispatching prompt is the request itself, not history to brief.
         if let Some(end) = events
             .iter()
@@ -162,12 +167,37 @@ impl KernelRuntimeState {
     pub async fn with_current_handoff_brief(
         &self,
         owned: &KernelRuntimeOwnedState,
+        handoff: PendingAgentContextHandoff,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        target_run: &RuntimeProviderRun,
+        prompt_is_current: impl Fn() -> bool + Send + Sync,
+    ) -> PendingAgentContextHandoff {
+        self.with_current_handoff_brief_until_stopped(
+            owned,
+            handoff,
+            session_id,
+            agent_id,
+            prompt_id,
+            target_run,
+            prompt_is_current,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn with_current_handoff_brief_until_stopped(
+        &self,
+        owned: &KernelRuntimeOwnedState,
         mut handoff: PendingAgentContextHandoff,
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
         target_run: &RuntimeProviderRun,
         prompt_is_current: impl Fn() -> bool + Send + Sync,
+        stop: Option<crate::provider::UtilityStop>,
     ) -> PendingAgentContextHandoff {
         if !handoff.derived || !writes_handoff_briefs(target_run) {
             return handoff;
@@ -184,6 +214,7 @@ impl KernelRuntimeState {
                 target_run,
                 &first_call,
                 &prompt_is_current,
+                stop,
             )
             .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -235,6 +266,7 @@ impl KernelRuntimeState {
         target_run: &RuntimeProviderRun,
         first_call: &std::sync::OnceLock<Instant>,
         prompt_is_current: &(impl Fn() -> bool + Sync),
+        stop: Option<crate::provider::UtilityStop>,
     ) -> Result<(Option<String>, usize), DaemonError> {
         let history = &owned.operational_history_store;
         let (source_revision, stored, chunks) = {
@@ -300,28 +332,41 @@ impl KernelRuntimeState {
                 return Ok((brief, calls));
             }
             if !chunk.text.is_empty() {
+                let call_stop = stop.clone();
                 let (output, part_calls) = call_with_model_fallback(
                     &owned.pending_agent_context_handoffs,
                     &mut utility_run,
                     target_run,
                     brief_prompt(brief.as_deref(), chunk, part, chunks.len()),
                     calls == 0,
-                    |run, mut prompt| async move {
-                        if !prompt_is_current() {
-                            return Err(brief_error("the dispatching prompt is no longer active"));
-                        }
-                        let guard = owned
-                            .room_secret_observations
-                            .barrier(session_id)?
-                            .read_owned()
-                            .await;
-                        owned.require_brief_source_revision(session_id, source_revision)?;
-                        prompt.visible_user_prompt = owned
-                            .room_secret_observations
-                            .scrub(session_id, prompt.visible_user_prompt)?;
-                        drop(guard);
-                        self.brief_call(&run, prompt, first_call, owned, source_revision)
+                    |run, mut prompt| {
+                        let call_stop = call_stop.clone();
+                        async move {
+                            if !prompt_is_current() {
+                                return Err(brief_error(
+                                    "the dispatching prompt is no longer active",
+                                ));
+                            }
+                            let guard = owned
+                                .room_secret_observations
+                                .barrier(session_id)?
+                                .read_owned()
+                                .await;
+                            owned.require_brief_source_revision(session_id, source_revision)?;
+                            prompt.visible_user_prompt = owned
+                                .room_secret_observations
+                                .scrub(session_id, prompt.visible_user_prompt)?;
+                            drop(guard);
+                            self.brief_call(
+                                &run,
+                                prompt,
+                                first_call,
+                                owned,
+                                source_revision,
+                                call_stop,
+                            )
                             .await
+                        }
                     },
                 )
                 .await?;
@@ -377,6 +422,7 @@ impl KernelRuntimeState {
         first_call: &std::sync::OnceLock<Instant>,
         owned: &KernelRuntimeOwnedState,
         source_revision: u64,
+        stop: Option<crate::provider::UtilityStop>,
     ) -> Result<String, DaemonError> {
         let remaining = brief_deadline()
             .checked_sub(first_call.get_or_init(Instant::now).elapsed())
@@ -399,7 +445,7 @@ impl KernelRuntimeState {
             }
             Ok(Box::new(guard))
         });
-        run_provider_utility_prompt_with_admission(
+        run_provider_utility_prompt_with_admission_and_stop(
             self,
             utility_run.clone(),
             prompt,
@@ -407,6 +453,7 @@ impl KernelRuntimeState {
             ProviderUtilityExecutionPolicy::MetadataOnlyDiscovery,
             remaining,
             Some(admission),
+            stop,
         )
         .await
     }

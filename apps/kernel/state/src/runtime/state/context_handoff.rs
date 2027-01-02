@@ -12,7 +12,12 @@ pub mod builder;
 pub mod facts;
 pub mod protection;
 pub mod remote;
-use builder::{load_agent_conversation, load_agent_conversation_after_sequence, AgentConversation};
+use builder::{
+    load_agent_conversation, load_agent_conversation_after_clear,
+    load_agent_conversation_after_clear_with_source_limit,
+    load_agent_conversation_after_sequence, load_agent_conversation_with_source_limit,
+    AgentConversation,
+};
 
 const HIDDEN_HANDOFF_SUFFIX: &str = "The active user request is supplied separately.";
 /// The packet's share of the target model's window, and the bytes it allows
@@ -38,6 +43,10 @@ pub struct PendingAgentContextHandoff {
     pub derived: bool,
     /// Durable epoch captured for this prepared compaction packet.
     compaction_revision: Option<u64>,
+    /// True only when the target run actually resumes the compacted native
+    /// session (holding the provider's own `/compact` summary), never for a
+    /// fresh-session fallback that must reconstruct from kernel history.
+    same_session_compaction: bool,
     /// Explicit snapshots cannot outlive the Room policy that protected them.
     pub room_revision: Option<u64>,
 }
@@ -227,15 +236,36 @@ impl PendingAgentContextHandoff {
     }
 
     /// The packet size the target allows: 15% of its model's window, within
-    /// the prompt transport's cap.
+    /// the prompt transport's cap. Same-session post-compaction recovery sizes
+    /// its budget so the four essentials (running task, open questions/promises,
+    /// files/places, and history-search pointer) always fit whole, followed by
+    /// a small recent tail so compaction is not undone on the next turn.
     fn budget(&self) -> usize {
         let window = crate::provider::effective_model_context_window_tokens(
             &self.target_provider,
             self.target_model.as_deref().unwrap_or_default(),
             self.target_1m_context_disabled,
         );
-        (window * HANDOFF_WINDOW_PERCENT / 100 * HANDOFF_BYTES_PER_TOKEN)
-            .min(MAX_PROMPT_HANDOFF_BYTES) as usize
+        let window_cap = (window * HANDOFF_WINDOW_PERCENT / 100 * HANDOFF_BYTES_PER_TOKEN)
+            .min(MAX_PROMPT_HANDOFF_BYTES) as usize;
+        if self.same_session_compaction {
+            let switch_overhead = self.switch_line().len() + 2;
+            self.conversation
+                .post_compaction_budget(window_cap, switch_overhead)
+        } else {
+            window_cap
+        }
+    }
+
+    fn switch_line(&self) -> String {
+        format!(
+            "Provider/account switch: {} ({}) -> {} [{}] ({}).",
+            self.source_provider,
+            model_label(Some(&self.source_model)),
+            self.target_provider,
+            self.target_account_profile,
+            model_label(self.target_model.as_deref()),
+        )
     }
 
     /// The handoff as the provider reads it, in at most `max_bytes`.
@@ -244,17 +274,12 @@ impl PendingAgentContextHandoff {
     }
 
     fn render_with(&self, max_bytes: usize, compact: bool) -> Option<String> {
-        let switch = format!(
-            "Provider/account switch: {} ({}) -> {} [{}] ({}).",
-            self.source_provider,
-            model_label(Some(&self.source_model)),
-            self.target_provider,
-            self.target_account_profile,
-            model_label(self.target_model.as_deref()),
-        );
+        let switch = self.switch_line();
         let room = max_bytes.checked_sub(switch.len() + 2)?;
         let context = if compact {
             self.conversation.render_switch_summary(room)
+        } else if self.same_session_compaction {
+            self.conversation.render_post_compaction(room)
         } else {
             self.conversation.render(room)
         }?;
@@ -350,9 +375,10 @@ impl super::KernelRuntimeOwnedState {
         );
     }
 
-    /// Native compaction can drop early records without changing the session
-    /// identity. Recover those records through the normal protected handoff
-    /// and brief path on the next turn, just as at a provider session boundary.
+    /// Records a durable compaction boundary before a model downshift or turn-end
+    /// transition. Keeps the full switch budget until a resumed compacted native
+    /// session actually consumes the boundary, so a fresh-session fallback after
+    /// failed compaction never inherits the compact same-session cap.
     pub fn prepare_compacted_session_context_handoff(
         &self,
         source_run: &RuntimeProviderRun,
@@ -360,7 +386,8 @@ impl super::KernelRuntimeOwnedState {
         let Some(agent_id) = source_run.agent_instance_id() else {
             return Ok(());
         };
-        self.operational_history_store
+        let revision = self
+            .operational_history_store
             .record_agent_compaction_boundary(
                 source_run.session_id(),
                 agent_id,
@@ -369,20 +396,91 @@ impl super::KernelRuntimeOwnedState {
                 source_run.account_profile(),
                 native_session_id(source_run),
             )?;
-        self.prepare_context_handoff_for_target(
-            source_run,
+        self.pending_agent_context_handoffs
+            .clear(source_run.session_id(), agent_id);
+        let room_revision = self
+            .room_secret_observations
+            .revision(source_run.session_id())
+            .ok();
+        if let Some(conversation) = self.agent_conversation(source_run.session_id(), agent_id, None)
+        {
+            self.pending_agent_context_handoffs.set(
+                source_run.session_id(),
+                agent_id,
+                PendingAgentContextHandoff {
+                    source_provider: source_run.provider().to_string(),
+                    source_model: source_run.model().to_string(),
+                    target_provider_run_id: None,
+                    target_provider: source_run.provider().to_string(),
+                    target_account_profile: source_run.account_profile().to_string(),
+                    target_model: None,
+                    target_1m_context_disabled: crate::provider::claude_1m_context_disabled(
+                        source_run,
+                    ),
+                    conversation,
+                    derived: true,
+                    compaction_revision: Some(revision),
+                    same_session_compaction: false,
+                    room_revision,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Prepares the compact post-compaction handoff right after idle `/compact`
+    /// succeeded on `source_run`. Pinned to `source_run.id()` so a fresh-session
+    /// fallback run never inherits the 6 KB same-session cap via `peek_matching`.
+    pub fn prepare_post_compaction_handoff(
+        &self,
+        source_run: &RuntimeProviderRun,
+    ) -> Result<Option<PendingAgentContextHandoff>, DaemonError> {
+        let Some(agent_id) = source_run.agent_instance_id() else {
+            return Ok(None);
+        };
+        let revision = self
+            .operational_history_store
+            .record_agent_compaction_boundary(
+                source_run.session_id(),
+                agent_id,
+                source_run.provider(),
+                source_run.model(),
+                source_run.account_profile(),
+                native_session_id(source_run),
+            )?;
+        self.pending_agent_context_handoffs
+            .clear(source_run.session_id(), agent_id);
+        let room_revision = self
+            .room_secret_observations
+            .revision(source_run.session_id())
+            .ok();
+        let Some(mut conversation) = self.agent_conversation_with_source_limit(
             source_run.session_id(),
             agent_id,
-            agent_id,
             None,
-            (
-                source_run.provider(),
-                source_run.account_profile(),
-                None,
-                true,
-            ),
-        );
-        Ok(())
+            builder::POST_COMPACTION_SOURCE_BYTES,
+        ) else {
+            return Ok(None);
+        };
+        conversation.brief = self.stored_handoff_brief(source_run.session_id(), agent_id);
+        let handoff = PendingAgentContextHandoff {
+            source_provider: source_run.provider().to_string(),
+            source_model: source_run.model().to_string(),
+            target_provider_run_id: Some(source_run.id().to_string()),
+            target_provider: source_run.provider().to_string(),
+            target_account_profile: source_run.account_profile().to_string(),
+            target_model: None,
+            target_1m_context_disabled: crate::provider::claude_1m_context_disabled(source_run),
+            conversation,
+            derived: true,
+            compaction_revision: Some(revision),
+            same_session_compaction: true,
+            room_revision,
+        }
+        .with_stored_brief_where_needed(source_run);
+        self.pending_agent_context_handoffs
+            .set(source_run.session_id(), agent_id, handoff.clone());
+        Ok(Some(handoff))
     }
 
     pub fn prepare_agent_fork_context_handoff(
@@ -444,9 +542,163 @@ impl super::KernelRuntimeOwnedState {
                     conversation,
                     derived,
                     compaction_revision: None,
+                    same_session_compaction: false,
                     room_revision,
                 },
             );
+        }
+    }
+
+    pub(super) fn agent_clear_boundary(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<crate::history::AgentClearBoundary>, DaemonError> {
+        self.operational_history_store
+            .load_agent_clear_boundary(session_id, agent_id)
+            .inspect_err(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to load the agent's clear boundary",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            })
+    }
+
+    /// Commits the explicit `/clear` boundary once a non-steering `/clear` prompt
+    /// settles cleanly: wipes cached handoffs, remembered native sessions, and any
+    /// unrotated pre-`/clear` native session ID, and marks any unrotated live run
+    /// stale so non-rotating providers (Codex, OpenCode, Antigravity) retire once
+    /// idle and start a fresh run/thread/session on the next turn. Stored history
+    /// stays intact.
+    pub fn apply_completed_explicit_clear(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        prompt_text: &str,
+        provider_run_id: Option<&str>,
+    ) {
+        if !crate::history::is_explicit_clear_prompt(prompt_text) {
+            return;
+        }
+        let pre_clear_session = self
+            .operational_history_store
+            .latest_provider_session_before_prompt(session_id, agent_id, prompt_id)
+            .ok()
+            .flatten();
+        if let Err(error) = self
+            .operational_history_store
+            .record_agent_clear_boundary(session_id, agent_id, prompt_id)
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider_context_handoff",
+                "failed to record the agent's explicit /clear boundary",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+            return;
+        }
+        self.pending_agent_context_handoffs
+            .clear(session_id, agent_id);
+        let live_run_id = provider_run_id.map(str::to_string).or_else(|| {
+            self.provider_store
+                .get_run_for_agent(session_id, agent_id)
+                .map(|run| run.id().to_string())
+        });
+        let live_run = live_run_id
+            .as_deref()
+            .and_then(|run_id| self.provider_store.get_run(run_id).ok());
+        let live_run_session = live_run
+            .as_ref()
+            .and_then(|run| run.provider_session_id().map(str::to_string));
+        // Only Claude natively rotates its provider session on /clear, and even then only
+        // when the live session ID never answered this agent before /clear (so switching
+        // Codex T1 -> Claude -> Codex T1 -> /clear or returning to an old Claude session
+        // can never look rotated just because the last pre-clear answer was another provider).
+        let live_run_is_claude = live_run.as_ref().is_some_and(|run| {
+            crate::provider::canonical_provider_family(run.provider()) == Some("claude")
+        });
+        let session_used_before_clear = live_run_session.as_deref().is_some_and(|current| {
+            pre_clear_session.as_deref() == Some(current)
+                || self
+                    .operational_history_store
+                    .load_session_events(session_id, Some(agent_id))
+                    .map(|events| {
+                        events.iter().any(|event| {
+                            event.prompt_id.as_deref() != Some(prompt_id)
+                                && event.provider_session_id.as_deref() == Some(current)
+                        })
+                    })
+                    .unwrap_or(true)
+        });
+        let rotated_native_session =
+            live_run_is_claude && live_run_session.is_some() && !session_used_before_clear;
+        let agent_provider =
+            self.agent_store.get_agent(agent_id).ok().map(|agent| {
+                crate::provider::adapter_key_for_provider(agent.provider()).to_string()
+            });
+        let stale_session = if rotated_native_session {
+            None
+        } else {
+            live_run_session.as_deref().or(pre_clear_session.as_deref())
+        };
+        let stale_provider_session = agent_provider.as_deref().zip(stale_session);
+        if let Err(error) = self
+            .agent_store
+            .clear_provider_resume_after_explicit_clear_durably(
+                &self.durable_state_store,
+                agent_id,
+                stale_provider_session,
+                provider_run_id,
+            )
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider_context_handoff",
+                "failed to clear remembered native sessions after /clear",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        if let Some(run_id) = live_run_id.as_deref() {
+            let mut updated_projection = None;
+            {
+                let mut providers = self.provider_store.write();
+                if let Ok(run) = providers.get_run_mut(run_id) {
+                    let mut next_resume = run.resume_state().for_launch();
+                    if !rotated_native_session {
+                        if next_resume.required_native_session().is_none() {
+                            next_resume =
+                                next_resume.without_provider_session_id(run.adapter_key());
+                            run.set_provider_session_id(None);
+                        }
+                        // Providers that do not rotate their native session on /clear (Codex,
+                        // OpenCode, Antigravity, or an unrotated Claude run) still hold pre-clear
+                        // conversation state in their live process. Mark ONLY this run stale so
+                        // turn-end settlement retires it once idle (without interrupting active,
+                        // queued, or background work) and starts a clean process for the next turn.
+                        run.mark_settings_stale();
+                    }
+                    run.set_resume_state(next_resume);
+                    run.set_usage(crate::provider::ProviderRunTokenUsage::default());
+                    updated_projection = Some(run.clone());
+                }
+            }
+            if let Some(updated) = updated_projection {
+                self.provider_run_projection.update(updated);
+            }
         }
     }
 
@@ -456,26 +708,58 @@ impl super::KernelRuntimeOwnedState {
         agent_id: &str,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        load_agent_conversation(
-            &self.operational_history_store,
+        self.agent_conversation_with_source_limit(
             session_id,
             agent_id,
             dispatching_prompt_id,
-            &self.room_secret_observations,
+            builder::MAX_HANDOFF_SOURCE_BYTES,
         )
-        .map(|conversation| (!conversation.is_empty()).then_some(conversation))
-        .unwrap_or_else(|error| {
-            crate::logging::warn_with_fields(
-                "daemon.provider_context_handoff",
-                "failed to build the agent conversation handoff",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "agent_id": agent_id,
-                    "error": error.to_string(),
-                }),
-            );
-            None
-        })
+    }
+
+    fn agent_conversation_with_source_limit(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        dispatching_prompt_id: Option<&str>,
+        source_bytes: usize,
+    ) -> Option<AgentConversation> {
+        // Propagate read errors conservatively: never fall back to "no clear boundary"
+        // and leak pre-clear conversation history into a handoff.
+        let clear = self.agent_clear_boundary(session_id, agent_id).ok()?;
+        let loaded = match clear {
+            Some(clear) => load_agent_conversation_after_clear_with_source_limit(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                clear.sequence,
+                clear.prompt_id.as_deref(),
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+                source_bytes,
+            ),
+            None => load_agent_conversation_with_source_limit(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+                source_bytes,
+            ),
+        };
+        loaded
+            .map(|conversation| (!conversation.is_empty()).then_some(conversation))
+            .unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to build the agent conversation handoff",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                None
+            })
     }
 
     fn agent_conversation_after_sequence(
@@ -485,28 +769,41 @@ impl super::KernelRuntimeOwnedState {
         after_sequence: u64,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        load_agent_conversation_after_sequence(
-            &self.operational_history_store,
-            session_id,
-            agent_id,
-            after_sequence,
-            dispatching_prompt_id,
-            &self.room_secret_observations,
-        )
-        .map(|conversation| (!conversation.is_empty()).then_some(conversation))
-        .unwrap_or_else(|error| {
-            crate::logging::warn_with_fields(
-                "daemon.provider_context_handoff",
-                "failed to build the missed-turn catch-up for a resumed provider session",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "agent_id": agent_id,
-                    "after_sequence": after_sequence,
-                    "error": error.to_string(),
-                }),
-            );
-            None
-        })
+        let clear = self.agent_clear_boundary(session_id, agent_id).ok()?;
+        let loaded = match clear {
+            Some(clear) if clear.sequence >= after_sequence => load_agent_conversation_after_clear(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                clear.sequence,
+                clear.prompt_id.as_deref(),
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+            ),
+            _ => load_agent_conversation_after_sequence(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                after_sequence,
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+            ),
+        };
+        loaded
+            .map(|conversation| (!conversation.is_empty()).then_some(conversation))
+            .unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to build the missed-turn catch-up for a resumed provider session",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "after_sequence": after_sequence,
+                        "error": error.to_string(),
+                    }),
+                );
+                None
+            })
     }
 
     /// Whether the native session the agent resumes is the one that gave its latest answer. A
@@ -562,6 +859,13 @@ impl super::KernelRuntimeOwnedState {
         if steering {
             return Ok(None);
         }
+        if self
+            .operational_history_store
+            .is_non_steering_clear_prompt(session_id, agent_id, prompt_id)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
         let started = std::time::Instant::now();
         // A compacted session retains its native ID while losing records.
         // Resolve its durable boundary before consulting answered-session IDs.
@@ -582,9 +886,20 @@ impl super::KernelRuntimeOwnedState {
                 // kernel holds no earlier conversation to restore, the turn still starts
                 // and the boundary stays pending for a later turn. Failing here blocked
                 // the task behind a Resume card and lost the agent (row 449).
-                let Some(mut conversation) =
-                    self.agent_conversation(session_id, agent_id, Some(prompt_id))
-                else {
+                // Only a run resuming the compacted native session carries the
+                // provider's `/compact` summary and uses the compact 6 KB tail.
+                let same_session_compaction = native_session_id(target_run).is_some();
+                let source_bytes = if same_session_compaction {
+                    builder::POST_COMPACTION_SOURCE_BYTES
+                } else {
+                    builder::MAX_HANDOFF_SOURCE_BYTES
+                };
+                let Some(mut conversation) = self.agent_conversation_with_source_limit(
+                    session_id,
+                    agent_id,
+                    Some(prompt_id),
+                    source_bytes,
+                ) else {
                     crate::logging::warn_with_fields(
                         "daemon.provider_context_handoff",
                         "no retained conversation at the pending compaction boundary; the turn starts on the native session",
@@ -611,6 +926,7 @@ impl super::KernelRuntimeOwnedState {
                     conversation,
                     derived: true,
                     compaction_revision: Some(boundary.revision),
+                    same_session_compaction,
                     room_revision: self.room_secret_observations.revision(session_id).ok(),
                 }
                 .with_stored_brief_where_needed(target_run);
@@ -623,17 +939,27 @@ impl super::KernelRuntimeOwnedState {
             .pending_agent_context_handoffs
             .peek_matching(session_id, agent_id, target_run)
         {
-            // A compacted session still needs its records if another model
-            // was selected before this turn. Budget the packet for this run.
-            if handoff.target_model.is_none() {
-                handoff.target_model = Some(target_run.model().to_string());
+            let cleared_after_handoff = self
+                .agent_clear_boundary(session_id, agent_id)?
+                .is_some_and(|clear| {
+                    clear.sequence >= handoff.conversation.history_through_sequence()
+                });
+            if cleared_after_handoff {
+                self.pending_agent_context_handoffs
+                    .clear(session_id, agent_id);
+            } else {
+                // A compacted session still needs its records if another model
+                // was selected before this turn. Budget the packet for this run.
+                if handoff.target_model.is_none() {
+                    handoff.target_model = Some(target_run.model().to_string());
+                }
+                // A substitute is prepared after the failed turn was recorded and
+                // receives that turn's prompt as its request.
+                handoff.target_1m_context_disabled =
+                    crate::provider::claude_1m_context_disabled(target_run);
+                handoff.conversation = handoff.conversation.before_prompt(prompt_id);
+                return Ok(Some(handoff));
             }
-            // A substitute is prepared after the failed turn was recorded and
-            // receives that turn's prompt as its request.
-            handoff.target_1m_context_disabled =
-                crate::provider::claude_1m_context_disabled(target_run);
-            handoff.conversation = handoff.conversation.before_prompt(prompt_id);
-            return Ok(Some(handoff));
         }
         if target_run.workflow_fresh_context_node_run_id().is_some()
             || target_run.turn_substitute().is_some()
@@ -796,6 +1122,7 @@ impl super::KernelRuntimeOwnedState {
                 conversation,
                 derived: true,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: self.room_secret_observations.revision(session_id).ok(),
             }
             .with_stored_brief_where_needed(target_run),
@@ -827,8 +1154,23 @@ impl super::KernelRuntimeOwnedState {
                     && event.prompt_id.as_deref() == Some(task.prompt_id.as_str())
             })
             .and_then(|event| event.content.as_deref())
-            .unwrap_or_default();
-        let mut prior = AgentConversation::from_events(&events).before_prompt(&task.prompt_id);
+            .unwrap_or_default()
+            .to_string();
+        let prior_events = match self.agent_clear_boundary(&task.room_id, &task.agent_id)? {
+            Some(boundary) => events
+                .into_iter()
+                .filter(|event| {
+                    event.sequence > boundary.sequence
+                        && boundary
+                            .prompt_id
+                            .as_deref()
+                            .is_none_or(|clear_id| event.prompt_id.as_deref() != Some(clear_id))
+                })
+                .collect(),
+            None => events,
+        };
+        let mut prior =
+            AgentConversation::from_events(&prior_events).before_prompt(&task.prompt_id);
         prior.brief = self
             .protected_stored_handoff_brief(&task.room_id, &task.agent_id)?
             .map(|stored| stored.brief);
@@ -839,7 +1181,7 @@ impl super::KernelRuntimeOwnedState {
                 .as_str(),
             4_000,
         );
-        let request = builder::truncate_bytes(request, 1_600);
+        let request = builder::truncate_bytes(&request, 1_600);
         protection.scrub(&task.room_id, format!(
             "Continue the work using this brief from the previous agent. Check existing work before repeating it.\n\n{brief}\n\nLatest request (excerpt):\n{request}"
         ))
@@ -888,6 +1230,15 @@ impl super::KernelRuntimeOwnedState {
         else {
             return Ok(None);
         };
+        if self
+            .operational_history_store
+            .load_agent_clear_boundary(session_id, agent_id)?
+            .is_some_and(|clear| stored.covered_through_sequence <= clear.sequence)
+        {
+            self.operational_history_store
+                .delete_agent_handoff_brief(session_id, agent_id)?;
+            return Ok(None);
+        }
         match self
             .room_secret_observations
             .scrub_cached_result(session_id, stored.brief)
@@ -1220,6 +1571,139 @@ mod tests {
             .is_some());
     }
 
+    #[tokio::test]
+    async fn row_3205_post_compaction_handoff_carries_small_recent_tail_not_full_switch_budget() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let filler = "invented-project-notes-".repeat(120);
+        for turn in 1..=20u64 {
+            fixture.user(
+                turn * 2 - 1,
+                &format!("Turn {turn} question about notebook {filler}"),
+            );
+            fixture.output(
+                turn * 2,
+                "source",
+                "claude",
+                Some("native"),
+                &format!("Turn {turn} answer with details {filler}"),
+            );
+        }
+        fixture.user(41, "Latest short question before pause: check pantry.");
+        fixture.output(
+            42,
+            "source",
+            "claude",
+            Some("native"),
+            "Latest short answer: pantry is stocked.",
+        );
+        let mut source = fixture
+            .run("source", "claude", Some("native"))
+            .projected_for_home_agent_with_id(
+                "source".to_string(),
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        source.set_model("claude-sonnet-5-5[1m]");
+        fixture
+            .runtime
+            .owned
+            .prepare_compacted_session_context_handoff(&source)
+            .unwrap();
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &source,
+                "next-turn-after-compact",
+                false,
+            )
+            .unwrap()
+            .expect("compacted native session should carry its compact recent tail");
+        let rendered = handoff.render_hidden(256_000);
+        assert!(
+            rendered.len() <= 6_000,
+            "post-compaction handoff must carry a small ~6 KB recent tail, not {} bytes",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("pantry is stocked"),
+            "post-compaction handoff must preserve the latest turn: {rendered}"
+        );
+        let stored = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&fixture.session_id, Some(&fixture.agent_id))
+            .unwrap();
+        assert!(
+            stored.len() >= 42,
+            "full history must stay intact on disk (found {} events)",
+            stored.len()
+        );
+        assert!(
+            rendered.contains("chariox.history.search"),
+            "omitted earlier turns must point to chariox.history.search: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3205_fresh_session_fallback_after_failed_compaction_keeps_full_budget() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let filler = "coding-context-segment-".repeat(120);
+        for turn in 1..=10u64 {
+            fixture.user(turn * 2 - 1, &format!("Turn {turn} file audit {filler}"));
+            fixture.output(
+                turn * 2,
+                "source",
+                "claude",
+                Some("native-old"),
+                &format!("Turn {turn} recorded result {filler}"),
+            );
+        }
+        let mut source = fixture
+            .run("source", "claude", Some("native-old"))
+            .projected_for_home_agent_with_id(
+                "source".to_string(),
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        source.set_model("claude-sonnet-5-5[1m]");
+        fixture
+            .runtime
+            .owned
+            .prepare_compacted_session_context_handoff(&source)
+            .unwrap();
+        // Simulated failed /compact: next run starts a brand-new native session (no native ID).
+        let mut fresh = fixture
+            .run("fresh-fallback", "claude", None)
+            .projected_for_home_agent_with_id(
+                "fresh-fallback".to_string(),
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        fresh.set_model("claude-sonnet-5-5[1m]");
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &fresh,
+                "next-turn-fresh",
+                false,
+            )
+            .unwrap()
+            .expect("fresh fallback session must receive full kernel handoff");
+        let rendered = handoff.render_hidden(256_000);
+        assert!(
+            rendered.len() > 10_000,
+            "fresh-session fallback without native /compact summary must keep full switch budget, got {} bytes",
+            rendered.len()
+        );
+    }
+
     #[test]
     fn pending_handoff_is_consumed_once() {
         let store = PendingAgentContextHandoffStore::default();
@@ -1237,6 +1721,7 @@ mod tests {
                 conversation: conversation("prior context"),
                 derived: false,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: Some(0),
             },
         );
@@ -1726,6 +2211,654 @@ mod tests {
             .dispatch(&reset, 3)
             .expect("run identity alone cannot prove native continuity")
             .contains("preserve native sessions"));
+    }
+
+    #[tokio::test]
+    async fn row_3349_explicit_clear_starts_clean_and_keeps_full_history_readable() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "invented workshop gate code 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "noted 4791");
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .save_agent_handoff_brief(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &crate::history::AgentHandoffBrief {
+                    brief: "Prior brief mentioning gate code 4791.".into(),
+                    covered_through_sequence: 2,
+                },
+            )
+            .unwrap();
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .record_agent_compaction_boundary(
+                &fixture.session_id,
+                &fixture.agent_id,
+                "claude",
+                "sonnet",
+                "default",
+                Some("session-old"),
+            )
+            .unwrap();
+
+        // Explicit user /clear rotates the native session without deleting history.
+        fixture.user(3, "/clear");
+        fixture.answer_of(
+            4,
+            "prompt-3",
+            "<local-command-stdout>Cleared</local-command-stdout>",
+        );
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+        let cleared = fixture.run("run-native", "claude", Some("session-cleared"));
+        assert!(
+            fixture.dispatch(&cleared, 5).is_none(),
+            "next turn after explicit /clear must start clean without replaying old history"
+        );
+        // Even switching to another provider before any post-clear turn must stay clean.
+        let switched = fixture.run("run-codex", "codex", Some("thread-fresh"));
+        assert!(
+            fixture.dispatch(&switched, 5).is_none(),
+            "provider switch immediately after /clear must not replay pre-clear history"
+        );
+        // Nothing in stored history was deleted; history remains readable to its beginning.
+        let stored = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&fixture.session_id, Some(&fixture.agent_id))
+            .unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|e| e.content.as_deref() == Some("invented workshop gate code 4791")),
+            "pre-clear history must remain readable from the beginning"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_provider_switch_after_clear_replays_only_post_clear_turns() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "pre-clear secret 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "  /clear  ");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "  /clear  ",
+            None,
+        );
+        fixture.user(5, "post-clear fresh topic mango");
+        fixture.output(
+            6,
+            "run-native",
+            "claude",
+            Some("session-cleared"),
+            "fresh reply mango",
+        );
+
+        let switched = fixture.run("run-codex", "codex", Some("thread-new"));
+        let handoff = fixture
+            .dispatch(&switched, 7)
+            .expect("post-clear turns must carry across a later provider switch");
+        assert!(
+            handoff.contains("post-clear fresh topic mango"),
+            "{handoff}"
+        );
+        assert!(handoff.contains("fresh reply mango"), "{handoff}");
+        assert!(
+            !handoff.contains("4791"),
+            "pre-clear history leaked: {handoff}"
+        );
+        assert!(
+            !handoff.contains("/clear"),
+            "clear command leaked: {handoff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_prompt_mentioning_clear_is_not_a_clear_boundary() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "keep this context 8812");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "kept");
+        fixture.user(3, "Please explain what /clear does");
+        fixture.output(4, "run-native", "claude", Some("session-old"), "It resets.");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "Please explain what /clear does",
+            None,
+        );
+
+        let reset = fixture.run("run-native", "claude", Some("session-reset"));
+        let handoff = fixture
+            .dispatch(&reset, 5)
+            .expect("unintended native reset without standalone /clear must still recover");
+        assert!(handoff.contains("keep this context 8812"), "{handoff}");
+    }
+
+    #[tokio::test]
+    async fn row_3349_clear_wipes_remembered_native_sessions_and_unrotated_session() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let claude_resume =
+            crate::provider::ProviderResumeState::from_claude_session_id("claude-pre-clear");
+        let switched_to_codex = claude_resume.after_profile_change(
+            "claude",
+            "default",
+            Some("sonnet"),
+            "codex",
+            "default",
+            Some("gpt-5.5"),
+        );
+        let mut codex_with_remembered = switched_to_codex.clone();
+        let _ = codex_with_remembered.set_provider_session_id("codex", "codex-pre-clear");
+        fixture
+            .runtime
+            .owned
+            .agent_store
+            .write()
+            .set_agent_runtime_profile_with_account_profile(
+                &fixture.agent_id,
+                "codex",
+                Some("gpt-5.5".into()),
+                None,
+                Some("default".into()),
+                codex_with_remembered,
+            )
+            .unwrap();
+        fixture.user(1, "pre-clear alpha 4791");
+        fixture.output(2, "run-codex", "codex", Some("codex-pre-clear"), "done");
+        let mut live_run = fixture
+            .run("run-codex", "codex", Some("codex-pre-clear"))
+            .projected_for_home_agent_with_id(
+                "run-codex",
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        live_run.set_provider_session_id(Some("codex-pre-clear".into()));
+        fixture
+            .runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(live_run);
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            Some("run-codex"),
+        );
+        let cleared_run = fixture
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-codex")
+            .unwrap();
+        assert_eq!(
+            cleared_run.provider_session_id(),
+            None,
+            "unrotated live run provider_session_id must be cleared so settings swaps cannot resurrect it"
+        );
+        assert_eq!(
+            native_session_id(&cleared_run),
+            None,
+            "native_session_id on unrotated live run must be None after /clear"
+        );
+        let agent = fixture
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .unwrap();
+        assert_eq!(
+            agent
+                .provider_resume_state()
+                .remembered_session_id("claude", "default"),
+            None,
+            "remembered pre-clear Claude session must be wiped so switching back cannot resurrect it"
+        );
+        assert_eq!(
+            agent.provider_resume_state().provider_session_id("codex"),
+            None,
+            "unrotated pre-clear native session must be cleared"
+        );
+        let back_to_claude = agent.provider_resume_state().after_profile_change(
+            "codex",
+            "default",
+            Some("gpt-5.5"),
+            "claude",
+            "default",
+            Some("sonnet"),
+        );
+        assert_eq!(back_to_claude.provider_session_id("claude"), None);
+    }
+
+    #[tokio::test]
+    async fn row_3349_fresh_agent_switch_brief_excludes_pre_clear_history() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "pre-clear secret 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+        fixture.user(5, "fresh post-clear task banana");
+        let task = crate::durable_state::agent_lifecycle::AgentTaskExecution {
+            goal: None,
+            task_id: "w1".into(),
+            room_id: fixture.session_id.clone(),
+            owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            agent_id: fixture.agent_id.clone(),
+            prompt_id: "prompt-5".into(),
+            provider_run_id: Some("run-native".into()),
+            revision: 1,
+            blocked_revision: 0,
+            state: crate::durable_state::agent_lifecycle::ExecutionState::Working,
+            reason: String::new(),
+            owner_action: None,
+            question_reply: None,
+            unblock: None,
+            obligations: Vec::new(),
+            wait: None,
+            last_progress_at_ms: 0,
+            correction_used: false,
+            pending_prompt_id: None,
+            for_a_guest: false,
+        };
+        let brief = fixture
+            .runtime
+            .owned
+            .fresh_agent_switch_brief(&task)
+            .unwrap();
+        assert!(
+            !brief.contains("4791"),
+            "fresh_agent_switch_brief leaked pre-clear history: {brief}"
+        );
+        assert!(brief.contains("fresh post-clear task banana"), "{brief}");
+    }
+
+    #[tokio::test]
+    async fn row_3349_recreated_remote_lease_excludes_pre_clear_history() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: "worker-1".into(),
+            worker_machine_id: "machine-1".into(),
+            execution_lease_id: "exec-1".into(),
+            leased_agent_id: "lease-1".into(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: None,
+            worker_worktree_id: None,
+        };
+        fixture.user(1, "pre-clear remote secret 4791");
+        fixture.output(2, "run-remote", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .mark_remote_lease_context_pending(&fixture.session_id, &fixture.agent_id, &binding)
+            .unwrap();
+        let mut agent = fixture
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .unwrap();
+        agent.set_remote_execution(Some(binding));
+        let hidden = fixture
+            .runtime
+            .owned
+            .remote_prompt_hidden_context(&agent, "lease-1", "prompt-5", "", false, true)
+            .unwrap();
+        assert!(
+            !hidden.contains("4791"),
+            "recreated remote lease leaked pre-clear history: {hidden}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_steered_or_failed_clear_does_not_stamp_clear_boundary() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "active conversation fact 9931");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "noted 9931");
+        // A steered /clear written while a turn is running (or a failed /clear that never
+        // completes cleanly) must NOT stamp a clear boundary.
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert(
+            "merge_key".to_string(),
+            serde_json::Value::String(crate::history::steering_prompt_merge_key("steer-clear")),
+        );
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .append_operational_event(
+                crate::history::HistoryEventKind::UserPrompt,
+                Some(crate::history::HistoryEventRole::User),
+                Some("/clear".to_string()),
+                metadata,
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(fixture.session_id.clone()),
+                    agent_id: Some(fixture.agent_id.clone()),
+                    prompt_id: Some("prompt-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // A non-steering /clear that fails before settling also leaves no boundary.
+        fixture.user(4, "/clear");
+        let reset = fixture.run("run-native", "claude", Some("session-reset"));
+        let handoff = fixture
+            .dispatch(&reset, 5)
+            .expect("uncompleted or steered /clear must not wipe prior conversation recovery");
+        assert!(
+            handoff.contains("active conversation fact 9931"),
+            "{handoff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_non_rotating_providers_mark_live_run_stale_and_retire_for_clean_restart() {
+        for (provider, old_session) in [
+            ("codex", "thread-old"),
+            ("opencode", "ses-old"),
+            ("antigravity", "conv-old"),
+        ] {
+            let fixture = DerivedHandoffFixture::new().await;
+            fixture
+                .runtime
+                .owned
+                .agent_store
+                .write()
+                .set_agent_runtime_profile_with_account_profile(
+                    &fixture.agent_id,
+                    provider,
+                    None,
+                    None,
+                    None,
+                    crate::provider::ProviderResumeState::default(),
+                )
+                .unwrap();
+            fixture.user(1, "pre-clear secret 4791");
+            fixture.output(2, "run-live", provider, Some(old_session), "noted 4791");
+            let live_run = fixture
+                .run("run-live", provider, Some(old_session))
+                .projected_for_home_agent(fixture.session_id.clone(), fixture.agent_id.clone());
+            fixture
+                .runtime
+                .owned
+                .provider_store
+                .write()
+                .insert_run_for_test(live_run);
+            assert!(
+                !fixture
+                    .runtime
+                    .owned
+                    .local_run_settings_stale_for_next_turn(&fixture.session_id, &fixture.agent_id)
+                    .unwrap(),
+                "{provider}: live run must not be stale before /clear"
+            );
+
+            fixture.user(3, "/clear");
+            fixture.answer_of(4, "prompt-3", "cleared");
+            fixture.runtime.owned.apply_completed_explicit_clear(
+                &fixture.session_id,
+                &fixture.agent_id,
+                "prompt-3",
+                "/clear",
+                Some("run-live"),
+            );
+
+            let after_clear = fixture
+                .runtime
+                .owned
+                .provider_store
+                .get_run("run-live")
+                .unwrap();
+            assert!(
+                after_clear.settings_stale(),
+                "{provider}: unrotated live run must be marked settings_stale after /clear"
+            );
+            assert_eq!(
+                after_clear.provider_session_id(),
+                None,
+                "{provider}: unrotated provider_session_id must be cleared"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .owned
+                    .local_run_settings_stale_for_next_turn(&fixture.session_id, &fixture.agent_id)
+                    .unwrap(),
+                "{provider}: next turn must treat unrotated post-/clear run as stale"
+            );
+
+            // Turn-end retirement terminates the unrotated run once idle so the next turn launches
+            // a brand-new process/thread/session with zero pre-clear in-process memory.
+            fixture
+                .runtime
+                .retire_stale_local_run_after_turn_end(&fixture.session_id, &fixture.agent_id)
+                .await;
+            let retired = fixture
+                .runtime
+                .owned
+                .provider_store
+                .get_run("run-live")
+                .unwrap();
+            assert_eq!(
+                retired.state(),
+                crate::provider::ProviderRunState::Ended,
+                "{provider}: unrotated run must be retired at turn end after /clear"
+            );
+        }
+
+        // Control: a Claude run that DID natively rotate its session ID during /clear stays warm.
+        let claude = DerivedHandoffFixture::new().await;
+        claude
+            .runtime
+            .owned
+            .agent_store
+            .write()
+            .set_agent_runtime_profile_with_account_profile(
+                &claude.agent_id,
+                "claude",
+                None,
+                None,
+                None,
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        claude.user(1, "pre-clear secret 4791");
+        claude.output(2, "run-claude", "claude", Some("session-old"), "noted");
+        let rotated_run = claude
+            .run("run-claude", "claude", Some("session-new"))
+            .projected_for_home_agent(claude.session_id.clone(), claude.agent_id.clone());
+        claude
+            .runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(rotated_run);
+        claude.user(3, "/clear");
+        claude.answer_of(4, "prompt-3", "cleared");
+        claude.runtime.owned.apply_completed_explicit_clear(
+            &claude.session_id,
+            &claude.agent_id,
+            "prompt-3",
+            "/clear",
+            Some("run-claude"),
+        );
+        let kept = claude
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-claude")
+            .unwrap();
+        assert!(
+            !kept.settings_stale(),
+            "Claude run that rotated its native session on /clear should stay warm"
+        );
+        assert!(
+            !claude
+                .runtime
+                .owned
+                .local_run_settings_stale_for_next_turn(&claude.session_id, &claude.agent_id)
+                .unwrap(),
+            "Claude run that rotated its native session on /clear must not be retired"
+        );
+        assert_eq!(kept.provider_session_id(), Some("session-new"));
+    }
+
+    #[tokio::test]
+    async fn row_3349_switch_back_to_prior_provider_then_clear_still_retires_run() {
+        // Order from review: Codex T1 answers -> Claude S1 answers -> switch back to Codex
+        // (restoring T1) -> /clear as the very first prompt. T1 differs from the LAST answering
+        // session (Claude S1), yet T1 is an old unrotated Codex thread and MUST be retired.
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture
+            .runtime
+            .owned
+            .agent_store
+            .write()
+            .set_agent_runtime_profile_with_account_profile(
+                &fixture.agent_id,
+                "codex",
+                None,
+                None,
+                None,
+                crate::provider::ProviderResumeState::from_codex_thread_id("thread-T1"),
+            )
+            .unwrap();
+        fixture.user(1, "codex secret 8812");
+        fixture.output(2, "run-codex-1", "codex", Some("thread-T1"), "noted 8812");
+        fixture.user(3, "claude turn");
+        fixture.output(4, "run-claude-1", "claude", Some("claude-S1"), "ok");
+
+        // Switch back to Codex: live run restored with thread-T1, then /clear is the first prompt.
+        let restored_codex = fixture
+            .run("run-codex-return", "codex", Some("thread-T1"))
+            .projected_for_home_agent(fixture.session_id.clone(), fixture.agent_id.clone());
+        fixture
+            .runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(restored_codex);
+        fixture.user(5, "/clear");
+        fixture.answer_of(6, "prompt-5", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-5",
+            "/clear",
+            Some("run-codex-return"),
+        );
+
+        let after_clear = fixture
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-codex-return")
+            .unwrap();
+        assert!(
+            after_clear.settings_stale(),
+            "returning to prior Codex thread T1 and running /clear must mark the live run stale"
+        );
+        assert_eq!(
+            after_clear.provider_session_id(),
+            None,
+            "returning to prior Codex thread T1 and running /clear must clear provider_session_id"
+        );
+        fixture
+            .runtime
+            .retire_stale_local_run_after_turn_end(&fixture.session_id, &fixture.agent_id)
+            .await;
+        let retired = fixture
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-codex-return")
+            .unwrap();
+        assert_eq!(
+            retired.state(),
+            crate::provider::ProviderRunState::Ended,
+            "restored Codex thread T1 must retire at turn end so the next turn starts a new thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_clear_boundary_read_error_never_leaks_pre_clear_history() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "pre-clear secret 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+
+        // Simulate a storage read failure on the clear-boundary table.
+        let db_path = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .path()
+            .to_path_buf();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE history_agent_clear_boundaries;")
+            .unwrap();
+        drop(conn);
+
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .agent_clear_boundary(&fixture.session_id, &fixture.agent_id)
+                .is_err(),
+            "clear boundary read error must propagate instead of falling back to None"
+        );
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .agent_conversation(&fixture.session_id, &fixture.agent_id, Some("prompt-5"))
+                .is_none(),
+            "clear boundary read error must not leak pre-clear conversation history"
+        );
     }
 
     #[tokio::test]
@@ -2476,6 +3609,7 @@ mod tests {
             conversation: AgentConversation::default(),
             derived: true,
             compaction_revision: None,
+            same_session_compaction: false,
             room_revision: Some(0),
         };
         let codex = test_run_in_session("run", "agent", "codex", "gpt-5.5", None);
@@ -2653,6 +3787,7 @@ mod tests {
                 conversation: conversation("workflow context"),
                 derived: false,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: Some(0),
             },
         );
@@ -2681,6 +3816,7 @@ mod tests {
             conversation: conversation("prior context"),
             derived: false,
             compaction_revision: None,
+            same_session_compaction: false,
             room_revision: Some(0),
         };
         let hidden = handoff.render_hidden(MAX_HANDOFF_BYTES);
@@ -2711,6 +3847,7 @@ mod tests {
                 conversation: conversation("prior context"),
                 derived: false,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: Some(0),
             },
         );

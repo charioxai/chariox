@@ -30,7 +30,9 @@ export const phoneAssistantStyles = `
 .terminal-os .phone-assistant-menu strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
 .terminal-os .phone-assistant-menu button:is(:hover,:focus-visible,[aria-checked="true"]) { background: var(--accent-soft); }
 .terminal-os .room-agent-primary.assistant-name { grid-template-columns: auto minmax(0, 1fr); }
-.terminal-os .assistant-name > strong { grid-column: 2; }
+.terminal-os .assistant-name > .assistant-identity { grid-column: 2; display: flex; align-items: baseline; min-width: 0; overflow: hidden; }
+.terminal-os .assistant-name > .assistant-identity > strong { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+.terminal-os .assistant-name > .assistant-identity > .assistant-room { flex: 0 10000 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-weight: 400; }
 .terminal-os .phone-assistant-menu .assistant-name { grid-template-columns: calc(var(--density-pad-block) * 5) minmax(0, 1fr); row-gap: 0; }
 .terminal-os .phone-assistant-menu .room-agent-state { display: flex; width: auto; justify-content: center; }
 .terminal-os [data-pane-size="mini"] :is(.ap-jump-up, .ap-clock, .ap-wait-reason, .ap-wait-row) { display: none; }

@@ -1142,6 +1142,258 @@ fn a_long_utility_does_not_lock_other_provider_runs() {
 }
 
 #[test]
+fn row_3205_metadata_utility_does_not_block_live_prompt_submit_on_same_run() {
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!(
+        "chariox-utility-same-run-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let utility_marker = root.join("utility-started");
+    let live_marker = root.join("live-received");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let script = format!(
+        "while IFS= read -r line; do \
+         uuid=$(printf '%s' \"$line\" | sed -n 's/.*\"uuid\":\"\\([^\"]*\\)\".*/\\1/p'); \
+         case \"$line\" in \
+           *'fold-brief'*) touch '{}'; sleep 3;; \
+           *'live-question'*) touch '{}';; \
+         esac; \
+         printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}'; \
+         printf '{{\"type\":\"result\",\"subtype\":\"success\",\"user_message_uuids\":[\"%s\"]}}\\n' \"$uuid\"; \
+         done",
+        utility_marker.display(),
+        live_marker.display(),
+    );
+    let mut run = RuntimeProviderRun::new(
+        "same-run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "fixture".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec!["-c".into(), script],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    run.set_execution_config(
+        crate::provider::AgentExecutionMode::Plan,
+        crate::provider::AgentPermissionLevel::Required,
+    );
+    run.mark_running();
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+    store.initialize_runtime(&run).unwrap();
+    let worker_store = store.clone();
+    let utility_run = run.clone();
+    let worker = std::thread::spawn(move || {
+        worker_store.run_structured_utility_prompt(
+            &utility_run,
+            "fold-brief",
+            "",
+            Duration::from_secs(6),
+            crate::provider::ProviderUtilityExecutionPolicy::MetadataOnlyDiscovery,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !utility_marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        utility_marker.exists(),
+        "metadata utility should have started before live prompt submit"
+    );
+    let submitted_at = Instant::now();
+    let receipt = store
+        .enqueue_structured_prompt_submit(
+            "s".into(),
+            "same-run".into(),
+            "a".into(),
+            "p-live".into(),
+            "p-live",
+            &run,
+            "live-question",
+            "",
+            &[],
+            crate::prompt_assembly::PromptAssemblyMode::NormalProviderTurn,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    let received = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(Duration::from_millis(800), receipt).await });
+    let live_elapsed = submitted_at.elapsed();
+    let utility_result = worker.join().unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(utility_result.unwrap(), "ok");
+    assert!(
+        matches!(
+            received,
+            Ok(Ok(crate::provider::ProviderPromptSubmitReceipt::Accepted))
+        ),
+        "live prompt submit must not queue behind a 3s MetadataOnlyDiscovery utility (elapsed {live_elapsed:?}): {received:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn row_3205_antigravity_metadata_utility_startup_does_not_block_live_prompt_submit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let root = std::env::temp_dir().join(format!(
+        "chariox-agy-utility-init-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let live_inited = root.join("live-inited");
+    let utility_init_started = root.join("utility-init-started");
+    let release = root.join("release");
+    let script = root.join("mock-agy.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+live_inited = {live_inited:?}
+utility_init_started = {utility_init_started:?}
+release = {release:?}
+session_id = "ag-mock-session-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        if os.path.exists(live_inited):
+            open(utility_init_started, "w").close()
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(release) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        else:
+            open(live_inited, "w").close()
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": [{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}]}}, {{"id": "mode", "category": "mode", "type": "select", "currentValue": "plan", "options": [{{"value": "plan", "name": "Plan"}}]}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": [{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}]}}, {{"id": "mode", "category": "mode", "type": "select", "currentValue": "plan", "options": [{{"value": "plan", "name": "Plan"}}]}}]}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "brief-ok"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            live_inited = live_inited.display().to_string(),
+            utility_init_started = utility_init_started.display().to_string(),
+            release = release.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let request = LaunchProviderRequest::new(
+        "s",
+        "antigravity",
+        "antigravity",
+        "default",
+        "gemini-4-neon",
+    );
+    let mut run = RuntimeProviderRun::new(
+        "agy-same-run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "fixture".into(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: vec![],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: Some(root.clone()),
+            structured_endpoint: None,
+        },
+    );
+    run.set_execution_config(
+        crate::provider::AgentExecutionMode::Plan,
+        crate::provider::AgentPermissionLevel::Required,
+    );
+    run.mark_running();
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+    store.initialize_runtime(&run).unwrap();
+    let worker_store = store.clone();
+    let mut utility_run = run.clone();
+    utility_run.set_metadata_only_discovery(root.clone());
+    let worker = std::thread::spawn(move || {
+        worker_store.run_structured_utility_prompt(
+            &utility_run,
+            "fold-brief",
+            "",
+            Duration::from_secs(8),
+            crate::provider::ProviderUtilityExecutionPolicy::MetadataOnlyDiscovery,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !utility_init_started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        utility_init_started.exists(),
+        "antigravity metadata utility should be held inside ACP initialize"
+    );
+    let submitted_at = Instant::now();
+    let receipt = store
+        .enqueue_structured_prompt_submit(
+            "s".into(),
+            "agy-same-run".into(),
+            "a".into(),
+            "p-live".into(),
+            "p-live",
+            &run,
+            "live-question",
+            "",
+            &[],
+            crate::prompt_assembly::PromptAssemblyMode::NormalProviderTurn,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    let received = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(Duration::from_millis(1_000), receipt).await });
+    let live_elapsed = submitted_at.elapsed();
+    std::fs::write(&release, b"").unwrap();
+    let utility_result = worker.join().unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(utility_result.unwrap(), "brief-ok");
+    assert!(
+        matches!(
+            received,
+            Ok(Ok(crate::provider::ProviderPromptSubmitReceipt::Accepted))
+        ),
+        "live Antigravity submit must not fail or queue while metadata utility is inside initialize (elapsed {live_elapsed:?}): {received:?}"
+    );
+}
+
+#[test]
 fn l9_claude_publish_verdict_follows_a_progress_message_without_a_newline() {
     use std::time::Duration;
     let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");

@@ -36,8 +36,22 @@ impl super::super::KernelRuntimeOwnedState {
             // no events and reads again): only the session facts can have changed.
             self.add_session_facts(session_id, agent_id, prompt_id, &mut handoff.conversation);
         } else if handoff.derived {
-            handoff.conversation = match handoff.conversation.history_after_sequence() {
-                Some(after_sequence) => load_agent_conversation_after_sequence(
+            let clear = self
+                .operational_history_store
+                .load_agent_clear_boundary(session_id, agent_id)?;
+            handoff.conversation = match (handoff.conversation.history_after_sequence(), clear) {
+                (Some(after_sequence), Some(clear)) if clear.sequence >= after_sequence => {
+                    load_agent_conversation_after_clear(
+                        &self.operational_history_store,
+                        session_id,
+                        agent_id,
+                        clear.sequence,
+                        clear.prompt_id.as_deref(),
+                        Some(prompt_id),
+                        protection,
+                    )?
+                }
+                (Some(after_sequence), _) => load_agent_conversation_after_sequence(
                     &self.operational_history_store,
                     session_id,
                     agent_id,
@@ -45,7 +59,31 @@ impl super::super::KernelRuntimeOwnedState {
                     Some(prompt_id),
                     protection,
                 )?,
-                None => load_agent_conversation(
+                (None, Some(clear)) => load_agent_conversation_after_clear_with_source_limit(
+                    &self.operational_history_store,
+                    session_id,
+                    agent_id,
+                    clear.sequence,
+                    clear.prompt_id.as_deref(),
+                    Some(prompt_id),
+                    protection,
+                    if handoff.same_session_compaction {
+                        builder::POST_COMPACTION_SOURCE_BYTES
+                    } else {
+                        builder::MAX_HANDOFF_SOURCE_BYTES
+                    },
+                )?,
+                (None, None) if handoff.same_session_compaction => {
+                    load_agent_conversation_with_source_limit(
+                        &self.operational_history_store,
+                        session_id,
+                        agent_id,
+                        Some(prompt_id),
+                        protection,
+                        builder::POST_COMPACTION_SOURCE_BYTES,
+                    )?
+                }
+                (None, None) => load_agent_conversation(
                     &self.operational_history_store,
                     session_id,
                     agent_id,

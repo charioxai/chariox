@@ -16,6 +16,7 @@ mod catalog_cache;
 mod command_shell;
 mod launch_args;
 mod mcp_config;
+pub mod native_hook;
 mod native_tui;
 mod project_trust;
 mod state_file;
@@ -38,16 +39,26 @@ pub use launch_args::{claude_args_with_execution_config, normalized_claude_model
 pub(crate) use mcp_config::CLAUDE_MCP_CONFIG_PLACEHOLDER;
 pub use mcp_config::CLAUDE_RUNTIME_MCP_SERVER;
 pub use mcp_config::{materialize_runtime_claude_mcp_config, ClaudeMcpConfigFile};
+#[cfg(any(test, feature = "test-support"))]
+pub use native_hook::run_claude_native_hook_for_test_subprocess;
+pub use native_hook::{
+    permission_hook_wait_duration, run_claude_native_hook_from_process, CLAUDE_NATIVE_HOOK_ARG,
+    CLAUDE_NATIVE_HOOK_BINARY_NAME,
+};
 use native_tui::claude_native_tui_args;
-pub(super) use native_tui::prepare_claude_native_tui_files;
+#[cfg(any(test, feature = "test-support"))]
+pub use native_tui::prepare_claude_native_tui_files_with_hook_binary;
 pub use native_tui::{
-    claude_native_hidden_context_room, claude_native_permission_interaction_id,
-    ensure_claude_native_hidden_context_fits, fit_claude_native_hidden_context,
-    is_claude_native_permission, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
+    claude_hook_binary_bind_paths, claude_native_hidden_context_room,
+    claude_native_permission_interaction_id, ensure_claude_native_hidden_context_fits,
+    fit_claude_native_hidden_context, is_claude_native_permission,
+    refresh_claude_hook_binary_on_adopt, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES,
+    CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
     CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS, CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS,
     CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES, CLAUDE_PANE_STATUS_FILE_ENV,
     CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
 };
+pub(super) use native_tui::{preferred_claude_hook_target, prepare_claude_native_tui_files};
 pub use project_trust::trusted_workspace_notice;
 use project_trust::{ClaudeStateUpdate, StateChange};
 pub use usage_capture::hook_node;

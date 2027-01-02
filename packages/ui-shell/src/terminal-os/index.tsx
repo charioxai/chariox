@@ -41,7 +41,10 @@ import { CarryProvider, useCarryAgent, type CarryControls } from "./carry-state.
 import { CarryLayer } from "./carry-layer.js"
 import { PanePlaceContext } from "./pane-place-context.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
-import { PromptBar, type EnsureDefaultAssistantInput } from "./prompt-bar.js"
+import { PromptBar, type EnsureDefaultAssistantInput, type PhonePromptTarget } from "./prompt-bar.js"
+import type { FloatingMode } from "./phone-floating-window.js"
+import type { PhoneFloatingRoomAgent } from "./phone-assistant-host.js"
+import type { LockScreenTalkTarget } from "./lock-screen.js"
 import { desktopPromptVisibilityKey, FLOATING_PROMPT_HIDE_WAIT_MS, getFloatingPromptChunkSnapshot, loadFloatingPromptRuntime, useDesktopPromptHidden, useFloatingPromptChunk, waitForFloatingPromptReady } from "./floating-prompt-pref.js"
 import { openProjectWindow } from "./project-window-state.js"
 import type { EnvironmentPopoutsState } from "./environment-popouts-bridge.js"
@@ -1019,9 +1022,49 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }, [shown, initialLayoutReady, needsPhoneLayout, phoneBarState, phonePromptState, host, onPrepared])
   const windowClose = useWindowClose(shown, change ? popouts.close : null)
   const floating = compact && !popouts.child
-  const [phoneAssistant, setPhoneAssistant] = useState<{ key: string; sequence: number; parkSequence: number; focused: boolean } | null>(null)
+  const [phoneAssistant, setPhoneAssistant] = useState<{ key: string; roomAgent?: PhoneFloatingRoomAgent | undefined; sequence: number; parkSequence: number; initialMode?: FloatingMode | undefined; focused: boolean } | null>(null)
+  const [phoneFloatingMode, setPhoneFloatingMode] = useState<FloatingMode>("mini")
+  const [resolvedTalkTarget, setResolvedTalkTarget] = useState<PhonePromptTarget | null>(null)
+  const resolvedTalkTargetRef = useRef<PhonePromptTarget | null>(null)
+  resolvedTalkTargetRef.current = resolvedTalkTarget
   const parkPhoneAssistant = useCallback(() => {
-    setPhoneAssistant(current => current ? { ...current, parkSequence: current.parkSequence + 1 } : current)
+    setPhoneAssistant(current => current ? { ...current, parkSequence: current.parkSequence + 1 } : null)
+  }, [])
+  const parkPhoneAssistantForSurface = useCallback(() => {
+    setPhoneAssistant(current => {
+      const target = resolvedTalkTargetRef.current
+      if (!target) return current ? { ...current, parkSequence: current.parkSequence + 1 } : null
+      if (target.kind === "assistant" && target.key) {
+        if (current && current.key === target.key && !current.roomAgent) {
+          return { ...current, parkSequence: current.parkSequence + 1 }
+        }
+        return { key: target.key, sequence: current?.sequence ?? 0, parkSequence: (current?.parkSequence ?? 0) + 1, initialMode: "right", focused: false }
+      }
+      if (target.kind === "roomAgent") {
+        const key = `room:${target.agent.kernelId}:${target.agent.sessionId}:${target.agent.agentId}`
+        if (current && current.key === key && current.roomAgent) {
+          return { ...current, parkSequence: current.parkSequence + 1 }
+        }
+        return {
+          key,
+          roomAgent: {
+            key,
+            kernelId: target.agent.kernelId,
+            sessionId: target.agent.sessionId,
+            agentId: target.agent.agentId,
+            name: target.name,
+            roomName: target.roomName ?? "",
+            machine: target.machineName ?? "",
+            status: target.status,
+          },
+          sequence: current?.sequence ?? 0,
+          parkSequence: (current?.parkSequence ?? 0) + 1,
+          initialMode: "right",
+          focused: false,
+        }
+      }
+      return current ? { ...current, parkSequence: current.parkSequence + 1 } : null
+    })
   }, [])
   const rebindRef = useRef<((action: Parameters<typeof useShortcuts>[0]["handlers"] extends never ? never : import("@chariox/terminal-os-model").ShortcutAction, binding: string) => Rebind) | null>(null)
   const carryRef = useRef<CarryControls | null>(null)
@@ -1089,7 +1132,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     desktopApps: machineApps,
   } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, effectiveDesktopPromptHidden, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
   const uiSurface = <UiSurface presentNotices host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} principal={session.status === "ready" ? session.principal : null} componentUpdates={componentUpdates} presence={uiPresence} panelShows={panelShows}
-    onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
+    onSurfaceOpened={floating ? parkPhoneAssistantForSurface : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,
       installedApps: machineApps, openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
@@ -1409,11 +1452,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const defaultAssistantTargetKernel = (selectedMachine.kernel?.id ?? kernelChoicesOutline[0]?.id)
   const canEnsureDefaultAssistant = Boolean(providedAssistants)
     || Boolean(defaultAssistantTargetKernel && kernelEntryMaySupportAssistants(kernels.byId[defaultAssistantTargetKernel]))
-  const phoneRow = phoneAssistant && assistantRows.find(row => assistantKey(row) === phoneAssistant.key)
+  const phoneRow = phoneAssistant && !phoneAssistant.roomAgent ? assistantRows.find(row => assistantKey(row) === phoneAssistant.key) : null
   // A selected key can arrive before its machine lists the assistant.
   const assistantFocus = useMemo((): { readonly key: string; readonly row: PersonAssistantRow | null } | null => {
     const focus = (key: string | null) => key ? { key, row: assistantRows.find(row => assistantKey(row) === key) ?? null } : null
-    if (floating && phoneAssistant?.focused) return focus(phoneAssistant.key)
+    if (floating && phoneAssistant?.focused && !phoneAssistant.roomAgent) return focus(phoneAssistant.key)
     // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the person's own default;
     // it records that choice (assistants-window.tsx) at once, and never steals another person's assistant when none is marked default.
     const defaultRow = defaultAssistantOf(assistantRows)
@@ -1797,9 +1840,138 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }), [popouts.changeWindows, focusOverlay])
   const onSelectPhoneAssistant = useCallback((key: string) => {
     shellPerson.current.picks += 1
-    setPhoneAssistant(current => current && { ...current, key, focused: true })
+    setPhoneAssistant(current => current && { ...current, key, roomAgent: undefined, focused: true })
   }, [])
   const onClosePhoneAssistant = useCallback(() => setPhoneAssistant(null), [])
+  const onOpenPhoneTarget = useCallback((target: PhonePromptTarget) => {
+    if (!floating) return
+    setOverlay(null)
+    if (agentsPanel.open) agentsPanel.setOpen(false)
+    if (target.kind === "assistant" && target.key) {
+      setPhoneAssistant(current => ({ key: target.key!, sequence: (current?.sequence ?? 0) + 1, parkSequence: current?.parkSequence ?? 0, focused: false }))
+      return
+    }
+    const key = `room:${target.agent.kernelId}:${target.agent.sessionId}:${target.agent.agentId}`
+    setPhoneAssistant(current => ({
+      key,
+      roomAgent: {
+        key,
+        kernelId: target.agent.kernelId,
+        sessionId: target.agent.sessionId,
+        agentId: target.agent.agentId,
+        name: target.name,
+        roomName: target.roomName ?? "",
+        machine: target.machineName ?? "",
+        status: target.status,
+      },
+      sequence: (current?.sequence ?? 0) + 1,
+      parkSequence: current?.parkSequence ?? 0,
+      focused: false,
+    }))
+  }, [floating, agentsPanel])
+  const phoneTargetVisible = useMemo(() => {
+    if (!floating || !resolvedTalkTarget) return false
+    if (phoneAssistant && (phoneFloatingMode === "mini" || phoneFloatingMode === "full")) {
+      if (phoneAssistant.roomAgent && resolvedTalkTarget.kind === "roomAgent") {
+        if (
+          phoneAssistant.roomAgent.kernelId === resolvedTalkTarget.agent.kernelId
+          && phoneAssistant.roomAgent.sessionId === resolvedTalkTarget.agent.sessionId
+          && phoneAssistant.roomAgent.agentId === resolvedTalkTarget.agent.agentId
+        ) return true
+      } else if (!phoneAssistant.roomAgent && resolvedTalkTarget.kind === "assistant" && phoneAssistant.key === resolvedTalkTarget.key) {
+        return true
+      }
+    }
+    if (!phoneFrame || overlay !== null) return false
+    const activeTab = activeTabForFrame(phoneFrame)
+    if (resolvedTalkTarget.kind === "roomAgent") {
+      return activeTab.kind === "room"
+        && activeTab.roomId === resolvedTalkTarget.agent.sessionId
+        && (activeTab.kernel ?? null) === resolvedTalkTarget.agent.kernelId
+        && (!activeTab.agentId || activeTab.agentId === resolvedTalkTarget.agent.agentId)
+    }
+    if (resolvedTalkTarget.kind === "assistant" && featureId(activeTab) === "assistants") {
+      const defaultRow = defaultAssistantOf(assistantRows)
+      const shownKey = selectedAssistantKey(activeTab) ?? (defaultRow ? assistantKey(defaultRow) : null)
+      return shownKey === resolvedTalkTarget.key
+    }
+    return false
+  }, [floating, resolvedTalkTarget, phoneAssistant, phoneFloatingMode, phoneFrame, overlay, assistantRows])
+  const livePhoneRoomAgent = useMemo<PhoneFloatingRoomAgent | null>(() => {
+    const saved = phoneAssistant?.roomAgent
+    if (!saved) return null
+    const kernelRooms = rooms[saved.kernelId]
+    if (kernelRooms?.phase.state === "ready") {
+      const liveRoom = kernelRooms.rooms.find(r => r.id === saved.sessionId)
+      if (!liveRoom) return null
+      const kernelAgents = agents[saved.kernelId]?.[saved.sessionId]
+      if (kernelAgents) {
+        const liveAgent = kernelAgents.find(a => a.id === saved.agentId)
+        if (!liveAgent) return null
+        return {
+          ...saved,
+          name: liveAgent.name || saved.name,
+          roomName: liveRoom.title || saved.roomName,
+          status: liveAgent.status,
+        }
+      }
+      return { ...saved, roomName: liveRoom.title || saved.roomName }
+    }
+    return saved
+  }, [phoneAssistant?.roomAgent, rooms, agents])
+  useEffect(() => {
+    if (phoneAssistant?.roomAgent && !livePhoneRoomAgent) setPhoneAssistant(null)
+  }, [phoneAssistant?.roomAgent, livePhoneRoomAgent])
+  const lockScreenTalkTarget = useMemo<LockScreenTalkTarget | null>(() => {
+    const talkTo = enforcedLock?.state.talk_to
+    const phoneId = enforcedLock?.kernel.id ?? localKernelId ?? null
+    if (talkTo) {
+      const targetKernelId = (talkTo.kernel_id as KernelId | undefined) ?? phoneId
+      const remoteMachine = targetKernelId && phoneId && targetKernelId !== phoneId
+        ? (outline.find(k => k.id === targetKernelId)?.name ?? null)
+        : null
+      const matchedAsst = assistantRows.find(row =>
+        row.kernel_id === targetKernelId && row.session_id === talkTo.session_id && row.agent_id === talkTo.agent_id)
+      if (matchedAsst) {
+        return { name: matchedAsst.name || talkTo.name || "Assistant", roomName: null, machineName: remoteMachine }
+      }
+      const roomList = targetKernelId ? rooms[targetKernelId]?.rooms : undefined
+      const matchedRoom = roomList?.find(r => r.id === talkTo.session_id)
+      const agentList = targetKernelId ? agents[targetKernelId]?.[talkTo.session_id] : undefined
+      const matchedAgent = agentList?.find(a => a.id === talkTo.agent_id)
+      const resolvedName = talkTo.name || matchedAgent?.name || matchedRoom?.title || ""
+      if (resolvedName) {
+        return { name: resolvedName, roomName: matchedRoom?.title || talkTo.room_title || null, machineName: remoteMachine }
+      }
+      if (resolvedTalkTarget
+        && resolvedTalkTarget.agent.kernelId === targetKernelId
+        && resolvedTalkTarget.agent.sessionId === talkTo.session_id
+        && resolvedTalkTarget.agent.agentId === talkTo.agent_id) {
+        return {
+          name: resolvedTalkTarget.name,
+          roomName: resolvedTalkTarget.roomName,
+          machineName: resolvedTalkTarget.machineName,
+        }
+      }
+      // talk_to explicitly targets an agent; never fall back to defaultAssistantOf while its name is still loading.
+      return null
+    }
+    if (resolvedTalkTarget) {
+      return {
+        name: resolvedTalkTarget.name,
+        roomName: resolvedTalkTarget.roomName,
+        machineName: resolvedTalkTarget.machineName,
+      }
+    }
+    const fallbackAsst = defaultAssistantOf(assistantRows)
+    if (fallbackAsst) {
+      const remoteMachine = phoneId && fallbackAsst.kernel_id !== phoneId
+        ? (outline.find(k => k.id === fallbackAsst.kernel_id)?.name ?? null)
+        : null
+      return { name: fallbackAsst.name || "Assistant", roomName: null, machineName: remoteMachine }
+    }
+    return null
+  }, [resolvedTalkTarget, enforcedLock, localKernelId, outline, assistantRows, rooms, agents])
   const machineNameOf = useCallback((id: string) => assistantMachines.find(kernel => kernel.id === id)?.name, [assistantMachines])
   const hasPhoneOverlay = compact && overlay !== null
   const prevCompact = useRef(compact)
@@ -1875,13 +2047,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       }
     }} onClickCapture={personActed} onKeyDownCapture={personActed} onInputCapture={personActed} data-phone-window={phoneFrame ? "true" : undefined} data-phone-resized={phoneResized ? "true" : undefined} data-local-restarted={localRestarted ? "true" : undefined} data-shell-locked={screenLocked ? "true" : undefined} inert={screenLocked && !compact || undefined} aria-hidden={screenLocked || undefined} className={`shell variant-a${popouts.child ? " browser-popout-shell" : ""}${!compact && topBarAutoHide ? " topbar-auto-hide" : ""}${topBarMenuCount > 0 ? " top-bar-menu-open" : ""}${!compact && headersHidden ? " headers-hidden" : ""}${effectiveDesktopPromptHidden ? " prompt-hidden" : ""}${dock.preferences.hidden ? " dock-hidden" : ""}${agentsPanel.beside ? " agents-panel-beside" : ""}`}>
       {session.status === "ready" && (!popouts.child || shown) ? <button type="button" className="skip-to-prompt" data-action="skip-to-prompt" onClick={focusPrompt}>Skip to prompt</button> : null}
-      {floating && !enforcedLock && session.status === "ready" && phoneAssistant && phoneRow &&
+      {floating && !enforcedLock && session.status === "ready" && phoneAssistant && (phoneRow || livePhoneRoomAgent) &&
         <PhoneAssistantHostSlot rows={assistantRows} navigator={navigator} storage={storage}
-          selectedId={phoneAssistant.key} openSequence={phoneAssistant.sequence} parkSequence={phoneAssistant.parkSequence} focused={phoneAssistant.focused}
+          selectedId={phoneAssistant.key} roomAgent={livePhoneRoomAgent} openSequence={phoneAssistant.sequence} parkSequence={phoneAssistant.parkSequence} initialMode={phoneAssistant.initialMode} focused={phoneAssistant.focused}
           roomBrowser={roomBrowser}
           onOpenBrowserTab={openAssistantBrowserTab}
           onSelect={onSelectPhoneAssistant}
-          onClose={onClosePhoneAssistant} />}
+          onClose={onClosePhoneAssistant}
+          onModeChange={setPhoneFloatingMode} />}
       {ownerViewTab && <Suspense fallback={null}><LazyOwnerViewIndicator tabIdentity={ownerViewTab} navigator={navigator} kernelIds={kernelChoicesOutline.filter(kernel => kernel.availability.listed).map(kernel => kernel.id).join("\n")} principal={session.status === "ready" ? session.principal : null} host={host} /></Suspense>}
       {compact && !popouts.child ? <PhoneBarSlot key={desk?.id} desk={desk} frame={phoneFrame} name={shown && desk ? deskName(shown, desk) : "Desk"} totals={totals}
         cameraIndicator={phoneCameraIndicator}
@@ -1921,7 +2094,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
       {needsPopoutsBridge ? <Suspense fallback={null}><LazyWindowPopoutsBridge session={session} href={href} content={environment.content} initialPopups={initialPopups} onState={handlePopoutsState} /></Suspense> : null}
       {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} desktopCovered={overlay !== null || Boolean(phoneAssistant?.focused) || uninstallTarget !== null || windowClose.confirmation !== null} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onClearDefaultAssistant={clearDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} hasCharioxUpdateForKernel={componentUpdates.hasCharioxUpdateForKernel} onOpenAppSettings={openAppSettings} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
-      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={exposed ? null : assistantFocus} exposed={exposed} lockKernel={lockKernel} shellPerson={shellPerson}
+      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={exposed ? null : assistantFocus} exposed={exposed} lockKernel={lockKernel} localKernelId={localKernelId} shellPerson={shellPerson}
         desktopPromptHidden={effectiveDesktopPromptHidden}
         desktopPromptHidePending={desktopPromptHidePending}
         desktopPromptWantsHidden={desktopPromptWantsHidden}
@@ -1937,6 +2110,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         onAssistantPromptSubmitted={onPromptAssistantSubmitted} registerCancelMachine={registerCancelMachine} openAccounts={onPromptOpenAccounts} openMachines={onPromptOpenMachines} openDictationSettings={onPromptOpenDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} voiceAudioDriver={voiceAudioDriver} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} getFiles={getFilesRegistry} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
         unlockedTalk={activeUnlockedTalk}
         unlockedTalkSurfaceKey={activeUnlockedTalk?.talk.state === "nothing_heard" ? unlockedTalkSurface : undefined}
+        onPhone={Boolean(kiosk)}
+        phoneTargetVisible={phoneTargetVisible}
+        onOpenPhoneTarget={floating ? onOpenPhoneTarget : undefined}
+        onResolvedTargetChange={setResolvedTalkTarget}
         creation={promptCreation} openRoom={onPromptOpenRoom} /> : null}
       {session.status !== "ready" && activeUnlockedTalk && isUnlockedTalkRunning(activeUnlockedTalk.talk.state) ? <UnlockedTalkGlassMark /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys rebindRef={rebindRef} onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} overlayQuery={overlayQuery} setOverlay={next => { if (next === null) setOverlayQuery(undefined); setOverlay(next) }} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
@@ -1984,6 +2161,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         kernelId={enforcedLock.kernel.id}
         machineName={enforcedLock.kernel.name}
         initialState={enforcedLock.state}
+        talkTarget={lockScreenTalkTarget}
         notificationTargets={{
           openMessages,
           openPhone: kernelId => openPhone(kernelId, "recents"),

@@ -1816,3 +1816,60 @@ print(json.dumps({'type':'result','subtype':'success','result':''}), flush=True)
         "history must retain the complete plan"
     );
 }
+
+#[test]
+fn provider_tool_flushes_pre_tool_sentence_through_voice_replies() {
+    use crate::device_shared::voice_replies::{ReplySignal, SentenceSplitter};
+
+    let (app, _worktree, session_id, attachment_id, provider_run_id) =
+        structured_provider_test_app_for("claude", "claude");
+    let agent_id = app
+        .providers()
+        .get_run(&provider_run_id)
+        .unwrap()
+        .agent_instance_id()
+        .unwrap()
+        .to_string();
+    let mut rx = app.voice_replies().listen(&session_id, &agent_id);
+    let fanout = ProviderOutputFanout::new(&app);
+
+    fanout.fan_out(
+        &session_id,
+        &provider_run_id,
+        TerminalOutputKind::ProviderOutput,
+        Some("msg-1".to_string()),
+        vec![attachment_id.clone()],
+        b"I'm looking at your Friday.",
+    );
+    let mut splitter = SentenceSplitter::starting_early();
+    let chunk = rx.try_recv().expect("text chunk must reach voice replies");
+    assert_eq!(chunk.signal, ReplySignal::Chunk);
+    assert!(
+        splitter.pieces(&chunk).is_empty(),
+        "without a space or boundary, sentence stays buffered while streaming"
+    );
+
+    fanout.fan_out(
+        &session_id,
+        &provider_run_id,
+        TerminalOutputKind::ProviderTool,
+        Some("tool-1".to_string()),
+        vec![attachment_id],
+        br#"{"id":"tool-1","tool":"read","status":"running"}"#,
+    );
+    let boundary = rx
+        .try_recv()
+        .expect("tool start must publish a block boundary on voice replies");
+    assert_eq!(boundary.signal, ReplySignal::BlockBoundary);
+    assert!(
+        boundary.text.is_empty() && boundary.merge_key.is_none(),
+        "tool metadata and command payload must never enter voice replies"
+    );
+    let flushed: Vec<String> = splitter
+        .pieces(&boundary)
+        .into_iter()
+        .map(|p| p.text)
+        .collect();
+    assert_eq!(flushed, vec!["I'm looking at your Friday."]);
+    assert!(splitter.last_pieces().is_empty());
+}

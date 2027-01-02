@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Let Claude's one-hour cache expire before spending a turn on shortening.
+//! Shorten long idle Assistant/phone conversations at 55 minutes while
+//! Claude's one-hour prompt cache is still warm, avoiding cold-cache cost.
 //! The regular process sweep also sees parked sessions, which resume on submit.
 use super::{
     KernelRuntimeState, ProviderRunState, ProviderUtilityExecutionPolicy, RuntimeProviderRun,
@@ -9,7 +10,7 @@ use super::{
 };
 use crate::provider::ProviderUtilityAdmission;
 
-const CACHE_MS: u64 = 3_600_000;
+const CACHE_MS: u64 = 3_300_000;
 const LONG_CONTEXT: u64 = 100_000;
 
 impl KernelRuntimeState {
@@ -78,11 +79,90 @@ impl KernelRuntimeState {
             )
             .await;
         match result {
-            Ok(_) => tracing::info!(run = run.id(), "compacted idle Claude session"),
+            Ok(_) => {
+                tracing::info!(run = run.id(), "compacted idle Claude session");
+                if self.can_compact_at_rest(&run) {
+                    self.prepare_post_compaction_in_pause(&run).await;
+                }
+            }
             Err(error) => {
                 tracing::warn!(run = run.id(), %error, "idle Claude compaction stopped")
             }
         }
+    }
+
+    async fn prepare_post_compaction_in_pause(&self, run: &RuntimeProviderRun) {
+        let Some(agent_id) = run.agent_instance_id() else {
+            return;
+        };
+        if !self.can_compact_at_rest(run) {
+            return;
+        }
+        let session_id = run.session_id().to_string();
+        let agent_id = agent_id.to_string();
+        let runtime_check = self.clone();
+        let run_for_prepare = run.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            if !runtime_check.can_compact_at_rest(&run_for_prepare) {
+                return Ok(None);
+            }
+            runtime_check
+                .owned
+                .prepare_post_compaction_handoff(&run_for_prepare)
+        })
+        .await;
+        let Ok(Ok(Some(handoff))) = prepared else {
+            return;
+        };
+        if !handoff.needs_brief()
+            || !super::super::context_handoff::brief_refresh::writes_handoff_briefs(run)
+            || !self.can_compact_at_rest(run)
+        {
+            return;
+        }
+        if !self
+            .owned
+            .pending_agent_context_handoffs
+            .begin_brief_fold(&session_id, &agent_id)
+        {
+            return;
+        }
+        let stop = crate::provider::UtilityStop::default();
+        let watcher_stop = stop.clone();
+        let watcher_runtime = self.clone();
+        let watcher_run = run.clone();
+        let watcher = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if !watcher_runtime.can_compact_at_rest(&watcher_run) {
+                    watcher_stop.stop();
+                    break;
+                }
+            }
+        });
+        let runtime = self.clone();
+        let candidate = run.clone();
+        let updated = self
+            .with_current_handoff_brief_until_stopped(
+                &self.owned,
+                handoff,
+                &session_id,
+                &agent_id,
+                "",
+                run,
+                move || runtime.can_compact_at_rest(&candidate),
+                Some(stop),
+            )
+            .await;
+        watcher.abort();
+        if self.can_compact_at_rest(run) {
+            self.owned
+                .pending_agent_context_handoffs
+                .set(&session_id, &agent_id, updated);
+        }
+        self.owned
+            .pending_agent_context_handoffs
+            .end_brief_fold(&session_id, &agent_id);
     }
 
     fn can_compact_at_rest(&self, run: &RuntimeProviderRun) -> bool {
@@ -105,10 +185,9 @@ impl KernelRuntimeState {
             && !self.owned.calls.call_open()
             && !self.owned.calls.agent_on_call()
             && self.owned.device.talk().is_none()
-            && self
+            && !self
                 .voice_conversations()
-                .list(run.owner_user_id())
-                .is_empty()
+                .has_live_conversation(run.owner_user_id())
             && self.owned.runtime_tool_call_activity.active_count(run.id()) == 0
             && self
                 .owned

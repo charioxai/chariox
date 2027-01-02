@@ -222,17 +222,20 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
 - **On-screen keyboard sentinel**: while the app's own keyboard is active, the document title carries U+2060 WORD
   JOINER; `kiosk-osk-gate` stops squeekboard while the active Wayland toplevel's title carries it.
 - **Screen state file**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.json`,
-  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64, "talk_pressed_ms": u64}`, written by the kiosk's screen controller
-  (`kiosk_screen.py`). It counts only while process `pid` lives. `screen_blanked` is the generic `lock` service; a pack
-  that serves `lock` replaces it.
+  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64, "talk_pressed_ms": u64, "talk_stop_ms": u64}`,
+  written by the kiosk's screen controller (`kiosk_screen.py`). It counts only while process `pid` lives.
+  `screen_blanked` is the generic `lock` service; a pack that serves `lock` replaces it.
 - **Double press of the power key**: a second press within 0.35 s after a short first one asks the phone to listen. The
-  screen controller acts when the second press begins: it writes that moment as `talk_pressed_ms` (`CLOCK_BOOTTIME` in
-  milliseconds) and leaves the screen lit, whatever the first press did. The value is gone again once the phone is to
-  stop listening: after one more press, when the screen goes dark, when a call rings and when the phone is unlocked. The
-  kernel records only while the value is there, at most 30 s and 6 s without speech. A pause of 1.2 s ends it, and
-  0.5 s after a finished sentence of less than 3 s; until then the screen says "Listening" and no agent has the words.
-  An unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
-  double press.
+  screen controller acts when the second press begins: it writes a strictly growing `CLOCK_BOOTTIME` millisecond number
+  `talk_pressed_ms` (`N = max(now, last N + 1, talk_stop_ms + 1)`) and leaves the screen lit, whatever the first press
+  did. `talk_pressed_ms` is never reset to `null`; instead, every end the screen controller decides itself (Power stop,
+  dark screen, incoming call, the 10 s unanswered-press timeout, and kiosk startup) writes a strictly growing
+  `talk_stop_ms` (`E`), meaning every talk that began at or before `E` on `CLOCK_BOOTTIME` has ended. The kernel starts
+  `N` only when `N` is strictly newer than the last taken press, strictly greater than `E`, and fresh (within 2 s);
+  every talk ("Hey phone", tap, or double press) takes its start number `S` on the same clock and publishes `S` in
+  `chariox-kiosk-talk-state`. Double-press Talk listens until the person stops it (Power or Done) or 2 minutes pass
+  without speech, while two quick Power presses that end a talk are used up and start nothing. A single press never
+  waits for a second one on a locked screen, and during a call there is no double press.
 - **Talking to the locked phone**: with `talk_while_locked` on and the owner's voice recorded, the sentence is compared
   with that voice. Only if it fits (always, on a phone without a PIN) the words go as a turn of its own to the agent the
   phone's screen reported last with `talk_to`, or to the default Assistant, and the answer is shown and said sentence by

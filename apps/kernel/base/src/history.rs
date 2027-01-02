@@ -18,7 +18,7 @@ use crate::error::DaemonError;
 pub use handoff_brief::AgentHandoffBrief;
 mod call_turns;
 mod compaction_boundary;
-pub use compaction_boundary::AgentCompactionOrigin;
+pub use compaction_boundary::{AgentClearBoundary, AgentCompactionOrigin};
 mod handoff_brief;
 pub mod leased_projection;
 pub mod model_usage;
@@ -1709,6 +1709,12 @@ const OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL: &str =
         provider_session_id
     ) VALUES (?1, ?2, ?3)";
 
+/// Standalone `/clear` command submitted by the user to start a fresh provider context without
+/// deleting stored conversation history. Ordinary prompts that merely mention `/clear` stay false.
+pub fn is_explicit_clear_prompt(content: &str) -> bool {
+    content.trim().eq_ignore_ascii_case("/clear")
+}
+
 impl OperationalHistoryStore {
     pub fn path(&self) -> &Path {
         &self.path
@@ -1785,6 +1791,15 @@ CREATE TABLE IF NOT EXISTS history_agent_handoff_briefs (
     agent_id TEXT NOT NULL,
     covered_through_sequence INTEGER NOT NULL,
     brief TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, agent_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS history_agent_clear_boundaries (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    clear_sequence INTEGER NOT NULL,
+    clear_prompt_id TEXT,
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (session_id, agent_id)
 ) WITHOUT ROWID;

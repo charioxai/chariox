@@ -162,12 +162,17 @@ impl ProviderRunActorMailbox {
                 reason.to_string(),
             )
         })?;
-        self.mark_structured_prompt_io_in_flight(provider_run_id.clone());
+        let worker_key = if policy.is_metadata_only() {
+            metadata_utility_worker_key(&provider_run_id)
+        } else {
+            provider_run_id.clone()
+        };
+        self.mark_structured_prompt_io_in_flight(worker_key.clone());
         drop(reload_admission);
-        let sender = self.worker_for_run(&provider_run_id);
+        let sender = self.worker_for_run(&worker_key);
         let (response_tx, response_rx) = std::sync::mpsc::channel();
         match sender.try_send(ProviderRunActorCommand::Utility {
-            provider_run_id: provider_run_id.clone(),
+            provider_run_id: worker_key.clone(),
             run,
             envelope,
             timeout,
@@ -181,7 +186,7 @@ impl ProviderRunActorMailbox {
             Ok(()) => self.operation_lanes.record_command_enqueued(),
             Err(error) => {
                 self.operation_lanes.record_enqueue_rejection();
-                self.clear_structured_prompt_io_in_flight(&provider_run_id);
+                self.clear_structured_prompt_io_in_flight(&worker_key);
                 return Err(provider_actor_enqueue_error(
                     "enqueue structured utility prompt",
                     &provider_run_id,
@@ -260,16 +265,22 @@ impl ProviderRunActorMailbox {
         run: RuntimeProviderRun,
         ending: super::RunEnding,
     ) -> Option<mpsc::Receiver<()>> {
+        self.utility_cancellations.cancel(&provider_run_id);
         self.operation_lanes.forget(&provider_run_id);
-        let sender = {
+        let (sender, metadata_sender) = {
             let mut workers = self
                 .workers
                 .lock()
                 .expect("provider run actor worker map poisoned");
-            workers
+            let metadata_sender = workers.remove(&metadata_utility_worker_key(&provider_run_id));
+            let sender = workers
                 .remove(&provider_run_id)
-                .unwrap_or_else(|| self.worker_deps().spawn(provider_run_id.clone()))
+                .unwrap_or_else(|| self.worker_deps().spawn(provider_run_id.clone()));
+            (sender, metadata_sender)
         };
+        if let Some(metadata_sender) = metadata_sender {
+            let _ = metadata_sender.try_send(ProviderRunActorCommand::Stop);
+        }
         let publication = self.output_publications.claim(&provider_run_id);
         let (completion_tx, completion_rx) = mpsc::channel();
         match sender.try_send(ProviderRunActorCommand::Terminate {
@@ -443,18 +454,22 @@ impl ProviderRunActorMailbox {
             .lock()
             .expect("provider output poll delay map poisoned")
             .remove(provider_run_id);
-        let sender = {
+        let (sender, metadata_sender) = {
             let mut workers = self
                 .workers
                 .lock()
                 .expect("provider run actor worker map poisoned");
-            workers.remove(provider_run_id)
+            let metadata_sender = workers.remove(&metadata_utility_worker_key(provider_run_id));
+            (workers.remove(provider_run_id), metadata_sender)
         };
         if let Some(sender) = sender {
             match sender.try_send(ProviderRunActorCommand::Stop) {
                 Ok(()) => self.operation_lanes.record_command_enqueued(),
                 Err(_) => self.operation_lanes.record_enqueue_rejection(),
             }
+        }
+        if let Some(metadata_sender) = metadata_sender {
+            let _ = metadata_sender.try_send(ProviderRunActorCommand::Stop);
         }
     }
 
@@ -575,6 +590,10 @@ impl ProviderRunActorMailbox {
             blocking_executor_permits: Arc::clone(&self.blocking_executor_permits),
         }
     }
+}
+
+fn metadata_utility_worker_key(provider_run_id: &str) -> String {
+    format!("{provider_run_id}::metadata")
 }
 
 fn schedule_provider_settlement_retry(
