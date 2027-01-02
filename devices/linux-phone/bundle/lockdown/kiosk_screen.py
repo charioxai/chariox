@@ -799,6 +799,7 @@ class ScreenController:
                 else:
                     self._release_when_drawn(now)
         elif not self.locked and prev_locked:
+            self._cancel_unlocked_blank_timer()
             self._end_talk()
             self._lock_pending = False
             self._locked_at = None
@@ -868,7 +869,7 @@ class ScreenController:
             self._blanked_by_lock_at = None
             if self.screen_off:
                 return "blank"
-            if not self.ringing_in and not self.talking and (now - at) < TALK_SECOND_PRESS_SECS:
+            if not self.ringing_in and not self.talking and not self.page_listens:
                 # Row 2429 / 2455 / 2544: on an awake phone (locked or unlocked), hold blanking for the
                 # double-press window so a second press talks (or shows the in-call notice) without
                 # blanking, emitting dark_screen, or flashing the display off/on; a single press still
@@ -903,7 +904,7 @@ class ScreenController:
         if now + 1e-6 < self._unlocked_blank_deadline:
             return None
         self._unlocked_blank_deadline = None
-        if self.screen_off or self.talking or self.ringing_in:
+        if self.screen_off or self.talking or self.page_listens or self.ringing_in:
             return None
         if not self.locked and self.pin_configured:
             self._lock_pending = True
@@ -919,6 +920,9 @@ class ScreenController:
     def _start_talk(self, now):
         """The second press: the phone listens, with the screen lit. Unlocked phones stay unlocked."""
         self._cancel_unlocked_blank_timer()
+        if not self.locked:
+            self._lock_pending = False
+            self._locked_at = None
         self.talking = True
         self._talk_started_unlocked = not self.locked
         self._saw_page_listens = False
@@ -933,6 +937,7 @@ class ScreenController:
         """Accepted 'Hey phone': light the locked panel the same way a double press does."""
         if not self.locked or not self._may_talk():
             return None
+        self._cancel_unlocked_blank_timer()
         if self.screen_off:
             self._wake(now, absorb_touch=False)
             return "wake_talk"

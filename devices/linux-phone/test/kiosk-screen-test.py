@@ -1557,6 +1557,8 @@ class KioskScreenTests(unittest.TestCase):
                 clock[0] = 302.005
                 os.write(wfd, self._pack_power_events([(300.080, 0)]))
                 guard._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf)
+                self.assertIsNotNone(ctrl._unlocked_blank_deadline, "80 ms press read 2 s late must arm pending blank")
+                self.assertEqual(ctrl.on_unlocked_blank_timeout(clock[0]), "blank")
                 self.assertTrue(ctrl.screen_off, "80 ms press read 2 s late must not be ignored as a long press")
 
                 # Long 1.6 s press whose down and up arrive together in one read batch must be ignored as long,
@@ -2080,6 +2082,54 @@ class Row2455LitLockDoublePressReplayTest(unittest.TestCase):
         ctrl.on_power_key(0, 6.81, event_at=6.81)
         self.assertEqual(talks, [True])
         self.assertEqual(stops, [])
+        self.assertNotIn("display_off", events)
+
+    def test_single_press_during_locked_page_listens_stops_talk_and_blanks_immediately(self):
+        # P2 #2: locked wake-word listening (talking=False, page_listens=True) must stop immediately on 1 press.
+        ctrl, events, _talks, stops = self._make_lit_locked()
+        ctrl.on_wake_talk(10.0)
+        ctrl.on_page_listens(True, 10.1)
+        self.assertFalse(ctrl.talking)
+        self.assertTrue(ctrl.page_listens)
+        ctrl.on_power_key(1, 11.0, event_at=11.0)
+        self.assertEqual(ctrl.on_power_key(0, 11.06, event_at=11.06), "blank")
+        self.assertEqual(stops, ["stop"])
+        self.assertTrue(ctrl.screen_off)
+
+    def test_unlock_and_wake_talk_cancel_pending_locked_blank_timer(self):
+        # P2 #3a: unlocking during the 0.35 s pending blank window must cancel the timer and not blank/relock.
+        ctrl, _events, _talks, _stops = self._make_lit_locked()
+        ctrl.on_power_key(1, 10.0, event_at=10.0)
+        self.assertEqual(ctrl.on_power_key(0, 10.06, event_at=10.06), "pending_blank")
+        ctrl.on_lock_changed(False, True, 10.15)
+        self.assertIsNone(ctrl.on_unlocked_blank_timeout(10.06 + ks.TALK_SECOND_PRESS_SECS))
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl._lock_pending)
+
+        # P2 #3b: "Hey phone" (on_wake_talk) during the 0.35 s pending blank window must cancel the timer.
+        ctrl2, _events2, _talks2, _stops2 = self._make_lit_locked()
+        ctrl2.on_power_key(1, 20.0, event_at=20.0)
+        self.assertEqual(ctrl2.on_power_key(0, 20.06, event_at=20.06), "pending_blank")
+        ctrl2.on_wake_talk(20.15)
+        self.assertIsNone(ctrl2.on_unlocked_blank_timeout(20.06 + ks.TALK_SECOND_PRESS_SECS))
+        self.assertFalse(ctrl2.screen_off)
+
+    def test_delayed_evdev_batch_double_press_unlocked_never_blanks_or_sets_lock_pending(self):
+        # P2 #4: main-loop stall >= 0.35 s delivers Press 1 + Press 2 together; must start Talk without blanking or _lock_pending.
+        ctrl, events, talks, _stops = self._make_lit_locked()
+        ctrl.on_lock_changed(False, True, 5.0)
+        events.clear()
+        t0 = 10.0
+        now = t0 + 0.45  # delayed batch processed 450 ms after t0
+        ctrl.on_power_key(1, now, event_at=t0)
+        self.assertEqual(ctrl.on_power_key(0, now, event_at=t0 + 0.07), "pending_blank")
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl._lock_pending)
+        self.assertEqual(ctrl.on_power_key(1, now, event_at=t0 + 0.22), "talk")
+        ctrl.on_power_key(0, now, event_at=t0 + 0.29)
+        self.assertEqual(talks, [True])
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl._lock_pending)
         self.assertNotIn("display_off", events)
 
 
