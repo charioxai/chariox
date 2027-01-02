@@ -643,7 +643,11 @@ impl KernelRuntimeOwnedState {
                     &prompt_id,
                     &leased_claimed,
                 ) {
-                    Ok(()) => committed_prompt_ids.extend(leased_claimed),
+                    Ok(()) => committed_prompt_ids.extend(
+                        leased_claimed
+                            .into_iter()
+                            .map(|home_steer_id| format!("leased-steer:{home_steer_id}")),
+                    ),
                     Err(error) => {
                         crate::logging::warn_with_fields(
                             "daemon.provider.antigravity",
@@ -700,16 +704,22 @@ impl KernelRuntimeOwnedState {
         }
         if !committed_prompt_ids.is_empty() {
             let hook_dir = provider_run_id
-                .and_then(|run_id| self.provider_store.get_run(run_id).ok())
-                .or_else(|| self.provider_store.get_run_for_agent(room, agent))
-                .and_then(|run| {
-                    run.process_environment()
-                        .get(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
-                        .cloned()
+                .and_then(crate::provider::antigravity_runtime::steer_hook_dir_for_run)
+                .or_else(|| {
+                    provider_run_id
+                        .and_then(|run_id| self.provider_store.get_run(run_id).ok())
+                        .or_else(|| self.provider_store.get_run_for_agent(room, agent))
+                        .and_then(|run| {
+                            run.process_environment()
+                                .get(
+                                    crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+                                )
+                                .map(std::path::PathBuf::from)
+                        })
                 });
             if let Some(hook_dir) = hook_dir {
                 crate::provider::antigravity_runtime::remove_claimed_steer_receipts(
-                    std::path::Path::new(&hook_dir),
+                    &hook_dir,
                     &committed_prompt_ids,
                 );
             }
@@ -732,7 +742,30 @@ impl KernelRuntimeOwnedState {
         let Some(run_id) = resolved_run_id else {
             return Vec::new();
         };
-        let claimed = self.provider_store.take_antigravity_claimed_steers(&run_id);
+        let mut claimed = self.provider_store.take_antigravity_claimed_steers(&run_id);
+        let hook_dir = crate::provider::antigravity_runtime::steer_hook_dir_for_run(&run_id)
+            .or_else(|| {
+                self.provider_store
+                    .get_run(&run_id)
+                    .ok()
+                    .or_else(|| self.provider_store.get_run_for_agent(room, agent))
+                    .and_then(|run| {
+                        run.process_environment()
+                            .get(
+                                crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+                            )
+                            .map(std::path::PathBuf::from)
+                    })
+            });
+        if let Some(hook_dir) = hook_dir.as_deref() {
+            for prompt_id in
+                crate::provider::antigravity_runtime::read_claimed_steer_prompt_ids(hook_dir)
+            {
+                if !claimed.iter().any(|existing| existing == &prompt_id) {
+                    claimed.push(prompt_id);
+                }
+            }
+        }
         self.apply_claimed_antigravity_steers_owned(
             room,
             agent,

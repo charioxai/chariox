@@ -795,6 +795,18 @@ async fn row3324_provider_restart_requeues_unclaimed_antigravity_steer_for_next_
     .expect("write taken receipt before clear_runtime");
 
     fx.runtime.owned.provider_store.clear_runtime(&fx.run_id);
+    // Also drain the in-memory preserved map to prove settlement still reconciles on-disk
+    // taken/ receipts via run.process_environment()[ANTIGRAVITY_STEER_HOOK_DIR_ENV] when the
+    // runtime slot and in-memory maps are both gone (e.g. crash/restart or transient DB error).
+    let _ = fx
+        .runtime
+        .owned
+        .provider_store
+        .take_antigravity_claimed_steers(&fx.run_id);
+    assert!(
+        std::path::Path::new(&hook_dir).exists(),
+        "hook dir with unreconciled taken/ receipt must survive clear_runtime"
+    );
     fx.runtime
         .fail_owned_provider_prompt_with_termination_if_matches(
             &fx.room_id,
@@ -807,6 +819,10 @@ async fn row3324_provider_restart_requeues_unclaimed_antigravity_steer_for_next_
         )
         .await
         .unwrap();
+    assert!(
+        !std::path::Path::new(&hook_dir).exists(),
+        "hook dir must be cleaned up once all receipts commit and the runtime slot is gone"
+    );
     let _ = fx
         .runtime
         .owned
@@ -1608,6 +1624,11 @@ async fn row3324_leased_antigravity_unclaimed_steer_requeues_on_home_and_claimed
             "worker must durably record claimed leased steer prompt id"
         );
     }
+    assert!(
+        crate::provider::antigravity_runtime::read_claimed_steer_prompt_ids(&worker_hook_root)
+            .is_empty(),
+        "leased steer receipt must unlink once record_provider_claimed_steers commits"
+    );
 
     // Drain real mid-turn projection on worker and project it onto home -> seq_claimed settles
     // to `acknowledged` immediately!

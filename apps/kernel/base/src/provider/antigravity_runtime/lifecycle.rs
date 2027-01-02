@@ -1500,6 +1500,17 @@ fn settle_schedule_paused_antigravity_turn(
                         }),
                     );
                     state.active_prompt_request_id = Some(next_request_id);
+                    state.active_tool_ids.clear();
+                    state.last_background_tool_id = None;
+                    state.continuation_paused_tool_id = None;
+                    state.active_real_background_tools.clear();
+                    state.active_schedule_calls.clear();
+                    state.last_turn_progress_ms = 0;
+                    state.yield_requested = false;
+                    state.turn_emitted_assistant_output = false;
+                    state.turn_error_banner = None;
+                    state.turn_segments.reset();
+                    state.last_turn_usage_used = None;
                     return;
                 }
                 Err(error) => {

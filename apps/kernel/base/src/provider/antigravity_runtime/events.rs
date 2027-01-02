@@ -147,6 +147,7 @@ fn apply_session_update(
                     reconcile_superseded_active_tools(state, batch);
                     if !state.turn_emitted_assistant_output {
                         if let Some(provider_error) = extract_antigravity_warning_error(&text) {
+                            state.pending_continuation_steer_prompt_ids.clear();
                             batch.explicit_provider_error = true;
                             if let Some(existing) = batch.terminal_failure.take() {
                                 batch.terminal_failure =
@@ -350,6 +351,7 @@ fn apply_prompt_response(
                                 state.last_turn_progress_ms = 0;
                                 state.yield_requested = false;
                                 state.turn_emitted_assistant_output = false;
+                                state.turn_error_banner = None;
                                 state.turn_segments.reset();
                                 state.last_turn_usage_used = None;
                                 return;

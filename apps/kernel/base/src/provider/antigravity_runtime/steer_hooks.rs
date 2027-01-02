@@ -35,6 +35,30 @@ fn active_steer_channels() -> &'static Mutex<BTreeMap<String, PathBuf>> {
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn preserved_steer_hook_dirs() -> &'static Mutex<BTreeMap<String, PathBuf>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Returns the live or preserved (post-teardown with unreconciled receipts) steer hook directory
+/// for `provider_run_id`, covering hot-reload adopted runs whose `RuntimeProviderRun` environment
+/// still carries the pre-handover path.
+pub fn steer_hook_dir_for_run(provider_run_id: &str) -> Option<PathBuf> {
+    if let Some(root) = active_steer_channels()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(provider_run_id)
+        .cloned()
+    {
+        return Some(root);
+    }
+    preserved_steer_hook_dirs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(provider_run_id)
+        .cloned()
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Deterministic test hook run right after `enqueue_steer_with_pause_fence` renames its
@@ -501,6 +525,11 @@ impl Drop for AntigravitySteerChannel {
         drop(registry);
         if self.owned && read_claimed_steer_prompt_ids(&self.root).is_empty() {
             cleanup_antigravity_steer_hook_dir(&self.root);
+        } else if !read_claimed_steer_prompt_ids(&self.root).is_empty() {
+            preserved_steer_hook_dirs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.provider_run_id.clone(), self.root.clone());
         }
     }
 }
@@ -574,6 +603,18 @@ pub fn remove_claimed_steer_receipts(root: &Path, prompt_ids: &[String]) {
                 let _ = fs::remove_file(&path);
             }
         }
+    }
+    let channel_still_active = active_steer_channels()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .any(|active_root| active_root == root);
+    if !channel_still_active && read_claimed_steer_prompt_ids(root).is_empty() {
+        preserved_steer_hook_dirs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, preserved_root| preserved_root != root);
+        cleanup_antigravity_steer_hook_dir(root);
     }
 }
 
@@ -664,8 +705,25 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
     Ok(root)
 }
 
+fn clear_json_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub fn cleanup_antigravity_steer_hook_dir(root: &Path) {
     if !is_managed_steer_hook_dir(root) {
+        return;
+    }
+    if !read_claimed_steer_prompt_ids(root).is_empty() {
+        clear_json_files(&root.join(PENDING_DIR_NAME));
+        clear_json_files(&root.join(CLAIMED_DIR_NAME));
         return;
     }
     let _ = fs::remove_dir_all(root);
