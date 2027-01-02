@@ -11914,7 +11914,7 @@ test("Row 3011: deferred tab with saved form draft stays unattached until visibl
 }));
 
 test("row 2647: proven Mac sequence (start OK, first Page.navigate + Network.getCookies hang on SecurityAgent) reports machine-named wait, never fires on slow pages, and recovers after Allow or Cancel", () => using(async ({ host, connection, chromium }) => {
-  host.machineName = () => "Miguel's Mac";
+  host.machineName = () => "Studio Mac";
   host.keychainNavProbeDelayMs = 20;
   host.keychainCookieProbeTimeoutMs = 40;
 
@@ -11972,7 +11972,7 @@ test("row 2647: proven Mac sequence (start OK, first Page.navigate + Network.get
   const blocked = await host.handle({ id: 804, method: "host.browser", params: { op: "state" } });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error.code, "browser_macos_keychain_waiting");
-  assert.equal(blocked.error.message, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+  assert.equal(blocked.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
   assert.equal(stops, 0, "waiting Keychain window must never kill or restart Chrome");
   assert.equal(host.generation, generationBefore);
 
@@ -11990,7 +11990,7 @@ test("row 2647: proven Mac sequence (start OK, first Page.navigate + Network.get
 }, { realCdp: true }));
 
 test("row 2647: agent open/navigate during macOS Keychain block gets machine-named reason instead of bare timeout or silent still_loading", () => using(async ({ host, connection }) => {
-  host.machineName = () => "Miguel's Mac";
+  host.machineName = () => "Studio Mac";
   host.keychainCookieProbeTimeoutMs = 40;
   let keychainWindowOpen = true;
   let blockCookies = true;
@@ -12018,7 +12018,7 @@ test("row 2647: agent open/navigate during macOS Keychain block gets machine-nam
   const agentOpen = await host.handle({ id: 811, method: "host.browser", params: { op: "open", url: "https://example.com/", focused_agent: true } });
   assert.equal(agentOpen.ok, false);
   assert.equal(agentOpen.error.code, "browser_macos_keychain_waiting");
-  assert.equal(agentOpen.error.message, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+  assert.equal(agentOpen.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
 
   // Negative control: slow page on a Mac with answering Network.getCookies -> agent open still returns ok/still_loading.
   blockCookies = false;
@@ -12031,11 +12031,11 @@ test("row 2647: agent open/navigate during macOS Keychain block gets machine-nam
   const agentNav = await host.handle({ id: 813, method: "host.browser", params: { op: "navigate", tab_id: tabId, generation: host.generation, url: "https://example.com/", focused_agent: true } });
   assert.equal(agentNav.ok, false);
   assert.equal(agentNav.error.code, "browser_macos_keychain_waiting");
-  assert.equal(agentNav.error.message, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+  assert.equal(agentNav.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
 }, { realCdp: true }));
 
 test("row 2647: startup and startNow Keychain waits keep Chrome alive and dead Chrome is never misclassified", () => using(async ({ host, connection, chromium }) => {
-  host.machineName = () => "Miguel's Mac";
+  host.machineName = () => "Studio Mac";
   const origStart = chromium.start.bind(chromium);
   const origStop = chromium.stop.bind(chromium);
   let open = true;
@@ -12119,7 +12119,7 @@ test("row 2647: deferred foreground open with inline mirror arms Keychain watche
   const prevMirrorEnv = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
   try {
-    host.machineName = () => "Miguel's Mac";
+    host.machineName = () => "Studio Mac";
     host.keychainNavProbeDelayMs = 20;
     host.keychainCookieProbeTimeoutMs = 40;
 
@@ -12170,7 +12170,7 @@ test("row 2647: deferred foreground open with inline mirror arms Keychain watche
     const blocked = await host.handle({ id: 832, method: "host.browser", params: { op: "state" } });
     assert.equal(blocked.ok, false, "deferred foreground open blocked on Keychain must surface browser_macos_keychain_waiting");
     assert.equal(blocked.error.code, "browser_macos_keychain_waiting");
-    assert.equal(blocked.error.message, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+    assert.equal(blocked.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
 
     // Person clicks Cancel in macOS Keychain: Chrome stayed on about:blank; host must re-navigate automatically.
     const callsBeforeUnblock = navigateCalls;
@@ -12188,7 +12188,7 @@ test("row 2647: deferred foreground open with inline mirror arms Keychain watche
 }, { realCdp: true }));
 
 test("row 2647: post-launch startNow CDP timeout (Target.getTargets) with open connection and lingering SecurityAgent is not misclassified as Keychain wait when cookie store responds", () => using(async ({ host, connection, chromium }) => {
-  host.machineName = () => "Miguel's Mac";
+  host.machineName = () => "Studio Mac";
   host.keychainCookieProbeTimeoutMs = 40;
   const origStart = chromium.start.bind(chromium);
   let open = true;

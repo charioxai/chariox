@@ -184,7 +184,7 @@ test("row 2647: two Browser windows show the machine-named macOS key store notic
   const client: UserAppKernelClient = { localDaemonProtocolVersion: 1124, async send<T>(request: any) {
     const op = request.KernelBrowser?.command?.op
     if (blocked && (op === "state" || op === "state_wait" || op === "start" || op === "open" || op === "mirror_subscribe")) {
-      throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+      throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
     }
     return {
       KernelBrowser: {
@@ -198,8 +198,8 @@ test("row 2647: two Browser windows show the machine-named macOS key store notic
     } as T
   } }
 
-  const c1 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Miguel's Mac" })
-  const c2 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Miguel's Mac" })
+  const c1 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Studio Mac" })
+  const c2 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Studio Mac" })
   t.after(() => { c1.dispose(); c2.dispose() })
   await c1.refreshWindowAccess(true)
   await c2.refreshWindowAccess(true)
@@ -215,7 +215,7 @@ test("row 2647: two Browser windows show the machine-named macOS key store notic
   })
   unmounts.push(() => act(async () => { r1.unmount() }), () => act(async () => { r2.unmount() }))
 
-  const want = "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."
+  const want = "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."
   for (const [label, el] of [["window 1", div1], ["window 2", div2]] as const) {
     const status = el.querySelector(".kernel-browser-page [role=status]")?.textContent ?? ""
     assert.equal(status, want, `${label} must show the machine-named macOS key store notice`)
@@ -311,7 +311,7 @@ test("row 2647: startup Keychain wait auto-recovers via op=start on both the ini
       if (op === "start") {
         startCalls++
         if (keychainOpen) {
-          throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
         }
         started = true
         return { KernelBrowser: { result: { generation: 1, active_tab_id: tabs[0]?.tab_id ?? null, tabs, dialogs: [] } } } as T
@@ -327,7 +327,7 @@ test("row 2647: startup Keychain wait auto-recovers via op=start on both the ini
           throw refused("browser_unavailable: MP-11: user browser is stopped or unavailable; explicitly start/open the browser")
         }
         if (!started) {
-          throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
         }
         return { KernelBrowser: { result: { generation: 1, active_tab_id: tabs[0]?.tab_id ?? null, tabs, dialogs: [] } } } as T
       }
@@ -347,12 +347,12 @@ test("row 2647: startup Keychain wait auto-recovers via op=start on both the ini
   const client = makeClient()
 
   // Case 1: Fresh window opens from stopped -> state returns browser_unavailable -> openHome() calls op="start" -> Keychain blocks.
-  const c1 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Miguel's Mac" })
+  const c1 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Studio Mac" })
   t.after(() => c1.dispose())
   await c1.refreshWindowAccess(true)
   assert.equal(startCalls, 0)
   await c1.openHome()
-  assert.equal(c1.keychainWaiting, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  assert.equal(c1.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
   assert.equal(startCalls, 1)
 
   // Unblock Keychain: scheduleKeychainRetry() must retry op="start" on its own and open the home tab.
@@ -367,10 +367,10 @@ test("row 2647: startup Keychain wait auto-recovers via op=start on both the ini
   started = false
   tabs.length = 0
   startCalls = 1 // host is already in startup Keychain wait from another caller
-  const c2 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Miguel's Mac" })
+  const c2 = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Studio Mac" })
   t.after(() => c2.dispose())
   await c2.refreshWindowAccess(true)
-  assert.equal(c2.keychainWaiting, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  assert.equal(c2.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
   assert.equal(startCalls, 1)
 
   // Unblock Keychain: joining window's timer must also retry op="start" and recover without manual intervention.
@@ -398,13 +398,13 @@ test("row 2647: navigate(url) on an empty controller while Keychain waits auto-o
       const cmd = ((request as Record<string, unknown>).KernelBrowser as { command: { op: string; url?: string } }).command
       if (cmd.op === "state" || cmd.op === "state_wait") {
         if (keychainOpen) {
-          throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
         }
         return { KernelBrowser: { result: { generation: tabs.length ? 3 : 0, tabs, active_tab_id: tabs[0]?.tab_id ?? null, revision: `r${tabs.length}`, ...(tabs.length ? {} : { stopped: true }) } } } as T
       }
       if (cmd.op === "open") {
         if (keychainOpen) {
-          throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
         }
         const url = cmd.url ?? "https://example.com/"
         tabs.splice(0, tabs.length, { tab_id: "host-tab-typed", url, title: "Typed", can_go_back: false, can_go_forward: false, active: true })
@@ -413,10 +413,10 @@ test("row 2647: navigate(url) on an empty controller while Keychain waits auto-o
       return { KernelBrowser: { result: { generation: 3, tabs } } } as T
     },
   }
-  const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Miguel's Mac" })
+  const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Studio Mac" })
   t.after(() => c.dispose())
   await c.navigate("https://typed.example/path")
-  assert.equal(c.keychainWaiting, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  assert.equal(c.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
   assert.equal(c.current, null)
 
   // Answer Keychain: the timer must reopen the typed URL directly even though homeSuperseded is true.
@@ -425,4 +425,130 @@ test("row 2647: navigate(url) on an empty controller while Keychain waits auto-o
     "navigate(url) on an empty controller must auto-open the requested URL once Keychain is answered")
   const opened = c.current as { tab: { url: string } } | null
   assert.equal(opened?.tab.url, "https://typed.example/path")
+})
+
+test("row 2647: navigate(url) with watch() running, two typed URLs, and home-waiting over 2 restored tabs", async t => {
+  const waitUntil = async (fn: () => boolean, timeoutMs = 4500) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (fn()) return true
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    return fn()
+  }
+
+  // 1. watch() running every 1.5 s while Keychain waits on a typed URL: state read clears waiting without losing URL.
+  {
+    let keychainOpen = true
+    const openedUrls: string[] = []
+    const tabs: Array<{ tab_id: string; url: string; title: string; can_go_back: boolean; can_go_forward: boolean; active: boolean }> = []
+    const client: UserAppKernelClient = {
+      localDaemonProtocolVersion: 492,
+      send: async <T,>(request: unknown): Promise<T> => {
+        const cmd = ((request as Record<string, unknown>).KernelBrowser as { command: { op: string; url?: string } }).command
+        if (cmd.op === "state" || cmd.op === "state_wait") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          return { KernelBrowser: { result: { generation: 3, tabs, active_tab_id: tabs[0]?.tab_id ?? null, revision: `r${tabs.length}` } } } as T
+        }
+        if (cmd.op === "open") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          const url = cmd.url ?? "https://example.com/"
+          openedUrls.push(url)
+          tabs.splice(0, tabs.length, { tab_id: `tab-${openedUrls.length}`, url, title: "Typed", can_go_back: false, can_go_forward: false, active: true })
+          return { KernelBrowser: { result: { generation: 3, tab_id: tabs[0]!.tab_id, active_tab_id: tabs[0]!.tab_id, tabs } } } as T
+        }
+        return { KernelBrowser: { result: { generation: 3, tabs } } } as T
+      },
+    }
+    const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac-watch", machineName: () => "Studio Mac" })
+    const stopWatch = c.watch(() => false)
+    t.after(() => { stopWatch(); c.dispose() })
+    await c.navigate("https://watched.example/one")
+    assert.equal(c.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+
+    // First state read from watch() succeeds before timer fires; must still open the typed URL exactly once.
+    keychainOpen = false
+    await c.refreshWindowAccess(true)
+    assert.equal(await waitUntil(() => c.keychainWaiting === null && c.current !== null), true,
+      "watch() clearing keychainWaiting must still open the typed URL")
+    assert.deepEqual(openedUrls, ["https://watched.example/one"])
+    assert.equal((c.current as { tab: { url: string } } | null)?.tab.url, "https://watched.example/one")
+  }
+
+  // 2. Two addresses typed one after another while Keychain waits: only the last opens once answered.
+  {
+    let keychainOpen = true
+    const openedUrls: string[] = []
+    const tabs: Array<{ tab_id: string; url: string; title: string; can_go_back: boolean; can_go_forward: boolean; active: boolean }> = []
+    const client: UserAppKernelClient = {
+      localDaemonProtocolVersion: 492,
+      send: async <T,>(request: unknown): Promise<T> => {
+        const cmd = ((request as Record<string, unknown>).KernelBrowser as { command: { op: string; url?: string } }).command
+        if (cmd.op === "state" || cmd.op === "state_wait") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          return { KernelBrowser: { result: { generation: 4, tabs, active_tab_id: tabs[0]?.tab_id ?? null, revision: `r${tabs.length}` } } } as T
+        }
+        if (cmd.op === "open") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          const url = cmd.url ?? "https://example.com/"
+          openedUrls.push(url)
+          tabs.push({ tab_id: `tab-${openedUrls.length}`, url, title: "Typed", can_go_back: false, can_go_forward: false, active: true })
+          return { KernelBrowser: { result: { generation: 4, tab_id: tabs[tabs.length - 1]!.tab_id, active_tab_id: tabs[tabs.length - 1]!.tab_id, tabs } } } as T
+        }
+        return { KernelBrowser: { result: { generation: 4, tabs } } } as T
+      },
+    }
+    const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac-two", machineName: () => "Studio Mac" })
+    t.after(() => c.dispose())
+    await c.navigate("https://first.example/")
+    await c.navigate("https://second.example/")
+    assert.equal(c.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+
+    keychainOpen = false
+    assert.equal(await waitUntil(() => c.keychainWaiting === null && c.current !== null), true,
+      "only the latest typed URL must open after Keychain is answered")
+    assert.deepEqual(openedUrls, ["https://second.example/"])
+    assert.equal((c.current as { tab: { url: string } } | null)?.tab.url, "https://second.example/")
+  }
+
+  // 3. Home page open() waiting while Browser restores two Tabs: two Tabs after the answer, not three.
+  {
+    let keychainOpen = true
+    let openCalls = 0
+    const restoredTabs = [
+      { tab_id: "restored-1", url: "https://one.example/", title: "One", can_go_back: false, can_go_forward: false, active: true },
+      { tab_id: "restored-2", url: "https://two.example/", title: "Two", can_go_back: false, can_go_forward: false, active: false },
+    ]
+    const client: UserAppKernelClient = {
+      localDaemonProtocolVersion: 492,
+      send: async <T,>(request: unknown): Promise<T> => {
+        const cmd = ((request as Record<string, unknown>).KernelBrowser as { command: { op: string; url?: string } }).command
+        if (cmd.op === "start") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          return { KernelBrowser: { result: { generation: 5, active_tab_id: "restored-1", tabs: restoredTabs, dialogs: [] } } } as T
+        }
+        if (cmd.op === "state" || cmd.op === "state_wait") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          return { KernelBrowser: { result: { generation: 5, active_tab_id: "restored-1", tabs: restoredTabs, dialogs: [] } } } as T
+        }
+        if (cmd.op === "open") {
+          if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+          openCalls++
+          restoredTabs.push({ tab_id: `extra-${openCalls}`, url: cmd.url ?? "https://extra.example/", title: "Extra", can_go_back: false, can_go_forward: false, active: true })
+          return { KernelBrowser: { result: { generation: 5, tab_id: `extra-${openCalls}`, active_tab_id: `extra-${openCalls}`, tabs: restoredTabs } } } as T
+        }
+        return { KernelBrowser: { result: { generation: 5, tabs: restoredTabs } } } as T
+      },
+    }
+    const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac-home", machineName: () => "Studio Mac" })
+    t.after(() => c.dispose())
+    await c.open()
+    assert.equal(c.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+
+    keychainOpen = false
+    assert.equal(await waitUntil(() => c.keychainWaiting === null && c.tabs.length === 2 && c.current !== null), true,
+      "home open() waiting on Keychain must restore the two existing tabs without opening a third home tab")
+    assert.equal(openCalls, 0, "home open() must not be replayed as a typed URL beside restored tabs")
+    assert.equal(c.tabs.length, 2)
+  }
 })

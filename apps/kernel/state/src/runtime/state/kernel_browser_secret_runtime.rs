@@ -1571,10 +1571,10 @@ mod tests {
             "browser controller `host.browser` failed with browser_macos_keychain_waiting: host-fallback",
         )
         .into_daemon("kernel_browser");
-        let named = name_macos_keychain_waiting_error(raw, Some("Miguel's Mac"));
+        let named = name_macos_keychain_waiting_error(raw, Some("Studio Mac"));
         assert_eq!(
             named.to_string(),
-            "local transport `kernel_browser` failed: browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."
+            "local transport `kernel_browser` failed: browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."
         );
         let fallback = name_macos_keychain_waiting_error(
             crate::error::HostFailure::from("browser_macos_keychain_waiting: host-fallback")
@@ -1588,7 +1588,7 @@ mod tests {
         let unrelated =
             crate::error::HostFailure::from("browser_cdp_timeout").into_daemon("kernel_browser");
         assert_eq!(
-            name_macos_keychain_waiting_error(unrelated, Some("Miguel's Mac")).to_string(),
+            name_macos_keychain_waiting_error(unrelated, Some("Studio Mac")).to_string(),
             "local transport `kernel_browser` failed: browser_cdp_timeout"
         );
     }

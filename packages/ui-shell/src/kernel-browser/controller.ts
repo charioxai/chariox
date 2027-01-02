@@ -267,10 +267,21 @@ export class KernelBrowserController {
     const raw = typeof this.deps.machineName === "function" ? this.deps.machineName() : this.deps.machineName
     return typeof raw === "string" && raw.trim() ? raw.trim() : null
   }
-  private clearKeychainWaiting(): void {
+  private clearKeychainWaiting(clearPending = false): void {
     if (this.keychainRetryTimer !== undefined) { clearTimeout(this.keychainRetryTimer); this.keychainRetryTimer = undefined }
     this.keychainWaiting = null
+    if (clearPending) this.keychainPendingUrl = null
+  }
+  private takeKeychainPendingUrl(): string | null {
+    const url = this.keychainPendingUrl
     this.keychainPendingUrl = null
+    return url
+  }
+  private openPendingKeychainUrl(): boolean {
+    const pendingUrl = this.takeKeychainPendingUrl()
+    if (!pendingUrl || this.disposed) return false
+    void this.open(pendingUrl)
+    return true
   }
   private scheduleKeychainRetry(): void {
     if (this.disposed || this.keychainRetryTimer !== undefined) return
@@ -279,8 +290,8 @@ export class KernelBrowserController {
       this.keychainRetryTimer = undefined
       if (this.disposed || !this.keychainWaiting || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
       void (async () => {
-        const pendingUrl = this.keychainPendingUrl
-        if (pendingUrl && !this.current && !this.tabs.length) {
+        const pendingUrl = this.takeKeychainPendingUrl()
+        if (pendingUrl) {
           await this.open(pendingUrl)
           return
         }
@@ -623,7 +634,7 @@ export class KernelBrowserController {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    this.clearKeychainWaiting()
+    this.clearKeychainWaiting(true)
     this.accessWait?.abort()
     this.clearHomeReplacement()
     this.initialHomeTabId = null
@@ -635,7 +646,7 @@ export class KernelBrowserController {
   }
   /** Releases the kernel streams of every shown page, so the view's link can go: the kernel stops them at once instead of after its idle wait. */
   async closePages(): Promise<void> {
-    this.clearKeychainWaiting()
+    this.clearKeychainWaiting(true)
     this.accessWait?.abort()
     ++this.revision
     this.detachTransport()
@@ -672,7 +683,7 @@ export class KernelBrowserController {
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
       this.clearHomeReplacement()
-      this.clearKeychainWaiting()
+      this.clearKeychainWaiting(true)
       for (const wake of [...this.homeSupersedeWaiters]) wake()
       this.homeSupersedeWaiters.clear()
       ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.homeOpenBusyToken = 0; this.initialHomeTabId = null; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
@@ -1030,6 +1041,9 @@ export class KernelBrowserController {
       this.publish()
       this.warmUnvisitedBackgroundTabs()
       this.settleHomeRetry()
+      if (!this.keychainWaiting && this.keychainPendingUrl && !this.disposed && !this.busy) {
+        this.openPendingKeychainUrl()
+      }
     } catch (error) {
       // Closing the panel or a user action cancelled this wait; the kernel did not fail to answer.
       if (waiting?.signal.aborted) return
@@ -1149,7 +1163,7 @@ export class KernelBrowserController {
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
     this.clearHomeReplacement()
-    this.clearKeychainWaiting()
+    this.clearKeychainWaiting(true)
     this.initialHomeTabId = null
     this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
@@ -1304,7 +1318,7 @@ export class KernelBrowserController {
         return "unsettled"
       }
       // Row 2089: a machine that cannot start its browser says why, until it does.
-      this.clearKeychainWaiting()
+      this.clearKeychainWaiting(true)
       this.cannotStart = browserCannotStart(reason)
       if (this.cannotStart) { this.restarting = false; this.restartReason = null }
       this.error = this.cannotStart ?? this.failureMessage(error, "The browser could not start on this machine.")
@@ -1329,6 +1343,7 @@ export class KernelBrowserController {
       }
     }
     if (!current() || this.stateApplied <= startedAfter) return "unsettled"
+    if (this.keychainPendingUrl && !this.busy && this.openPendingKeychainUrl()) return "restored"
     return this.tabs.length > 0 ? "restored" : "empty"
   }
   async vaultLogins(): Promise<readonly { id: string; label: string }[]> {
@@ -1578,7 +1593,7 @@ export class KernelBrowserController {
         }
       }
       if (!current()) { await closeInlineSubscription(); if (isHomeOpen && busy) this.clearHomeReplacement(); return }
-      this.clearKeychainWaiting()
+      this.clearKeychainWaiting(op === "open" || op === "navigate")
       if (isHomeOpen && busy && this.pendingHomeReplacement) {
         // Row 3037: never attach or publish the superseded home page; close its inline mirror while keeping
         // pendingHomeReplacement live so a later address submitted during mirror_close coalesces and wins.
@@ -1704,7 +1719,7 @@ export class KernelBrowserController {
           this.cannotStart = null
           this.error = null
           this.keychainWaiting = keychain
-          if (op === "open" && typeof url === "string" && url && !this.current && !this.tabs.length) {
+          if (op === "open" && !isHomeOpen && typeof url === "string" && url && !this.current && !this.tabs.length) {
             this.keychainPendingUrl = url
           }
           this.scheduleKeychainRetry()

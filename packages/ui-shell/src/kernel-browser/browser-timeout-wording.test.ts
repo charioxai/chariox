@@ -25,8 +25,8 @@ test("row 2647: macOS keychain wait names the machine, never says on this Mac, a
     new Error("local transport `kernel_browser` failed: browser controller `host.browser` failed with browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."),
     { code: "local_transport_error" },
   )
-  const named = browserMacosKeychainNotice(browserFailureReason(err), "Miguel's Mac")
-  assert.equal(named, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  const named = browserMacosKeychainNotice(browserFailureReason(err), "Studio Mac")
+  assert.equal(named, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
   assert.equal(isMacosKeychainNotice(named), true)
   assert.doesNotMatch(named!, /on this Mac|browser_|MP-|MD-|SecurityAgent|--use-mock/i)
 

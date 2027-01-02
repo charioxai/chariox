@@ -1410,7 +1410,7 @@ test("row 2647: waiting macOS key store window reports machine-named notice with
   let displayAttempts = 0
   const keychainErr = new BrowserKernelRequestError({
     code: "local_transport_error",
-    message: "local transport `kernel_browser` failed: browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.",
+    message: "local transport `kernel_browser` failed: browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.",
   })
 
   const runtime = startBrowserPage(
@@ -1419,7 +1419,7 @@ test("row 2647: waiting macOS key store window reports machine-named notice with
       binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
       container,
       canvas,
-      machineName: () => "Miguel's Mac",
+      machineName: () => "Studio Mac",
       mirrorRetryMs: 20,
       mirrorBusyRetryMs: 60_000,
       onMode: mode => modes.push(mode),
@@ -1457,7 +1457,7 @@ test("row 2647: waiting macOS key store window reports machine-named notice with
     for (let i = 0; i < 60 && errors.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(displayAttempts, 0, "waiting for macOS key store skips video fallback")
     assert.equal(modes[0], "unavailable", "leaves Loading page immediately")
-    assert.equal(errors[0], "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+    assert.equal(errors[0], "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
     assert.doesNotMatch(errors[0] ?? "", /on this Mac|browser_macos_keychain_waiting|SecurityAgent/)
 
     // Answer the stand-in key store window: the page must open on its own without manual reload.
