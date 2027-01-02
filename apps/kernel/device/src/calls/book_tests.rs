@@ -115,6 +115,114 @@ async fn a_ringing_call_is_answered_by_the_person_with_a_live_microphone_and_end
     assert!(phone.service.active_calls().is_empty());
 }
 
+/// Row 1803: two tones play only when the other side ends an answered call on this phone,
+/// never on our own hang-up, never on a missed call, never on a remote-audio call, and never
+/// while another call is ringing. The call's end shows at once and call audio stops after them.
+#[tokio::test]
+async fn row_1803_two_tones_only_when_other_side_ends_and_never_while_another_call_rings() {
+    let phone = Phone::new("calls-1803-tones").await;
+    phone.bridge.offer_end_tones();
+    phone
+        .bridge
+        .delay_stops(std::time::Duration::from_millis(300));
+    let answer = || async {
+        let (ringing, modem_call) = phone.ring("+491701234567").await;
+        phone
+            .service
+            .answer(&ringing.call_id, person("phone"))
+            .await
+            .unwrap();
+        phone.service.audio_settled().await;
+        (ringing.call_id, modem_call)
+    };
+
+    // 1. Other side hangs up an answered call -> tones play after end shows, then audio stops.
+    let (_, theirs) = answer().await;
+    phone.modem.remote_hangup("0", &theirs).unwrap();
+    let ended = phone.service.reconcile(12 * 60).await.unwrap();
+    assert!(matches!(ended[0].state, CallState::Ended { .. }));
+    assert!(phone.bridge.is_bridged(&theirs), "the end shows at once");
+    phone.service.audio_settled().await;
+    assert_eq!(phone.bridge.end_tones(), std::slice::from_ref(&theirs));
+    assert!(!phone.bridge.is_bridged(&theirs), "call audio stopped");
+
+    // 2. Person hangs up themselves -> no tones.
+    let (own, _) = answer().await;
+    phone.service.hangup(&own, person("phone")).await.unwrap();
+    phone.service.audio_settled().await;
+
+    // 3. Missed incoming call (caller hangs up before answer) -> no tones.
+    let (_, missed) = phone.ring("+491701234567").await;
+    phone.modem.remote_hangup("0", &missed).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    phone.service.audio_settled().await;
+
+    // 4. Call whose audio plays on another device -> no tones.
+    let (elsewhere, modem_call) = answer().await;
+    phone
+        .service
+        .lock()
+        .calls
+        .get_mut(&elsewhere)
+        .unwrap()
+        .snapshot
+        .audio_owner = Some(crate::local::CallAudioOwner::Remote {
+        stream_id: "laptop".into(),
+    });
+    phone.modem.remote_hangup("0", &modem_call).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    phone.service.audio_settled().await;
+
+    // 5. Other side ends an active call while another incoming call is ringing -> no tones.
+    let (_, active_call) = answer().await;
+    let (_ringing_other, other_modem_call) = phone.ring("+491709999999").await;
+    phone.modem.remote_hangup("0", &active_call).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    phone.service.audio_settled().await;
+    phone.modem.remote_hangup("0", &other_modem_call).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    phone.service.audio_settled().await;
+
+    // 6. Answered call drops mid-call (network/modem error) -> tones play.
+    let (_, dropped) = answer().await;
+    phone
+        .service
+        .record_modem_state_changed(super::watcher::ModemCallStateChanged {
+            call_id: dropped.clone(),
+            old_state: Some(ModemCallState::Active),
+            new_state: ModemCallState::Terminated,
+            reason: super::watcher::ModemCallStateReason::Error,
+        });
+    phone.modem.remote_hangup("0", &dropped).unwrap();
+    phone.modem.delete_call("0", &dropped).await.unwrap();
+    let ended_dropped = phone.service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(
+        ended_dropped[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Dropped
+        }
+    );
+    phone.service.audio_settled().await;
+
+    // 7. Person hangs up in the phone's native dialer (QMI CLIENT_END) -> no tones.
+    let (_, local_dialer) = answer().await;
+    phone
+        .service
+        .record_qmi_call_end_reason(super::qmi_voice::QmiCallEndRecord {
+            qmi_call_id: 9,
+            direction: super::qmi_voice::QmiVoiceDirection::Mt,
+            number: Some("+491701234567".into()),
+            end_reason: super::qmi_voice::QmiVoiceCallEndReason::CLIENT_END,
+            observed_at_ms: crate::session::unix_epoch_ms(),
+        });
+    phone.modem.remote_hangup("0", &local_dialer).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    phone.service.audio_settled().await;
+
+    assert_eq!(phone.bridge.end_tones(), [theirs, dropped]);
+    assert!(phone.bridge.active_call_ids().is_empty());
+}
+
 #[tokio::test]
 async fn declined_missed_and_blocked_calls_end_with_their_reason() {
     let phone = Phone::new("calls-book-decline").await;

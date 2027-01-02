@@ -695,6 +695,41 @@ fn routes_front_end(control: &str, front_end: u8) -> bool {
         || (control.contains(" Mixer ") && control.ends_with(&format!(" MultiMedia{front_end}")))
 }
 
+impl DspCallBridge {
+    /// Opens the phone's sound-service output (`Voice_Call__Earpiece__sink` / `Voice_Call__Speaker__sink`)
+    /// for the active call while `moves_itself` holds.
+    fn open_person_output_for(
+        &self,
+        handle: &BridgeHandle,
+        required_use: Option<CallAudioUse>,
+    ) -> Option<Arc<dyn CallAudioSink>> {
+        let mut active = self.lock();
+        let current = active
+            .as_mut()
+            .filter(|current| {
+                current.call_id == handle.call_id
+                    && required_use.is_none_or(|wanted| current.audio_use == wanted)
+            })
+            .filter(|current| current.moves_itself)?;
+        let config = match self.players.sound_service_streams(handle) {
+            Ok(config) => config,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person does not hear the agent on the phone",
+                    serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
+                );
+                return None;
+            }
+        };
+        let person = Arc::new(PersonCallOutput::new(config, &current.call_id));
+        if let Some(earlier) = current.person.replace(Arc::clone(&person)) {
+            earlier.end();
+        }
+        Some(person)
+    }
+}
+
 impl CallAudioBridge for DspCallBridge {
     fn start_bridge(
         &self,
@@ -1080,30 +1115,42 @@ impl CallAudioBridge for DspCallBridge {
     }
 
     fn open_person_output(&self, handle: &BridgeHandle) -> Option<Arc<dyn CallAudioSink>> {
-        let mut active = self.lock();
-        let current = active
-            .as_mut()
-            // The person may have taken the call over while the agent's voice was opening.
-            .filter(|current| {
-                current.call_id == handle.call_id && current.audio_use == CallAudioUse::KernelVoice
-            })
-            .filter(|current| current.moves_itself)?;
-        let config = match self.players.sound_service_streams(handle) {
-            Ok(config) => config,
-            Err(error) => {
-                crate::logging::warn_with_fields(
-                    "calls.audio",
-                    "the person does not hear the agent on the phone",
-                    serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
-                );
-                return None;
-            }
+        // The person may have taken the call over while the agent's voice was opening.
+        self.open_person_output_for(handle, Some(CallAudioUse::KernelVoice))
+    }
+
+    fn plays_end_tones(&self) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|current| current.moves_itself)
+    }
+
+    fn play_end_tones(&self, call_id: &str) {
+        let started = std::time::Instant::now();
+        let handle = BridgeHandle {
+            call_id: call_id.to_string(),
+            playback_target: self.profile.playback_pcm.clone(),
+            capture_source: self.profile.capture_pcm.clone(),
+            sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+            channels: 1,
+            call_audio_mode: CallAudioModeState::Call,
+            audio_use: CallAudioUse::Person,
         };
-        let person = Arc::new(PersonCallOutput::new(config, &current.call_id));
-        if let Some(earlier) = current.person.replace(Arc::clone(&person)) {
-            earlier.end();
-        }
-        Some(person)
+        let Some(person) = self.open_person_output_for(&handle, None) else {
+            return;
+        };
+        let _ = person.write_16khz_pcm(&super::end_tones::pcm());
+        let _ = person.finish_turn_playback();
+        // Waits until the sound-service player drains the tones before call mode closes.
+        let _ = person.reset_finished_playback();
+        crate::logging::info_with_fields(
+            "calls.audio",
+            "end tones played",
+            serde_json::json!({
+                "modem_call_id": call_id,
+                "ms": started.elapsed().as_millis() as u64,
+            }),
+        );
     }
 
     fn set_audio_route(
