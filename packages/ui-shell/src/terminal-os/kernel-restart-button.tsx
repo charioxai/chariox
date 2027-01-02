@@ -6,10 +6,16 @@ import { memo, useState } from "react"
 import { kernelSupportsKernelRestart, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { useKernelRestart } from "./data/use-kernel-restart.js"
+import { useHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
 
+export const kernelRestartButtonStyles = `
+.terminal-os [data-action="restart-kernel"] { min-width: 14ch; justify-content: center; }
+`
+
 export const KernelRestartButton = memo(function KernelRestartButton({ kernel, restart, settleMs }: { readonly kernel: Pick<OutlineKernel, "id" | "name" | "connectivity">; readonly restart: (id: KernelId) => Promise<void>; readonly settleMs?: number }) {
+  useHeadStyle("kernel-restart-button", kernelRestartButtonStyles)
   const compact = useCompact()
   const state = useKernelRestart([kernel], restart, settleMs)
   const [asking, setAsking] = useState(false)
