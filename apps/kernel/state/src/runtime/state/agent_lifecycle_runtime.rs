@@ -1799,6 +1799,14 @@ impl KernelRuntimeState {
             .provider_run_projection
             .is_leased_provider_run(provider_run_id)
         {
+            self.flush_provider_history(provider_run_id).await?;
+            let history = self.owned.operational_history_store.clone();
+            tokio::task::spawn_blocking(move || history.flush_leased_answer())
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "flush worker notification history",
+                    message: error.to_string(),
+                })??;
             let now = crate::session::unix_epoch_ms();
             crate::logging::debug_with_fields(
                 "daemon.agent_lifecycle",

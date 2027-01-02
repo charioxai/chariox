@@ -26,6 +26,7 @@ mod native_provider;
 mod profile_update;
 mod projection;
 mod projection_delivery;
+pub(super) use projection_delivery::{HomeOutput, PendingDelivery, ProjectionInputs};
 mod prompt_attachments;
 mod prompt_lifecycle;
 mod provider_account;
@@ -1059,9 +1060,20 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .operational_history_store()
             .latest_session_committed_sequence(&agent.backing_session_id)?;
         if notice_floor > 0 {
-            self.projection_delivery(&agent.id)
-                .set_notice_floor_committed_sequence(notice_floor);
-            self.persist_projection_delivery(&agent.id);
+            let mut delivery = self.projection_delivery(&agent.id)?.clone();
+            delivery.set_notice_floor_committed_sequence(notice_floor);
+            let json = serde_json::to_string(&delivery.sanitized_for_durable_storage()).map_err(
+                |error| DaemonError::LocalTransport {
+                    operation: "encode leased projection delivery",
+                    message: error.to_string(),
+                },
+            )?;
+            self.app
+                .operational_history_store()
+                .save_leased_projection_delivery(&agent.id, &json)?;
+            self.app
+                .leased_projection_deliveries
+                .insert(agent.id.clone(), delivery);
         }
         if let Some(caller) = caller {
             self.retain_leased_agent_caller(
@@ -1290,6 +1302,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let _ = self.reject_queued_leased_prompt_steers_for_agent(leased_agent_id);
         self.app.leased_agent_cleanup_phases.remove(leased_agent_id);
         self.app.leased_agents.remove(leased_agent_id);
+        self.app
+            .pending_projection_inputs
+            .retain(|(agent_id, _), _| agent_id != leased_agent_id);
+        self.app.pending_leased_deliveries.remove(leased_agent_id);
         self.app
             .leased_projection_deliveries
             .remove(leased_agent_id);

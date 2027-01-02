@@ -1430,6 +1430,13 @@ impl KernelRuntimeState {
             durable_project_delete.as_ref().map(|project| project.id()),
         );
         owned.clear_session_prompt_runtime_state(&session_id);
+        let storage = owned.provider_storage_waits.clone();
+        let sessions = owned.session_store.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || storage.records.discard_stale(&sessions)).await
+        {
+            tracing::warn!(%error, "could not clear deleted Room answers");
+        }
         owned.remove_session_projection_after_durable_mutation(&session_id);
         owned.terminal_stream.remove_session(&session_id);
         let notification_availability = self.sync_agent_notification_trigger_availability();

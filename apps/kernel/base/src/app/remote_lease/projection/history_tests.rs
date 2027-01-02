@@ -178,7 +178,7 @@ pub fn worker_lease() -> (DaemonApp, LeasedAgent) {
 
 /// Stores one piece of an answer and returns the sequence of its row. The live record of the
 /// row follows on its own: `send_live`.
-fn store_answer(app: &DaemonApp, leased: &LeasedAgent, text: &str) -> u64 {
+pub(super) fn store_answer(app: &DaemonApp, leased: &LeasedAgent, text: &str) -> u64 {
     app.operational_history_store()
         .append_transcript(
             &crate::history::SessionHistoryEntry::provider_output(
@@ -1886,5 +1886,983 @@ fn row2735_provider_output_fanout_refused_background_update_falls_back_to_append
             .is_some_and(|content| content.contains("\"finished_at_ms\":1793700040000")),
         "fallback appended row must hold the completion payload: {:?}",
         stored[1].content
+    );
+}
+
+#[test]
+fn row2840_a_failed_delivery_cannot_advance_the_worker_cursor() {
+    let (mut app, leased) = worker_lease();
+    store_answer(&app, &leased, "last words");
+    let store = app.operational_history_store();
+    let id = format!(
+        "{}:{}:run",
+        leased.backing_session_id, leased.backing_agent_id
+    );
+    let before = store.load_leased_projection_cursor(&id).unwrap();
+    let disk = rusqlite::Connection::open(store.path()).unwrap();
+    disk.execute_batch(
+        "CREATE TRIGGER reject_delivery BEFORE INSERT ON leased_projection_deliveries
+         BEGIN SELECT RAISE(ABORT, 'no room for delivery'); END;",
+    )
+    .unwrap();
+    let drain = |app: &mut DaemonApp| {
+        RemoteLeaseRuntime::new(app)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+    };
+    assert!(
+        drain(&mut app).is_err(),
+        "sent a reply with no durable replay"
+    );
+    assert!(store.load_leased_projection_cursor(&id).unwrap() == before);
+    assert!(store
+        .load_leased_projection_delivery(&leased.id)
+        .unwrap()
+        .is_none());
+    assert!(
+        drain(&mut app).is_err(),
+        "a retry bypassed the failed commit"
+    );
+    disk.execute_batch("DROP TRIGGER reject_delivery").unwrap();
+    let sent = drain(&mut app).unwrap().unwrap();
+    assert!(
+        store
+            .load_leased_projection_cursor(&id)
+            .unwrap()
+            .committed_sequence
+            > before.committed_sequence
+    );
+
+    // Reopen the disk and discard the in-memory delivery before the home confirms receipt.
+    app.leased_projection_deliveries.clear();
+    app.operational_history =
+        crate::history::OperationalHistoryStore::open(store.path().to_owned()).unwrap();
+    let replay = drain(&mut app).unwrap().unwrap();
+    assert_eq!(sent.sequence, replay.sequence);
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = replay.event;
+    assert_eq!(output_chunks.len(), 1);
+    assert_eq!(output_chunks[0].bytes, b"last words");
+}
+
+#[test]
+fn row2840_home_refuses_completion_until_it_has_saved_the_answer() {
+    home_retry_after_refused_answer(false);
+}
+
+#[test]
+fn row2840_home_retry_after_writer_recovery_reuses_the_saved_sequence() {
+    home_retry_after_refused_answer(true);
+}
+
+fn home_retry_after_refused_answer(replayed: bool) {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(crate::session::CreateSessionRequest::new("home", "home"))
+        .unwrap();
+    app.agents
+        .bind_remote_execution(
+            agent.id(),
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: "worker".into(),
+                worker_machine_id: "worker-machine".into(),
+                execution_lease_id: "lease".into(),
+                leased_agent_id: "leased".into(),
+                active_worker_provider_run_id: Some("run".into()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "home",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let prompt = PromptQueueItem::new(
+        "answer",
+        attachment.id(),
+        agent.id(),
+        "talk",
+        PromptStatus::Queued,
+    );
+    let PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap()
+    else {
+        panic!("first prompt must start")
+    };
+    app.agents
+        .set_remote_execution_active_worker_provider_run_id(agent.id(), Some("run".into()))
+        .unwrap();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+    disk.execute_batch(
+        "CREATE TRIGGER reject_answer BEFORE INSERT ON history_events WHEN NEW.content = 'last words'
+         BEGIN SELECT RAISE(ABORT, 'no room for answer'); END;",
+    ).unwrap();
+    let project = |app: &mut DaemonApp| {
+        RemoteLeaseRuntime::new(app).project_remote_runtime_projection_with_sequence(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker"),
+            RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: session.id().into(),
+                home_agent_id: agent.id().into(),
+                provider_run_id: "run".into(),
+                provider_run: None,
+                prompts: vec![],
+                notices: vec![],
+                output_chunks: vec![
+                    RelayProjectedOutputChunk {
+                        kind: TerminalOutputKind::ProviderOutput,
+                        merge_key: None,
+                        bytes: b"first words".to_vec(),
+                    },
+                    RelayProjectedOutputChunk {
+                        kind: TerminalOutputKind::ProviderOutput,
+                        merge_key: None,
+                        bytes: b"last words".to_vec(),
+                    },
+                ],
+                completions: vec![RelayProjectedCompletion {
+                    message_id: "prompt-complete:worker-turn".into(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                    home_prompt_id: Some(prompt.id().into()),
+                    model_usage: Vec::new(),
+                    background_notifications: Vec::new(),
+                    failure: None,
+                    provider_termination: None,
+                }],
+            },
+            Some(73),
+        )
+    };
+    assert!(
+        project(&mut app).is_err(),
+        "home accepted an unsaved answer"
+    );
+    assert!(app
+        .prompt_owner_active_prompt_for_agent_snapshot(session.id(), agent.id())
+        .unwrap()
+        .is_some());
+    disk.execute_batch("DROP TRIGGER reject_answer").unwrap();
+    let store = app.operational_history_store();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.flush_leased_answer().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writer did not recover"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Row 2735 can land the refused write between the error and the next drain.
+    // Reproduce that outcome independently of the writer implementation.
+    let recovered: bool = disk
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM history_events WHERE content = 'last words')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if replayed && !recovered {
+        let entry = crate::history::SessionHistoryEntry::provider_output(
+            session.id(),
+            &crate::provider::projected_leased_provider_run_id("leased", "run"),
+            Some(agent.id()),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            "last words".to_owned(),
+        );
+        let mut event = crate::history::HistoryEvent::transcript(
+            store.reserve_sequence(),
+            &entry,
+            Default::default(),
+        );
+        event.event_id = format!("{}:1", app.home_projection_output[agent.id()].key);
+        store.append(&event).unwrap();
+    }
+    assert_eq!(project(&mut app).unwrap().completions.len(), 1);
+    for text in ["first words", "last words"] {
+        let saved: i64 = disk
+            .query_row(
+                "SELECT COUNT(*) FROM history_events WHERE content = ?1",
+                [text],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, 1, "{text}");
+    }
+    let live: Vec<u8> = app
+        .terminal
+        .drain_output_records(session.id(), attachment.id())
+        .into_iter()
+        .filter(|row| row.kind == TerminalOutputKind::ProviderOutput)
+        .flat_map(|row| row.bytes)
+        .collect();
+    assert_eq!(live, b"first wordslast words");
+}
+
+#[test]
+fn row2840_a_cursor_read_failure_preserves_a_notification_end() {
+    let (mut app, leased) = worker_lease();
+    let store = app.operational_history_store();
+    let id = format!(
+        "{}:{}:run",
+        leased.backing_session_id, leased.backing_agent_id
+    );
+    store.load_leased_projection_cursor(&id).unwrap();
+    let disk = rusqlite::Connection::open(store.path()).unwrap();
+    disk.execute(
+        "INSERT OR REPLACE INTO leased_projection_cursors VALUES (?1, 'broken')",
+        [&id],
+    )
+    .unwrap();
+    let message = format!(
+        "{}done",
+        crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX
+    );
+    app.terminal.record_assistant_message_completion(
+        &leased.backing_session_id,
+        "run",
+        Some(&leased.backing_agent_id),
+        vec![leased.backing_attachment_id.clone()],
+        &message,
+        crate::session::unix_epoch_ms(),
+    );
+    let drain = |app: &mut DaemonApp, ack| {
+        RemoteLeaseRuntime::new(app)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, ack)
+    };
+    assert!(drain(&mut app, 0).is_err());
+    disk.execute(
+        "DELETE FROM leased_projection_cursors WHERE projection_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    let sent = drain(&mut app, 0).unwrap().expect("notification end lost");
+    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = sent.event;
+    assert_eq!(
+        completions
+            .iter()
+            .filter(|row| row.message_id == message)
+            .count(),
+        1
+    );
+    if let Some(next) = drain(&mut app, sent.sequence).unwrap() {
+        let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = next.event;
+        assert!(!completions.iter().any(|row| row.message_id == message));
+    }
+}
+
+#[test]
+fn row2840_unfrozen_failed_pump_never_steals_home_prompt_or_hides_retained_delivery() {
+    let (mut app, leased) = worker_lease();
+    let store = app.operational_history_store();
+    store_answer(&app, &leased, "prior numbered");
+    let prior = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .unwrap()
+        .expect("prior numbered delivery");
+
+    let id = format!(
+        "{}:{}:run",
+        leased.backing_session_id, leased.backing_agent_id
+    );
+    let disk = rusqlite::Connection::open(store.path()).unwrap();
+    let saved_cursor: String = disk
+        .query_row(
+            "SELECT cursor_json FROM leased_projection_cursors WHERE projection_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    disk.execute(
+        "INSERT OR REPLACE INTO leased_projection_cursors VALUES (?1, 'broken')",
+        [&id],
+    )
+    .unwrap();
+
+    // Unsolicited Pump fails during cursor read, staging unfrozen Pump inputs without a frozen delivery.
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased.id, "run", false)
+        .is_err());
+    assert!(app
+        .pending_projection_inputs
+        .contains_key(&(leased.id.clone(), "run".to_string())));
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // (b) Unfrozen Pump input must not hide an existing retained numbered delivery replay.
+    let replayed = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .unwrap()
+        .expect("retained numbered delivery must still replay");
+    assert_eq!(replayed.sequence, prior.sequence);
+
+    // Restore cursor, acknowledge prior delivery, and start a home-origin prompt on the same run.
+    disk.execute(
+        "INSERT OR REPLACE INTO leased_projection_cursors VALUES (?1, ?2)",
+        rusqlite::params![&id, saved_cursor],
+    )
+    .unwrap();
+    RemoteLeaseRuntime::new(&mut app)
+        .acknowledge_leased_runtime_projection(&leased.id, prior.sequence)
+        .unwrap();
+    RemoteLeaseRuntime::new(&mut app)
+        .begin_leased_prompt_receipt(&leased.id, "home-p2")
+        .unwrap();
+    app.leased_agents
+        .get_mut(&leased.id)
+        .unwrap()
+        .active_home_prompt_id = Some("home-p2".to_string());
+    store_answer(&app, &leased, "home prompt answer");
+
+    // (a) Unsolicited pump must not steal the active home prompt onto an unacknowledged push.
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap()
+        .is_empty());
+
+    // Numbered drain adopts the unfrozen Pump inputs and commits with durable delivery retention.
+    let sent = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            "run",
+            false,
+            false,
+            prior.sequence,
+        )
+        .unwrap()
+        .expect("numbered drain must adopt unfrozen pump inputs and deliver home prompt");
+    assert!(sent.sequence > prior.sequence);
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &sent.event;
+    let combined: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&combined).contains("home prompt answer"),
+        "expected home prompt answer in numbered delivery"
+    );
+    let replay_after = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            "run",
+            false,
+            false,
+            prior.sequence,
+        )
+        .unwrap()
+        .expect("adopted home prompt delivery must be durably retained as unacknowledged");
+    assert_eq!(replay_after.sequence, sent.sequence);
+}
+
+#[test]
+fn row2840_unfrozen_failed_pump_on_old_run_completes_without_deadlocking_new_run_home_prompt() {
+    let (mut app, leased) = worker_lease();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+    let id = format!(
+        "{}:{}:run",
+        leased.backing_session_id, leased.backing_agent_id
+    );
+
+    // Trigger an unfrozen Pump failure on "run" (pending_projection_inputs with path=Pump,
+    // run="run", and no pending_leased_deliveries).
+    disk.execute(
+        "INSERT INTO leased_projection_cursors VALUES (?1, 'not json')",
+        [&id],
+    )
+    .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased.id, "run", false)
+        .is_err());
+    assert!(app
+        .pending_projection_inputs
+        .contains_key(&(leased.id.clone(), "run".to_string())));
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // Recover cursor, then start a home prompt "home-p2" on a NEW provider run "run-2".
+    disk.execute(
+        "DELETE FROM leased_projection_cursors WHERE projection_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    RemoteLeaseRuntime::new(&mut app)
+        .begin_leased_prompt_receipt(&leased.id, "home-p2")
+        .unwrap();
+    RemoteLeaseRuntime::new(&mut app)
+        .update_leased_prompt_receipt(
+            &leased.id,
+            "home-p2",
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+            Some("run-2"),
+        )
+        .unwrap();
+    app.leased_agents
+        .get_mut(&leased.id)
+        .unwrap()
+        .active_home_prompt_id = Some("home-p2".to_string());
+
+    // Store output for both the old run ("run") and the new run ("run-2").
+    store_answer(&app, &leased, "old run output");
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-2",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "new run home answer".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+
+    // Unsolicited pump retries the old run ("run"), clears pending_projection_inputs,
+    // and leaves active_home_prompt_id ("home-p2") untouched for "run-2".
+    let pumped = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap();
+    assert_eq!(pumped.len(), 1);
+    assert!(!app
+        .pending_projection_inputs
+        .contains_key(&(leased.id.clone(), "run".to_string())));
+    assert_eq!(
+        app.leased_agents[&leased.id]
+            .active_home_prompt_id
+            .as_deref(),
+        Some("home-p2")
+    );
+
+    // Numbered drain for "run-2" is now unblocked and delivers "home-p2".
+    let sent = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-2", false, false, 0)
+        .unwrap()
+        .expect("run-2 numbered drain must proceed after old run pump finishes");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &sent.event;
+    let combined: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&combined).contains("new run home answer"),
+        "expected new run home answer in numbered delivery"
+    );
+}
+
+#[test]
+fn row2840_stale_acknowledged_pending_inputs_for_old_run_never_wedge_new_run() {
+    let (mut app, leased) = worker_lease();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+    let id = format!(
+        "{}:{}:run",
+        leased.backing_session_id, leased.backing_agent_id
+    );
+
+    // Trigger an Acknowledged drain failure on "run" so pending_projection_inputs holds
+    // { path: Acknowledged, run: "run" }.
+    disk.execute(
+        "INSERT INTO leased_projection_cursors VALUES (?1, 'not json')",
+        [&id],
+    )
+    .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .is_err());
+    assert!(app
+        .pending_projection_inputs
+        .contains_key(&(leased.id.clone(), "run".to_string())));
+
+    // Recover cursor and move to a new provider run "run-2" (e.g., cancelled/replaced turn).
+    disk.execute(
+        "DELETE FROM leased_projection_cursors WHERE projection_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-2",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "fresh run-2 answer".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+
+    // Numbered drain for "run-2" must evict the superseded "run" staging and deliver "run-2".
+    let sent = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-2", false, false, 0)
+        .unwrap()
+        .expect("run-2 numbered drain must not wedge behind stale run-1 acknowledged inputs");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &sent.event;
+    let combined: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&combined).contains("fresh run-2 answer"),
+        "expected fresh run-2 answer in numbered delivery"
+    );
+    assert!(
+        !app.pending_projection_inputs
+            .contains_key(&(leased.id.clone(), "run".to_string())),
+        "superseded stale Acknowledged inputs for old run must be evicted after new run commits"
+    );
+}
+
+#[test]
+fn row2840_frozen_pending_delivery_is_never_overwritten_by_another_run() {
+    let (mut app, leased) = worker_lease();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+
+    // Freeze a PendingDelivery for "run-2" by failing the delivery commit with a trigger.
+    disk.execute_batch(
+        "CREATE TRIGGER reject_delivery_save BEFORE INSERT ON leased_projection_deliveries BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-2",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "frozen run-2 answer".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-2", false, false, 0)
+        .is_err());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // While the disk is still full, neither another run's drain nor the pump may
+    // overwrite or discard "run-2"'s frozen delivery.
+    store_answer(&app, &leased, "other run output");
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .unwrap()
+        .is_none());
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .is_err());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // Drop trigger so writes succeed again. Another run's drain still cannot overwrite
+    // "run-2"'s frozen delivery before it commits.
+    disk.execute_batch("DROP TRIGGER reject_delivery_save")
+        .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .unwrap()
+        .is_none());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // Pump commits "run-2"'s frozen delivery durably without emitting an unnumbered
+    // push (which would double-store on home alongside the retained numbered batch);
+    // "run-2"'s authoritative acknowledged drain then delivers it once under its sequence.
+    let pumped = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap();
+    assert!(
+        pumped.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let sent = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-2", false, false, 0)
+        .unwrap()
+        .expect("frozen run-2 delivery must be delivered once by run-2 ack drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &sent.event;
+    let combined: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&combined).contains("frozen run-2 answer"),
+        "expected frozen run-2 answer to survive cross-run drain/pump attempts"
+    );
+}
+
+#[test]
+fn row2840_pump_commit_preserves_live_ack_and_new_run_keeps_frozen_delivery() {
+    let (mut app, leased) = worker_lease();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+
+    // 1. Commit a numbered delivery (seq 1) so unacknowledged = Some(1).
+    store_answer(&app, &leased, "numbered seq 1");
+    let first = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .unwrap()
+        .expect("first numbered delivery");
+    assert_eq!(first.sequence, 1);
+
+    // 2. Freeze an unnumbered Pump delivery on "run-pump" by failing cursor commit.
+    disk.execute_batch(
+        "CREATE TRIGGER reject_cursor_save BEFORE INSERT ON leased_projection_cursors BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-pump",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "pump answer".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased.id, "run-pump", false)
+        .is_err());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // 3. Acknowledge seq 1 while the Pump delivery is frozen, then let Pump commit.
+    RemoteLeaseRuntime::new(&mut app)
+        .acknowledge_leased_runtime_projection(&leased.id, first.sequence)
+        .unwrap();
+    disk.execute_batch("DROP TRIGGER reject_cursor_save")
+        .unwrap();
+    let pumped = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap();
+    assert_eq!(pumped.len(), 1);
+    // Live ack must survive the Pump commit (no stale unacknowledged replay of seq 1).
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run", false, false, 0)
+        .unwrap()
+        .is_none());
+
+    // 4. Freeze an Acknowledged delivery on "run-prev", then bind a new home prompt
+    // to "run-next" while the disk is still full: the earlier turn's frozen batch must
+    // NOT be discarded; once writes succeed again, it must commit and deliver its words
+    // before "run-next" proceeds.
+    disk.execute_batch(
+        "CREATE TRIGGER reject_delivery_save BEFORE INSERT ON leased_projection_deliveries BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-prev",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "previous turn tail".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            "run-prev",
+            false,
+            false,
+            first.sequence,
+        )
+        .is_err());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    RemoteLeaseRuntime::new(&mut app)
+        .begin_leased_prompt_receipt(&leased.id, "home-next")
+        .unwrap();
+    RemoteLeaseRuntime::new(&mut app)
+        .update_leased_prompt_receipt(
+            &leased.id,
+            "home-next",
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+            Some("run-next"),
+        )
+        .unwrap();
+    assert!(
+        app.pending_leased_deliveries.contains_key(&leased.id),
+        "binding a new prompt on another run must never discard the earlier turn's frozen batch"
+    );
+    assert!(
+        RemoteLeaseRuntime::new(&mut app)
+            .pump_leased_runtime_projections()
+            .is_err(),
+        "pump must retry and fail while disk is still full instead of discarding"
+    );
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // Disk recovers: pump commits the frozen batch durably into unacknowledged
+    // without emitting a duplicate unnumbered push; "run-prev"'s numbered drain
+    // delivers its words once, and then "run-next" proceeds normally without wedging.
+    disk.execute_batch("DROP TRIGGER reject_delivery_save")
+        .unwrap();
+    let recovered = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap();
+    assert!(
+        recovered.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let prev = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            "run-prev",
+            false,
+            false,
+            first.sequence,
+        )
+        .unwrap()
+        .expect("previous turn's frozen batch must be delivered via numbered drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &prev.event;
+    let recovered_bytes: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&recovered_bytes).contains("previous turn tail"),
+        "expected previous turn's frozen words to be delivered once writes succeed"
+    );
+    RemoteLeaseRuntime::new(&mut app)
+        .acknowledge_leased_runtime_projection(&leased.id, prev.sequence)
+        .unwrap();
+
+    // Now "run-next" proceeds normally without wedging.
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-next",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "next run answer".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    let next = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            "run-next",
+            false,
+            false,
+            first.sequence,
+        )
+        .unwrap()
+        .expect("run-next must flow after earlier frozen delivery commits");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &next.event;
+    let combined: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&combined).contains("next run answer"),
+        "expected next run answer after frozen delivery committed"
+    );
+}
+
+#[test]
+fn row2840_stopping_queued_prompt_keeps_frozen_delivery_of_earlier_turn() {
+    let (mut app, leased) = worker_lease();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+
+    // Freeze an Acknowledged delivery for an earlier turn ("run-prev").
+    disk.execute_batch(
+        "CREATE TRIGGER reject_delivery_save BEFORE INSERT ON leased_projection_deliveries BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-prev",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "earlier turn tail".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-prev", false, false, 0)
+        .is_err());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // Queue a later prompt ("home-queued") that never ran, then stop it.
+    let session = app
+        .sessions()
+        .get_session(&leased.backing_session_id)
+        .unwrap();
+    let queued = crate::session::PromptQueueItem::new(
+        "worker-backing-queued",
+        &leased.backing_attachment_id,
+        &leased.backing_agent_id,
+        "queued prompt that will be stopped",
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Queued { prompt: queued } = app
+        .prompt_state_owner
+        .submit_prepared_prompt(&session, queued, true)
+        .unwrap()
+    else {
+        panic!("expected queued prompt");
+    };
+    app.mirror_prompt_owner_agent_state(&leased.backing_session_id, &leased.backing_agent_id)
+        .unwrap();
+    app.worker_prompt_receipts
+        .persist(
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptRecord {
+                leased_agent_id: leased.id.clone(),
+                backing_prompt_id: Some(queued.id().to_string()),
+                receipt: crate::durable_state::worker_prompt_receipts::WorkerPromptReceipt {
+                    home_prompt_id: "home-queued".to_string(),
+                    worker_provider_run_id: Some("run-next".to_string()),
+                    execution_lease_id: leased.lease_id.clone(),
+                    phase: crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+                },
+                caller: None,
+            },
+        )
+        .unwrap();
+    app.leased_agents
+        .get_mut(&leased.id)
+        .unwrap()
+        .active_home_prompt_id = Some("home-queued".to_string());
+
+    let leased_snapshot = app.leased_agents.get(&leased.id).cloned().unwrap();
+    let stopped = RemoteLeaseRuntime::new(&mut app)
+        .stop_queued_leased_prompt(&leased_snapshot, "home-queued")
+        .unwrap();
+    assert!(stopped.is_some());
+    assert!(
+        app.pending_leased_deliveries.contains_key(&leased.id),
+        "stopping a queued prompt must never discard an earlier turn's frozen delivery"
+    );
+
+    // Once disk space returns, pump commits the frozen batch durably without
+    // emitting a duplicate unnumbered push, and "run-prev"'s numbered drain delivers it once.
+    disk.execute_batch("DROP TRIGGER reject_delivery_save")
+        .unwrap();
+    let recovered = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap();
+    assert!(
+        recovered.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let prev = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-prev", false, false, 0)
+        .unwrap()
+        .expect("earlier turn's frozen words must be delivered via numbered drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &prev.event;
+    let recovered_bytes: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&recovered_bytes).contains("earlier turn tail"),
+        "expected earlier turn's frozen words after queued prompt stop"
+    );
+}
+
+#[test]
+fn row2840_idle_pump_finishes_frozen_delivery_when_live_run_changes() {
+    let (mut app, leased) = worker_lease();
+    let disk = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+
+    // Freeze an Acknowledged delivery for "run-old" while idle (active_home_prompt_id = None).
+    disk.execute_batch(
+        "CREATE TRIGGER reject_delivery_save BEFORE INSERT ON leased_projection_deliveries BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run-old",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                "old run tail".to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-old", false, false, 0)
+        .is_err());
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // A newer live run starts for the same backing agent while the disk is still full.
+    let request = crate::provider::LaunchProviderRequest::new(
+        &leased.backing_session_id,
+        "dev-stub",
+        "managed-dev-stub",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id(&leased.backing_agent_id)
+    .with_client_interface(crate::provider::ProviderClientInterface::Chariox);
+    let new_run = crate::provider::RuntimeProviderRun::new(
+        "run-new",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "dev-stub:managed-dev-stub:sonnet".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    app.providers_mut().insert_run_for_test(new_run);
+
+    // While disk is still full, the idle pump must retry and fail — never discard.
+    assert!(
+        RemoteLeaseRuntime::new(&mut app)
+            .pump_leased_runtime_projections()
+            .is_err(),
+        "idle pump must not silently drop frozen delivery while disk is full"
+    );
+    assert!(app.pending_leased_deliveries.contains_key(&leased.id));
+
+    // Once disk space returns, the idle pump commits "run-old"'s frozen batch durably
+    // without emitting a duplicate unnumbered push, and "run-old"'s numbered drain delivers it once.
+    disk.execute_batch("DROP TRIGGER reject_delivery_save")
+        .unwrap();
+    let recovered = RemoteLeaseRuntime::new(&mut app)
+        .pump_leased_runtime_projections()
+        .unwrap();
+    assert!(
+        recovered.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let old = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-old", false, false, 0)
+        .unwrap()
+        .expect("old run's frozen words must be delivered via numbered drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &old.event;
+    let recovered_bytes: Vec<u8> = output_chunks
+        .iter()
+        .flat_map(|row| row.bytes.clone())
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&recovered_bytes).contains("old run tail"),
+        "expected old run's frozen words to be delivered when writes succeed again"
     );
 }

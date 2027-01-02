@@ -3897,15 +3897,113 @@ async fn deleting_a_prompted_sub_agent_still_fails_its_delegated_work() {
 /// the agent busy for good.
 #[tokio::test]
 async fn g18_completed_turn_settles_after_a_refused_durable_write() {
+    check_refused_turn_settlement(Refusal::Writer).await;
+}
+
+#[tokio::test]
+async fn row2628_history_full_while_writing_the_answer_keeps_it_exactly_once() {
+    check_refused_turn_settlement(Refusal::History).await;
+}
+
+#[tokio::test]
+async fn row2628_history_full_keeps_the_provider_failure() {
+    check_refused_turn_settlement(Refusal::Failed).await;
+}
+
+#[tokio::test]
+async fn row2628_history_full_for_an_hour_mid_answer_preserves_order() {
+    check_refused_turn_settlement(Refusal::MidAnswer).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_after_refused_answer_recovers_without_redispatch() {
+    check_refused_turn_settlement(Refusal::Restart).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_after_history_retry_does_not_duplicate_the_answer() {
+    check_refused_turn_settlement(Refusal::RestartAfterCommit).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_after_stop_does_not_restore_or_repeat_the_turn() {
+    check_refused_turn_settlement(Refusal::RestartAfterStop).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_after_refused_failure_keeps_the_provider_reason() {
+    check_refused_turn_settlement(Refusal::RestartAfterFailure).await;
+}
+
+#[tokio::test]
+async fn row2628_open_history_during_disk_wait_reads_only_committed_rows() {
+    check_refused_turn_settlement(Refusal::Outline).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_full_waits_beyond_window_for_a_saved_answer() {
+    check_refused_turn_settlement(Refusal::RestartFull).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_full_waits_beyond_window_for_an_incomplete_answer() {
+    check_refused_turn_settlement(Refusal::RestartFullIncomplete).await;
+}
+
+#[tokio::test]
+async fn row2628_stopped_writer_requires_a_restart() {
+    check_refused_turn_settlement(Refusal::Fenced).await;
+}
+
+#[tokio::test]
+async fn row2628_late_poll_is_not_saved_for_a_replacement_prompt() {
+    check_refused_turn_settlement(Refusal::LatePoll).await;
+}
+
+enum Refusal {
+    Fenced,
+    LatePoll,
+    RestartFull,
+    RestartFullIncomplete,
+    Outline,
+    RestartAfterFailure,
+    RestartAfterStop,
+    RestartAfterCommit,
+    Restart,
+    Writer,
+    History,
+    Failed,
+    MidAnswer,
+}
+
+async fn check_refused_turn_settlement(refusal: Refusal) {
+    let history_full = !matches!(refusal, Refusal::Writer);
+    let incomplete = matches!(refusal, Refusal::RestartFullIncomplete);
+    let restart_full = incomplete || matches!(refusal, Refusal::RestartFull);
+    let mid_answer = incomplete || matches!(refusal, Refusal::MidAnswer);
+    let failure = matches!(refusal, Refusal::Failed | Refusal::RestartAfterFailure);
+    let restart = restart_full
+        || matches!(
+            refusal,
+            Refusal::Restart
+                | Refusal::RestartAfterFailure
+                | Refusal::RestartAfterStop
+                | Refusal::RestartAfterCommit
+        );
+    let stopped = matches!(refusal, Refusal::RestartAfterStop);
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
-    let faults =
-        std::env::temp_dir().join(format!("chariox-g18-faults-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir_all(&faults).unwrap();
-    let guard = crate::durable_state::agent_lifecycle::faults::TestFaultDir::set(&faults);
+    let temp = crate::test_support::TestTempDir::new("refused-settlement");
+    let faults = temp.path();
+    let guard = crate::durable_state::agent_lifecycle::faults::TestFaultDir::set(faults);
     let worktree = crate::test_support::TestWorktree::new("g18-refused-settlement");
     let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
-    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon bootstrap should succeed");
+    if mid_answer {
+        // The next finished poll comes from this test. An automatic empty
+        // poll would consume its in-flight identity before the second chunk.
+        app.providers_mut().use_manual_output_polls_for_tests();
+    }
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .unwrap();
@@ -3937,6 +4035,7 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
         Vec::new(),
     )
     .unwrap();
+    let history_store = app.history_store();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
     drop(guard);
@@ -3950,6 +4049,19 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
         .prompt_state_owner
         .active_prompt_for_agent(&snapshot, agent.id())
         .expect("the turn is running");
+    if restart {
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run.id().to_owned()),
+                Some("row2628-delivered".into()),
+            )
+            .unwrap();
+    }
     runtime
         .owned
         .durable_state_store
@@ -3974,29 +4086,303 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
         .push_finished_structured_output_poll_for_test(
             run.id().to_string(),
             Ok(Some(crate::provider::ProviderPromptSignalBatch {
-                prompt_completed: true,
+                chunks: if history_full {
+                    vec![crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: Some("assistant-final".to_string()),
+                        bytes: b"final output".to_vec(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                prompt_completed: !mid_answer,
+                explicit_provider_error: failure,
+                terminal_failure: failure.then(|| "provider stopped unexpectedly".to_string()),
+
                 ..crate::provider::ProviderPromptSignalBatch::default()
             })),
         );
-    std::fs::write(faults.join("writer-fail"), "").unwrap();
+    if matches!(refusal, Refusal::LatePoll) {
+        runtime
+            .check_late_poll_for_test(session.id(), agent.id(), run.id(), &prompt)
+            .await;
+        return;
+    }
+    let history = &runtime.owned.operational_history_store;
+    let db = rusqlite::Connection::open(history.path()).unwrap();
+    let copies = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM history_events WHERE session_id=?1 AND content='final output'",
+            [session.id()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    if history_full {
+        // Force new pages specifically in the transaction containing the answer.
+        db.execute_batch(
+            "CREATE TABLE answer_padding(payload BLOB);
+             CREATE TRIGGER require_answer_space AFTER INSERT ON history_events
+             WHEN NEW.content='final output'
+             BEGIN INSERT INTO answer_padding VALUES(zeroblob(524288)); END;",
+        )
+        .unwrap();
+        history.limit_next_output_pages_for_test();
+    } else {
+        std::fs::write(faults.join("writer-fail"), "").unwrap();
+    }
     let pumped = runtime
         .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(
-        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
-    ))
-    .await;
-    // Whether the refusal hits the signal itself or its deferred settlement,
-    // the completed turn must stay pending.
-    let deferred = runtime
-        .settle_owned_provider_prompt(session.id(), run.id(), false, false, false)
+    if history_full {
+        if mid_answer {
+            pumped.unwrap();
+            // An outline read can consume the failed job before the next poll.
+            assert!(matches!(
+                runtime.flush_provider_history(run.id()).await,
+                Err(crate::error::DaemonError::StorageFull { .. })
+            ));
+            history.limit_next_output_pages_for_test();
+            let result = runtime
+                .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+                .await;
+            assert!(matches!(
+                result,
+                Err(crate::error::DaemonError::StorageFull { .. })
+            ));
+        } else {
+            assert!(matches!(
+                pumped,
+                Err(crate::error::DaemonError::StorageFull { .. })
+            ));
+        }
+        assert!(history.observed_full_for_test(), "expected SQLITE_FULL");
+        assert_eq!(copies(), 0);
+        let visible = runtime.owned.build_session_snapshot(session.id()).unwrap();
+        let activity = runtime.agent_activity_for_session(&visible);
+        assert!(matches!(
+            activity[agent.id()]
+                .liveness
+                .waiting_on
+                .as_ref()
+                .and_then(|wait| wait.resource.as_ref()),
+            Some(crate::runtime::process_resources::WaitReason::Disk)
+        ));
+        if matches!(refusal, Refusal::Fenced) {
+            runtime.owned.durable_state_store.fence_writer().unwrap();
+            let activity = runtime.agent_activity_for_session(&visible);
+            let detail = &activity[agent.id()]
+                .liveness
+                .waiting_on
+                .as_ref()
+                .unwrap()
+                .detail;
+            assert!(detail.contains("restart Chariox"), "{detail}");
+            return;
+        }
+        if matches!(refusal, Refusal::Outline) {
+            for _ in 0..2 {
+                crate::runtime::history_executor::execute_history_request(
+                    history_store.clone(),
+                    runtime.owned.operational_history_store.clone(),
+                    &runtime,
+                    &runtime.owned.config_projection,
+                    crate::local::LocalDaemonRequest::GetSessionHistoryOutline(
+                        crate::local::GetSessionHistoryOutlineRequest {
+                            session_id: session.id().into(),
+                            agent_ids: Some(vec![agent.id().into()]),
+                            latest_prompt_count: Some(4),
+                            cursor: None,
+                            after_sequence: None,
+                            include_prefetched_content: true,
+                        },
+                    ),
+                )
+                .await
+                .expect("history remains readable while the writer waits");
+                assert_eq!(copies(), 0, "a read must not retry a refused write");
+            }
+        }
+        if restart {
+            if stopped {
+                let cancelled = runtime
+                    .owned
+                    .cancel_local_prompt(session.id(), agent.id(), attachment.id())
+                    .unwrap()
+                    .expect("Stop accepted");
+                assert_eq!(
+                    cancelled.cancellation.prompt.status(),
+                    crate::session::PromptStatus::Cancelling
+                );
+            }
+            if matches!(refusal, Refusal::RestartAfterCommit) {
+                runtime.flush_provider_history(run.id()).await.unwrap();
+                assert_eq!(copies(), 1);
+            }
+            // Three completed turns left uncleared by a crash. The fourth
+            // slot is the real active answer and must survive the same boot.
+            if matches!(refusal, Refusal::Restart) {
+                runtime.fill_stale_answer_slots_for_test();
+            }
+            drop(runtime);
+            drop(app);
+            let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+            let mut restored = owned_runtime_state(&app).await;
+            if matches!(refusal, Refusal::Restart) {
+                restored.assert_stale_answer_slots_reclaimed_for_test();
+            }
+            use crate::durable_state::storage_full::{tests as full, DurableWriterCondition};
+            if restart_full {
+                let store = &mut restored.owned.durable_state_store;
+                full::limit_writer_pages(store);
+                full::fill(store);
+                full::wait_for(store, DurableWriterCondition::StorageFull);
+            }
+            let targets = restored.durable_restart_recovery_targets();
+            assert!(
+                targets.contains(&(session.id().into(), agent.id().into(), prompt.id().into())),
+                "{targets:?}"
+            );
+            let queued = Default::default();
+            let window = if restart_full {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(100)
+            };
+            let mut recovering = Box::pin(restored.drive_durable_restart_recovery(
+                &targets,
+                &queued,
+                window,
+                std::time::Duration::from_millis(10),
+            ));
+            if restart_full {
+                // Expiry must neither interrupt the saved answer nor leave a
+                // partly saved turn cancelling while the writer is blocked.
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut recovering)
+                        .await
+                        .is_err(),
+                    "storage wait expired with the recovery window"
+                );
+                let snapshot = restored.owned.build_session_snapshot(session.id()).unwrap();
+                assert_ne!(
+                    snapshot
+                        .active_prompt_for_agent(agent.id())
+                        .unwrap()
+                        .status(),
+                    crate::session::PromptStatus::Cancelling
+                );
+                let store = &restored.owned.durable_state_store;
+                full::free(store);
+                full::wait_for(store, DurableWriterCondition::Writable);
+            }
+            let recovery = tokio::time::timeout(std::time::Duration::from_secs(10), recovering)
+                .await
+                .expect("settlement after space returned");
+            assert_eq!(
+                recovery.finished_local_prompts_ended,
+                usize::from(!stopped && !incomplete),
+                "{recovery:?}"
+            );
+            if stopped {
+                assert_eq!(
+                    recovery.cancelled_local_prompts_finalized, 1,
+                    "{recovery:?}"
+                );
+                assert_eq!(recovery.unrecoverable_local_prompts_cancelled, 0);
+            }
+            if incomplete {
+                assert_eq!(
+                    recovery.unrecoverable_local_prompts_cancelled, 1,
+                    "{recovery:?}"
+                );
+            }
+            assert_eq!(
+                recovery.accepted_local_redispatched
+                    + recovery.uncertain_original_redispatched
+                    + recovery.provider_continuations_dispatched
+                    + recovery.provider_continuations_in_flight,
+                0
+            );
+            let snapshot = restored.owned.build_session_snapshot(session.id()).unwrap();
+            assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
+            assert_eq!(copies(), i64::from(!stopped));
+            if failure {
+                let activity = restored.agent_activity_for_session(&snapshot);
+                let completed = activity[agent.id()].last_completed_turn.as_ref().unwrap();
+                assert_eq!(
+                    completed.settlement_status,
+                    crate::git_observer::CompletedTurnSettlementStatus::Failed
+                );
+                assert_eq!(
+                    completed.provider_termination.as_ref().unwrap().reason,
+                    "provider stopped unexpectedly"
+                );
+            }
+            return;
+        }
+        if mid_answer {
+            tokio::time::pause();
+            for _ in 0..60 {
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                history.limit_next_output_pages_for_test();
+                let ready =
+                    runtime.take_ready_provider_output_run_ids(crate::session::unix_epoch_ms());
+                assert!(ready.contains(run.id()));
+                // This stub normally uses the PTY pump. Feed its scripted
+                // chunks through the same structured entry point as the first.
+                let refused = runtime
+                    .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+                    .await;
+                assert!(matches!(
+                    refused,
+                    Err(crate::error::DaemonError::StorageFull { .. })
+                ));
+                assert_eq!(copies(), 0);
+            }
+            tokio::time::advance(std::time::Duration::from_secs(60)).await;
+            tokio::time::resume();
+            runtime
+                .owned
+                .structured_output_records
+                .mark_poll_enqueued(run.id(), Some(prompt.id().to_owned()));
+            runtime
+                .owned
+                .provider_store
+                .write()
+                .push_finished_structured_output_poll_for_test(
+                    run.id().to_string(),
+                    Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                        chunks: vec![crate::provider::ProviderPromptChunk {
+                            kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                            merge_key: Some("assistant-end".to_string()),
+                            bytes: b"second fragment".to_vec(),
+                        }],
+                        prompt_completed: true,
+                        ..crate::provider::ProviderPromptSignalBatch::default()
+                    })),
+                );
+            runtime
+                .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+                .await
+                .unwrap();
+        }
+    } else {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+        ))
         .await;
-    assert!(
-        pumped.is_err() || deferred.is_err(),
-        "the refused write is reported"
-    );
-    std::fs::remove_file(faults.join("writer-fail")).unwrap();
-
+        // Whether the refusal hits the signal itself or its deferred settlement,
+        // the completed turn must stay pending.
+        let deferred = runtime
+            .settle_owned_provider_prompt(session.id(), run.id(), false, false, false)
+            .await;
+        assert!(
+            pumped.is_err() || deferred.is_err(),
+            "the refused write is reported"
+        );
+        std::fs::remove_file(faults.join("writer-fail")).unwrap();
+    }
     // No new provider signal arrives: only the kernel's own retry can settle
     // it, through the ready-run pump the runtime loop drives.
     let active = |runtime: &KernelRuntimeState| {
@@ -4018,10 +4404,6 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
             runtime.pump_ready_provider_output_run(&ready).await;
         }
     }
-    assert!(
-        !active(&runtime),
-        "the completed turn settles once the writer recovers"
-    );
     let task = runtime
         .owned
         .durable_state_store
@@ -4030,8 +4412,39 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
         .into_iter()
         .find(|t| t.prompt_id == prompt.id())
         .unwrap();
+    if history_full {
+        runtime.flush_provider_history(run.id()).await.unwrap();
+        assert_eq!(
+            (
+                copies(),
+                active(&runtime),
+                task.state == ExecutionState::Working
+            ),
+            (1, false, false),
+            "expected one answer, no active prompt and no Working task after space returns"
+        );
+    }
+    if mid_answer {
+        let fragments: Vec<String> = db.prepare("SELECT content FROM history_events WHERE session_id=?1 AND content IN ('final output','second fragment') ORDER BY sequence").unwrap()
+            .query_map([session.id()],|row| row.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(fragments, ["final output", "second fragment"]);
+    }
+    if failure {
+        let state = runtime.owned.session_snapshot(session.id()).unwrap();
+        let activity = runtime.agent_activity_for_session(&state);
+        let completed = activity[agent.id()].last_completed_turn.as_ref().unwrap();
+        assert_eq!(
+            completed.settlement_status,
+            crate::git_observer::CompletedTurnSettlementStatus::Failed
+        );
+        let termination = completed.provider_termination.as_ref().unwrap();
+        assert_eq!(termination.reason, "provider stopped unexpectedly");
+    }
+    assert!(
+        !active(&runtime),
+        "the completed turn settles once the writer recovers"
+    );
     assert_ne!(task.state, ExecutionState::Working, "{task:?}");
-    let _ = std::fs::remove_dir_all(&faults);
 }
 
 /// Row 1477 Blocker #1 (RC1.1): a mid-turn output batch while an MCP runtime tool call is in

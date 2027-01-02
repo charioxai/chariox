@@ -54,6 +54,10 @@ impl KernelRuntimeState {
                 .mark_output_ready(run_id.clone());
             ready.insert(run_id);
         }
+        self.owned.provider_storage_waits.ready_runs(
+            &mut ready,
+            self.owned.durable_state_store.writer_condition(),
+        );
         ready
     }
 
@@ -67,6 +71,7 @@ impl KernelRuntimeState {
 
     async fn pump_ready_provider_output_run_inner(&self, run_id: &str) {
         let Ok(run) = self.owned.provider_store.get_run(run_id) else {
+            self.owned.provider_storage_waits.clear(run_id);
             self.owned.structured_output_records.clear(run_id);
             return;
         };

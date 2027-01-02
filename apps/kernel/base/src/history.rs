@@ -700,7 +700,7 @@ struct OperationalHistoryWriteRecord {
 #[derive(Debug)]
 struct OperationalHistoryWriteRequest {
     records: Vec<OperationalHistoryWriteRecord>,
-    response: mpsc::Sender<Result<(), String>>,
+    response: mpsc::Sender<Result<(), DaemonError>>,
 }
 
 #[derive(Debug)]
@@ -712,6 +712,10 @@ struct OperationalHistoryWriter {
 
 #[derive(Debug, Default)]
 struct OperationalHistoryWriterHealth {
+    #[cfg(any(test, feature = "test-support"))]
+    limit_next_output: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    refused_full: AtomicBool,
     committed_batches: AtomicU64,
     committed_records: AtomicU64,
     max_batch_records: AtomicU64,
@@ -1422,6 +1426,19 @@ impl OperationalHistoryStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn observed_full_for_test(&self) -> bool {
+        self.writer.health.refused_full.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn limit_next_output_pages_for_test(&self) {
+        self.writer
+            .health
+            .limit_next_output
+            .store(true, Ordering::Release);
+    }
+
     pub fn append_many(&self, events: &[HistoryEvent]) -> Result<(), DaemonError> {
         if events.is_empty() || !self.capture_enabled() {
             return Ok(());
@@ -1460,7 +1477,7 @@ impl OperationalHistoryStore {
     fn enqueue_history_records(
         &self,
         records: Vec<OperationalHistoryWriteRecord>,
-    ) -> Result<Receiver<Result<(), String>>, DaemonError> {
+    ) -> Result<Receiver<Result<(), DaemonError>>, DaemonError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .sender
@@ -1475,7 +1492,7 @@ impl OperationalHistoryStore {
 
     fn await_history_write(
         &self,
-        response: Receiver<Result<(), String>>,
+        response: Receiver<Result<(), DaemonError>>,
     ) -> Result<(), DaemonError> {
         let await_commit = || response.recv();
         let reply = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -1485,9 +1502,7 @@ impl OperationalHistoryStore {
         } else {
             await_commit()
         };
-        reply
-            .map_err(|error| history_writer_error(error.to_string()))?
-            .map_err(history_writer_error)
+        reply.map_err(|error| history_writer_error(error.to_string()))?
     }
 
     // Caller holds the projection mutex. Every previously queued record is
@@ -1515,6 +1530,16 @@ fn run_operational_history_writer(
 ) {
     while let Ok(first) = receiver.recv() {
         let batch = collect_ready_history_batch(first, || receiver.try_recv().ok());
+        #[cfg(any(test, feature = "test-support"))]
+        let limited = batch
+            .iter()
+            .flat_map(|request| &request.records)
+            .any(|record| record.event.kind == HistoryEventKind::ProviderOutput)
+            && health.limit_next_output.swap(false, Ordering::AcqRel);
+        #[cfg(any(test, feature = "test-support"))]
+        if limited {
+            connection.execute_batch("PRAGMA max_page_count=1").unwrap();
+        }
         commit_operational_history_batch(
             &mut connection,
             batch,
@@ -1522,6 +1547,12 @@ fn run_operational_history_writer(
             &projector,
             &committed_revision,
         );
+        #[cfg(any(test, feature = "test-support"))]
+        if limited {
+            connection
+                .execute_batch("PRAGMA max_page_count=2147483646")
+                .unwrap();
+        }
     }
 }
 
@@ -1629,7 +1660,11 @@ fn commit_operational_history_batch(
             }
         }
         Err(error) => {
-            send_operational_history_batch_error(batch, error.to_string());
+            #[cfg(any(test, feature = "test-support"))]
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                health.refused_full.store(true, Ordering::Release);
+            }
+            send_operational_history_batch_error(batch, error);
         }
     }
 }
@@ -1670,10 +1705,15 @@ fn retry_while_busy(
 
 fn send_operational_history_batch_error(
     batch: Vec<OperationalHistoryWriteRequest>,
-    message: String,
+    error: rusqlite::Error,
 ) {
     for request in batch {
-        let _ = request.response.send(Err(message.clone()));
+        let failure = if crate::durable_state::storage_full::is_storage_full(&error) {
+            DaemonError::StorageFull { volume: None }
+        } else {
+            history_writer_error(error.to_string())
+        };
+        let _ = request.response.send(Err(failure));
     }
 }
 

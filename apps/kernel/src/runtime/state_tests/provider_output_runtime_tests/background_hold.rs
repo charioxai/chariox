@@ -2862,3 +2862,214 @@ async fn row1899_a_turn_is_not_held_for_the_wait_of_the_turn_before_it() {
         ExecutionState::Waiting
     );
 }
+
+#[tokio::test]
+async fn row2840_a_worker_waits_for_the_notification_text_before_reporting_its_end() {
+    let team = child_with_a_call_running("leased-notification-write").await;
+    team.runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&team.child_run);
+    let probe = team
+        .runtime
+        .observe_provider_history_write_for_test(&team.child_run);
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms()),
+                    text_chunk("last words"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.reached.notified())
+        .await
+        .unwrap();
+    let release =
+        team.runtime
+            .release_tasks_held_for_notification(&team.room, &team.child, &team.child_run);
+    tokio::pin!(release);
+    let early = futures_util::poll!(&mut release).is_ready();
+    probe.resume.notify_one();
+    assert!(
+        !early,
+        "worker reported completion with text still in memory"
+    );
+    release.await.unwrap();
+    assert!(probe.released.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn row2840_a_real_refusal_blocks_both_releases_until_the_exact_write_lands() {
+    let team = child_with_a_call_running("leased-notification-refused").await;
+    let owned = &team.runtime.owned;
+    owned
+        .provider_run_projection
+        .mark_leased_provider_run(&team.child_run);
+    owned
+        .room_secret_observations
+        .register(&team.room, "vault-secret-row2840")
+        .unwrap();
+    let history = &owned.operational_history_store;
+    let disk = rusqlite::Connection::open(history.path()).unwrap();
+    disk.execute_batch(
+        "CREATE TRIGGER reject_notification BEFORE INSERT ON history_events
+        WHEN NEW.content LIKE '%refused words%' BEGIN SELECT RAISE(ABORT,'refused'); END;",
+    )
+    .unwrap();
+    let entries = owned.prepare_history_entries(
+        &team.room,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &team.room,
+            &team.child_run,
+            Some(&team.child),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            "refused words vault-secret-row2840".to_owned(),
+        )],
+    );
+    assert_eq!(entries.len(), 1);
+    let event = crate::history::HistoryEvent::transcript(
+        entries[0].sequence.expect("sequence reserved"),
+        &entries[0].entry,
+        entries[0].context.clone(),
+    );
+    let lease = team
+        .runtime
+        .reserve_provider_history(&team.child_run, true)
+        .await
+        .unwrap();
+    team.runtime.enqueue_provider_history(entries, lease);
+    for _ in 0..2 {
+        assert!(team
+            .runtime
+            .release_tasks_held_for_notification(&team.room, &team.child, &team.child_run)
+            .await
+            .is_err());
+    }
+    assert!(
+        team.runtime
+            .flush_provider_history(&team.child_run)
+            .await
+            .is_err(),
+        "run flush must keep failing while leased output is refused"
+    );
+    disk.execute_batch("DROP TRIGGER reject_notification")
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while history.flush_leased_answer().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writer did not recover"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Recovery retries the single refused TranscriptBatch once so Vault secret
+    // scrubbing runs identically and the event is stored exactly once.
+    team.runtime
+        .release_tasks_held_for_notification(&team.room, &team.child, &team.child_run)
+        .await
+        .unwrap();
+    team.runtime
+        .flush_session_provider_history(&team.room)
+        .await
+        .unwrap();
+    assert!(history.leased_output_saved(&[event.sequence]).unwrap());
+    let saved_count: i64 = disk
+        .query_row(
+            "SELECT COUNT(*) FROM history_events WHERE sequence = ?1",
+            [event.sequence as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved_count, 1, "refused leased event must be stored once");
+    let saved_content: String = disk
+        .query_row(
+            "SELECT content FROM history_events WHERE sequence = ?1",
+            [event.sequence as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        saved_content.contains("refused words"),
+        "expected recovered output text, got: {saved_content}"
+    );
+    assert!(
+        !saved_content.contains("vault-secret-row2840"),
+        "recovered refused leased output must remain scrubbed: {saved_content}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2840_non_leased_history_write_failure_does_not_poison_later_flushes() {
+    let team = team_with("row2840-non-leased-transient-history-failure", None, false).await;
+    let owned = &team.runtime.owned;
+    let local_run = "local-non-leased-run";
+    let history = owned.operational_history_store.clone();
+    let disk = rusqlite::Connection::open(history.path()).unwrap();
+    disk.execute_batch(
+        "CREATE TRIGGER reject_local_once BEFORE INSERT ON history_events \
+         WHEN NEW.content = 'transient fail' \
+         BEGIN SELECT RAISE(ABORT, 'disk transiently full'); END;",
+    )
+    .unwrap();
+    let entries = owned.prepare_history_entries(
+        &team.room,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &team.room,
+            local_run,
+            None,
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            "transient fail".to_owned(),
+        )],
+    );
+    let lease = team
+        .runtime
+        .reserve_provider_history(local_run, true)
+        .await
+        .unwrap();
+    team.runtime.enqueue_provider_history(entries, lease);
+    assert!(
+        team.runtime
+            .flush_provider_history(local_run)
+            .await
+            .is_err(),
+        "first flush reports the transient write failure"
+    );
+
+    disk.execute_batch("DROP TRIGGER reject_local_once")
+        .unwrap();
+    let recovered_entries = owned.prepare_history_entries(
+        &team.room,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &team.room,
+            local_run,
+            None,
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            "recovered local words".to_owned(),
+        )],
+    );
+    let lease = team
+        .runtime
+        .reserve_provider_history(local_run, true)
+        .await
+        .unwrap();
+    team.runtime
+        .enqueue_provider_history(recovered_entries, lease);
+    team.runtime
+        .flush_provider_history(local_run)
+        .await
+        .expect("subsequent flush on non-leased run must succeed after disk recovers");
+    team.runtime
+        .flush_session_provider_history(&team.room)
+        .await
+        .expect("session history flush must not remain poisoned by a non-leased transient error");
+}

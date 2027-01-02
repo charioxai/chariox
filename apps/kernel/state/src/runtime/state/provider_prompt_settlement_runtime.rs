@@ -25,6 +25,17 @@ impl KernelRuntimeState {
             || self
                 .owned
                 .prompt_completion_settlement_pending(provider_run_id);
+        let settling_prompt = completed
+            .then(|| {
+                let run = self.owned.provider_store.get_run(provider_run_id).ok()?;
+                self.owned
+                    .active_prompt_transcript_metadata_for_agent(
+                        session_id,
+                        run.agent_instance_id(),
+                    )
+                    .prompt_id
+            })
+            .flatten();
         let settled = self
             .settle_owned_provider_prompt_once(
                 session_id,
@@ -34,15 +45,33 @@ impl KernelRuntimeState {
                 force,
             )
             .await;
-        let refused_write = matches!(
-            &settled,
-            Err(DaemonError::LocalTransport { operation, .. }) if operation.starts_with("agent.lifecycle")
-        );
+        // A full store reports StorageFull directly, without the lifecycle
+        // operation name. The provider will not send another completion.
+        let refused_write = matches!(&settled, Err(DaemonError::StorageFull { .. }))
+            || matches!(
+                &settled,
+                Err(DaemonError::LocalTransport { operation, .. }) if operation.starts_with("agent.lifecycle")
+            );
         if refused_write && completed {
             // G18: the provider's completion signal is consumed; retry this
             // settlement so a refused durable write does not leave the agent
             // busy after the writer recovers.
-            self.owned.retry_failed_prompt_settlement(provider_run_id);
+            let full = matches!(&settled, Err(DaemonError::StorageFull { .. }));
+            if full
+                && !self
+                    .defer_for_storage(
+                        session_id,
+                        provider_run_id,
+                        settling_prompt.as_deref(),
+                        Vec::new(),
+                        true,
+                    )
+                    .await
+            {
+                return settled;
+            }
+            self.owned
+                .retry_failed_prompt_settlement(provider_run_id, full);
         }
         if settled.is_ok() {
             if let Err(error) = self.adopt_pending_provider_turn(session_id, provider_run_id) {
@@ -318,6 +347,50 @@ impl KernelRuntimeState {
                 cancelled_prompt: false,
                 started_next_prompt: false,
             });
+        }
+        // A retry can reach settlement directly after the ordered writer
+        // committed the refused rows. Never turn a provider failure into success.
+        if settlement_pending {
+            let prompt_id = Some(active_prompt.id().to_owned());
+            let output = &owned.structured_output_records;
+            if let Some(deferred) = output.terminal_outcome(provider_run_id, &prompt_id) {
+                if active_prompt.status() != crate::session::PromptStatus::Cancelling {
+                    if owned
+                        .provider_store
+                        .output_publication_pending(provider_run_id)
+                    {
+                        return Ok(crate::app::ProviderRunExitSessionSummary {
+                            had_active_prompt: true,
+                            cancelled_prompt: false,
+                            started_next_prompt: false,
+                        });
+                    }
+                    let settled = self
+                        .fail_owned_provider_prompt_with_termination_if_matches(
+                            session_id,
+                            provider_run_id,
+                            &deferred.message,
+                            deferred.suppressed_failure_output,
+                            prompt_id.as_deref(),
+                            deferred.termination,
+                            deferred.outcome,
+                        )
+                        .await?;
+                    output.finish_terminal_outcome(provider_run_id, &prompt_id);
+                    return Ok(crate::app::ProviderRunExitSessionSummary {
+                        had_active_prompt: true,
+                        cancelled_prompt: settled,
+                        started_next_prompt: owned
+                            .prompt_state_owner
+                            .active_prompt_for_agent(
+                                &owned.session_store.get_session(session_id)?,
+                                &agent_id,
+                            )
+                            .is_some_and(|p| p.id() != active_prompt.id()),
+                    });
+                }
+                output.finish_terminal_outcome(provider_run_id, &prompt_id);
+            }
         }
         // Row 1477: bound how long a turn may sit in `Settling` with zero in-flight runtime tools.
         // Once the deadline expires, complete if completion or response output arrived, else fail

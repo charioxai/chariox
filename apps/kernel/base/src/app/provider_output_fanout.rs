@@ -40,6 +40,7 @@ pub struct ProviderOutputFanout {
 enum HistoryRow<'a> {
     /// A row of its own.
     Append,
+    Leased(&'a str),
     /// One row per merge key, which holds this text and keeps its place.
     ReplaceWith(&'a str),
 }
@@ -151,6 +152,7 @@ impl ProviderOutputFanout {
             HistoryRow::Append,
             false,
         )
+        .expect("only a leased answer requires a history receipt")
     }
 
     /// A reply streamed as it is written: clients get `delta`, while one
@@ -227,7 +229,36 @@ impl ProviderOutputFanout {
             sent.as_bytes(),
             HistoryRow::ReplaceWith(stored),
             replaces,
-        );
+        )
+        .expect("only a leased answer requires a history receipt");
+    }
+
+    pub(super) fn fan_out_projection(
+        &self,
+        session_id: &str,
+        run: &str,
+        agent: &str,
+        chunk: &crate::transport::relay_peer::RelayProjectedOutputChunk,
+        recipients: Vec<String>,
+        event_id: &str,
+    ) -> Result<(), crate::error::DaemonError> {
+        let history = if chunk.kind == TerminalOutputKind::ProviderOutput {
+            HistoryRow::Leased(event_id)
+        } else {
+            HistoryRow::Append
+        };
+        self.fan_out_stored(
+            session_id,
+            run,
+            Some(agent),
+            chunk.kind.clone(),
+            chunk.merge_key.clone(),
+            recipients,
+            &chunk.bytes,
+            history,
+            false,
+        )
+        .map(drop)
     }
 
     #[allow(
@@ -245,7 +276,7 @@ impl ProviderOutputFanout {
         bytes: &[u8],
         history: HistoryRow<'_>,
         replaces: bool,
-    ) -> TerminalOutputRecord {
+    ) -> Result<TerminalOutputRecord, crate::error::DaemonError> {
         // The words of a phone call stay out of the Room (row 1967).
         let prompt = agent_id.and_then(|agent_id| {
             let session = self.session_store.get_session(session_id).ok()?;
@@ -303,7 +334,7 @@ impl ProviderOutputFanout {
             }
         }
         if bounded_bytes.is_empty() {
-            return TerminalOutputRecord {
+            return Ok(TerminalOutputRecord {
                 record_id: None,
                 sequence: None,
                 sequence_end: None,
@@ -323,21 +354,10 @@ impl ProviderOutputFanout {
                 external_observation_metadata: None,
                 replaces: false,
                 continues_replacement: false,
-            };
+            });
         }
         let mut prompt_metadata =
             self.active_prompt_transcript_metadata_for_agent(session_id, agent_id);
-        if let (TerminalOutputKind::ProviderOutput, Some(agent_id)) = (&kind, agent_id) {
-            // Row 1248: read aloud as it is written.
-            self.voice_replies.publish_for_prompt(
-                session_id,
-                agent_id,
-                prompt_metadata.prompt_id.as_deref(),
-                merge_key.as_deref(),
-                &delta_bytes,
-                replaces,
-            );
-        }
         let recipient_attachment_ids = if kind == TerminalOutputKind::ProviderTerminal {
             self.agent_owner_recipient_attachment_ids(agent_id, recipient_attachment_ids)
         } else {
@@ -363,7 +383,7 @@ impl ProviderOutputFanout {
                 }
             }
             let text = match history {
-                HistoryRow::Append => text,
+                HistoryRow::Append | HistoryRow::Leased(_) => text,
                 HistoryRow::ReplaceWith(text) => text.to_string(),
             };
             let entry = SessionHistoryEntry::provider_output(
@@ -378,6 +398,21 @@ impl ProviderOutputFanout {
             .with_source_attachment_id(prompt_metadata.source_attachment_id.clone());
             let stored = match history {
                 HistoryRow::Append => self.append_history_entry(session_id, entry),
+                HistoryRow::Leased(id) => {
+                    let entry = bounded_history_entry(entry).ok_or_else(|| {
+                        crate::error::DaemonError::SessionHistoryFailed {
+                            session_id: Some(session_id.to_owned()),
+                            operation: "save leased answer",
+                            message: "The answer could not be stored. The worker retains it."
+                                .into(),
+                        }
+                    })?;
+                    let context = self.history_context(&entry);
+                    let event = self
+                        .operational_history_store
+                        .append_leased_answer(id, &entry, context)?;
+                    self.note_appended_entry(session_id, &entry, &event)
+                }
                 HistoryRow::ReplaceWith(_) => self.replace_history_row(session_id, entry),
             };
             match stored {
@@ -386,6 +421,17 @@ impl ProviderOutputFanout {
                 StoredHistoryRow::KeptInTurnOf(launch) => prompt_metadata = launch,
                 StoredHistoryRow::Replaced | StoredHistoryRow::NotStored => {}
             }
+        }
+        if let (TerminalOutputKind::ProviderOutput, Some(agent_id)) = (&kind, agent_id) {
+            // Row 1248: read aloud as it is written.
+            self.voice_replies.publish_for_prompt(
+                session_id,
+                agent_id,
+                prompt_metadata.prompt_id.as_deref(),
+                merge_key.as_deref(),
+                &delta_bytes,
+                replaces,
+            );
         }
         let notify_trace = kind != TerminalOutputKind::ProviderTerminal;
         let recipient_attachment_ids: std::sync::Arc<[String]> = recipient_attachment_ids.into();
@@ -422,7 +468,7 @@ impl ProviderOutputFanout {
         if notify_trace {
             self.notify_metaagent_trace_activity(session_id, agent_id);
         }
-        record
+        Ok(record)
     }
 
     fn active_prompt_transcript_metadata_for_agent(
@@ -770,6 +816,52 @@ impl ProviderOutputFanout {
         }
     }
 
+    fn history_context(
+        &self,
+        entry: &SessionHistoryEntry,
+    ) -> crate::history::HistoryEventTurnContext {
+        crate::app::HistoryEventContextResolver::new(
+            self.provider_store.clone(),
+            self.session_store.clone(),
+            self.prompt_state_owner.clone(),
+            self.active_turns.clone(),
+            self.agent_store.clone(),
+            self.provider_run_projection.clone(),
+        )
+        .resolve(entry)
+    }
+    fn note_appended_entry(
+        &self,
+        session_id: &str,
+        entry: &SessionHistoryEntry,
+        event: &crate::history::HistoryEvent,
+    ) -> StoredHistoryRow {
+        let stored_sequence = (event.sequence > 0).then_some(event.sequence);
+        if is_unread_output_history_entry(entry) {
+            if let Some(agent_id) = entry.agent_id.as_deref() {
+                let _ = self
+                    .session_store
+                    .note_agent_output(session_id, agent_id, stored_sequence);
+            }
+        }
+        if self.archive_enabled && stored_sequence.is_some() {
+            if let Err(error) = self
+                .operational_history_store
+                .enqueue_archive_events(std::slice::from_ref(event))
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "failed to enqueue history archive event",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+        stored_sequence.map_or(StoredHistoryRow::NotStored, StoredHistoryRow::Appended)
+    }
+
     fn append_history_entry(
         &self,
         session_id: &str,
@@ -789,15 +881,7 @@ impl ProviderOutputFanout {
             );
             return StoredHistoryRow::NotStored;
         }
-        let context = crate::app::HistoryEventContextResolver::new(
-            self.provider_store.clone(),
-            self.session_store.clone(),
-            self.prompt_state_owner.clone(),
-            self.active_turns.clone(),
-            self.agent_store.clone(),
-            self.provider_run_projection.clone(),
-        )
-        .resolve(&entry);
+        let context = self.history_context(&entry);
         match self
             .operational_history_store
             .keep_background_tool_row_in_its_turn(&entry, &context)
@@ -827,34 +911,7 @@ impl ProviderOutputFanout {
             .operational_history_store
             .append_transcript(&entry, context)
         {
-            Ok(event) => {
-                let stored_sequence = (event.sequence > 0).then_some(event.sequence);
-                if is_unread_output_history_entry(&entry) {
-                    if let Some(agent_id) = entry.agent_id.as_deref() {
-                        let _ = self.session_store.note_agent_output(
-                            session_id,
-                            agent_id,
-                            stored_sequence,
-                        );
-                    }
-                }
-                if self.archive_enabled && stored_sequence.is_some() {
-                    if let Err(error) = self
-                        .operational_history_store
-                        .enqueue_archive_events(std::slice::from_ref(&event))
-                    {
-                        crate::logging::warn_with_fields(
-                            "daemon.history",
-                            "failed to enqueue history archive event",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "error": error.to_string(),
-                            }),
-                        );
-                    }
-                }
-                stored_sequence.map_or(StoredHistoryRow::NotStored, StoredHistoryRow::Appended)
-            }
+            Ok(event) => self.note_appended_entry(session_id, &entry, &event),
             Err(error) => {
                 crate::logging::warn_with_fields(
                     "daemon.history",

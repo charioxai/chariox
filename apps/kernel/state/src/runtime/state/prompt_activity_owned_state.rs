@@ -1304,6 +1304,7 @@ impl KernelRuntimeOwnedState {
         observed_at_ms: Option<u64>,
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
     ) -> bool {
+        let was_waiting = self.provider_storage_waits.clear(provider_run_id);
         self.provider_output_deadlines.clear(provider_run_id);
         self.structured_output_records
             .clear_lost_history_writes(provider_run_id);
@@ -1325,6 +1326,9 @@ impl KernelRuntimeOwnedState {
         // the reporter's barrier across that window, so publish a second change only after the
         // turn has been cleared by the completed settlement path.
         if let Some(turn) = active_turn.as_ref() {
+            if was_waiting {
+                self.publish_storage_wait_change(&turn.session_id);
+            }
             if let Err(error) = self.record_session_activity(
                 &turn.session_id,
                 observed_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),
@@ -1602,7 +1606,7 @@ impl KernelRuntimeOwnedState {
     /// G18: the provider's completion signal is consumed when its settlement
     /// fails (a durable write refused). Keep the completed turn pending and
     /// retry it, so the agent does not stay busy after the writer recovers.
-    pub fn retry_failed_prompt_settlement(&self, provider_run_id: &str) {
+    pub fn retry_failed_prompt_settlement(&self, provider_run_id: &str, full: bool) {
         self.active_turns.mark_settling(provider_run_id);
         self.prompt_activity
             .write()
@@ -1622,7 +1626,12 @@ impl KernelRuntimeOwnedState {
                 active_tool_output: Default::default(),
                 active_background_tools: Default::default(),
             });
-        self.schedule_provider_output_check_after(provider_run_id, FAILED_SETTLEMENT_RETRY_DELAY);
+        if !full {
+            self.schedule_provider_output_check_after(
+                provider_run_id,
+                FAILED_SETTLEMENT_RETRY_DELAY,
+            );
+        }
     }
 
     pub fn note_prompt_settlement_requested(&self, provider_run_id: &str) {
