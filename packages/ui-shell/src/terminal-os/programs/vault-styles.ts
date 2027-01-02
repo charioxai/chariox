@@ -38,7 +38,7 @@ export const vaultStyles = `
 .terminal-os .vault-entry-detail dl > div, .terminal-os .vault-delete-confirm dl > div { display: grid; grid-template-columns: calc(var(--px) * 136) minmax(0, 1fr); align-items: center; gap: var(--density-gap); min-height: var(--density-row); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
 .terminal-os .vault-entry-detail dl > div:last-child, .terminal-os .vault-delete-confirm dl > div:last-child { border-bottom: 0; }
 .terminal-os .vault-entry-detail dt, .terminal-os .vault-delete-confirm dt { color: var(--muted); }
-.terminal-os .vault-entry-detail dd, .terminal-os .vault-delete-confirm dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); line-height: 1.45; overflow-wrap: anywhere; }
+.terminal-os .vault-entry-detail dd, .terminal-os .vault-delete-confirm dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); line-height: 1.45; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .terminal-os .vault-entry-detail .vault-use-value { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .vault-secret-line { display: grid; grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); grid-template-rows: auto; min-width: 0; align-items: center; gap: var(--density-pad-block) var(--density-gap); padding-top: calc(var(--density-gap) * 1.25); border-top: var(--rule); text-align: left; }
 .terminal-os .vault-secret-line[data-vault-editing="true"] { grid-template-columns: minmax(0, 1fr) repeat(3, auto); }
