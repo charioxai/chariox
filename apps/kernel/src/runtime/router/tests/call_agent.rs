@@ -5382,7 +5382,10 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
     );
     assert!(
         !owner_prompt.contains("5550199")
-            && owner_prompt.contains("give chariox.call.place that name"),
+            && owner_prompt.contains(
+                "call chariox.call.place at once with that name or spelled letters as heard"
+            )
+            && owner_prompt.contains("Never look in contacts first"),
         "{owner_prompt}"
     );
     assert!(
