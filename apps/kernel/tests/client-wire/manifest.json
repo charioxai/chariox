@@ -16,7 +16,7 @@
           }
         }
       },
-      "sha256": "85c1082cc8b5d391fe5a666fdea3253f0355dc9286599b5a0ec60dfc2e75d582"
+      "sha256": "2e3b99e2bd8f00225541347acbf8dae0fe91f9704895742c692cf2bab89352df"
     },
     "client-catalog-snapshot-codex-linked-account.json": {
       "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
@@ -34,7 +34,7 @@
           }
         }
       },
-      "sha256": "10d98e288a0e0dd55ac2b2dbc5ca314edbd953d4ddf19fb81981d3e0aafe9022"
+      "sha256": "8714dc22094b5a65b9057297eb1c42ea71033bd2103431efa80160273ffe9b61"
     },
     "client-catalog-snapshot-codex-signed-in.json": {
       "kernel": "a kernel with Codex signed in (tests/hot_reload/fake_codex.py and a login file in CODEX_HOME)",
@@ -50,7 +50,7 @@
           }
         }
       },
-      "sha256": "b95b4049c0f0676d03ae4455f788f2624a3815bbac72c64f502ca63eeb466ef6"
+      "sha256": "2496ff0a7da416e9106db902f28b19eb022765bbed77db784549229987a3e88e"
     },
     "client-catalog-snapshot-two-codex-accounts.json": {
       "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
@@ -66,7 +66,7 @@
           }
         }
       },
-      "sha256": "e92c0616727518dcbffb4410f665974b816c304bdcd4888de7a556aaa3094d44"
+      "sha256": "48ac4dbc482eff0a2217737e0ccae354639bf5e4f82d97f751a77051c5e8a12e"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -82,21 +82,21 @@
           }
         }
       },
-      "sha256": "b4a9604ce730c6733f90fb721c871b4f909805644d1f16c27943d9edbd1b7028"
+      "sha256": "a458b8c5626409640b3e2e0d4ecbb19adff903b2db3185ea7dad0bc944318456"
     },
     "provider-catalog.json": {
       "kernel": "a kernel with no provider CLI",
       "request": {
         "GetProviderCatalog": {}
       },
-      "sha256": "7ddc8ed4fa5c4fd7cf79c6d5eaf9520ef6ce655445d26f6731f069ef29bbaf3c"
+      "sha256": "ac3423264f3bc13d7827ef7cba30cc19a4f0d48cd088592f7e03651e93a4f172"
     },
     "provider-command-catalogs.json": {
       "kernel": "a kernel with no provider CLI",
       "request": {
         "GetProviderCommandCatalogs": null
       },
-      "sha256": "c854f1a4832e36681719e6997002d8de7a11cfbaa74ccd9d2fc0be3d69bb91b9"
+      "sha256": "036e9a894cf8a6e151213f05f889b0aaf81f5d5ae57d28acf162f6db6a63ad66"
     },
     "session-state.json": {
       "kernel": "a kernel with no provider CLI",
@@ -108,7 +108,7 @@
       "sha256": "44cdb1d07fd2bfbcf6b5131b1c4f724323404dc6843d71672a8a32d5c112e4ef"
     }
   },
-  "local_protocol": 1144,
+  "local_protocol": 1177,
   "placeholders": {
     "1767225600000": [
       "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/last_validated_at_ms and */usage/observed_at_ms",

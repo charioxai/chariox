@@ -6,7 +6,7 @@
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
-          "label": "claude-1",
+          "label": "claude1",
           "origin": "default",
           "owner_user_id": "local",
           "profile_id": "<claude-profile-id>",
@@ -24,7 +24,7 @@
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "detected_provider_version": "codex-cli 0.159.3",
           "is_default": true,
-          "label": "codex-1",
+          "label": "chatgpt1",
           "last_validated_at_ms": 1767225600000,
           "origin": "default",
           "owner_user_id": "local",
@@ -42,7 +42,7 @@
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
-          "label": "opencode-1",
+          "label": "opencode1",
           "origin": "default",
           "owner_user_id": "local",
           "profile_id": "<opencode-profile-id>",
@@ -59,7 +59,7 @@
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
-          "label": "antigravity-1",
+          "label": "antigravity1",
           "origin": "default",
           "owner_user_id": "local",
           "profile_id": "<antigravity-profile-id>",
@@ -332,262 +332,6 @@
             "remote_machine_aliases": []
           },
           {
-            "id": "claude-headless",
-            "models": {
-              "claude-fable-5": {
-                "id": "claude-fable-5",
-                "limit": null,
-                "name": "Fable 5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-fable-5-1": {
-                "aliases": [
-                  "fable"
-                ],
-                "id": "claude-fable-5-1",
-                "limit": null,
-                "name": "Fable 5.1",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-haiku-4-5": {
-                "id": "claude-haiku-4-5",
-                "limit": null,
-                "name": "Haiku 4.5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-haiku-5-5": {
-                "aliases": [
-                  "haiku"
-                ],
-                "id": "claude-haiku-5-5",
-                "limit": null,
-                "name": "Haiku 5.5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-opus-4-7": {
-                "id": "claude-opus-4-7",
-                "limit": null,
-                "name": "Opus 4.7",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-opus-4-8": {
-                "id": "claude-opus-4-8",
-                "limit": null,
-                "name": "Opus 4.8",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-opus-5-5": {
-                "aliases": [
-                  "opus"
-                ],
-                "id": "claude-opus-5-5",
-                "limit": null,
-                "name": "Opus 5.5",
-                "service_tiers": [
-                  {
-                    "description": "Faster responses",
-                    "id": "fast",
-                    "name": "Fast"
-                  }
-                ],
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-sonnet-4-6": {
-                "id": "claude-sonnet-4-6",
-                "limit": null,
-                "name": "Sonnet 4.6",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-sonnet-5": {
-                "id": "claude-sonnet-5",
-                "limit": null,
-                "name": "Sonnet 5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-sonnet-5-5": {
-                "aliases": [
-                  "sonnet"
-                ],
-                "id": "claude-sonnet-5-5",
-                "limit": null,
-                "name": "Sonnet 5.5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              }
-            },
-            "name": "Claude interactive",
-            "remote_machine_aliases": []
-          },
-          {
             "id": "codex",
             "models": {
               "gpt-6-luna": {
@@ -608,7 +352,6 @@
           "codex"
         ],
         "default": {
-          "claude-headless": "claude-sonnet-5-5",
           "claude-p": "claude-sonnet-5-5",
           "codex": "gpt-6-luna"
         }
@@ -640,10 +383,6 @@
             {
               "id": "claude-p",
               "label": "Claude"
-            },
-            {
-              "id": "claude-headless",
-              "label": "Claude interactive"
             }
           ],
           "commands": [],
@@ -652,11 +391,11 @@
           "hosts_third_party_models": false,
           "login_methods": [
             {
-              "label": "Claude subscription",
+              "label": "Claude (this machine)",
               "value": "terminal"
             },
             {
-              "label": "Claude setup token (1 year)",
+              "label": "Claude (other machines)",
               "only_when_preferred": true,
               "value": "setup_token"
             }
@@ -720,8 +459,8 @@
       },
       "revisions": {
         "provider_accounts": "<provider-accounts-revision>",
-        "provider_catalog": "015233c0ba386f9099e1fbbb3ec7228bb97f71c1ad697788beba7f23e758c2ee",
-        "provider_commands": "f96c215175a067d840dbb0e56db6b364db82dadc85b2cc640a0f9d2e6be07373",
+        "provider_catalog": "29da399fb7cb2a3abf46c373c68ca35c94cfe3b7dfb6b4ac8359f7f3b5a1f797",
+        "provider_commands": "3d31fb94c71f737b65ca08f4334f319bc368de0a3a628555180724f6581c7243",
         "terminal_commands": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       },
       "terminal_commands": {

@@ -195,6 +195,26 @@ pub enum AccountCopyInstall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccountCopyMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_source: Option<crate::account_profile::ProviderAccountLabelSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_stamp: Option<crate::account_profile::AccountLabelStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode: Option<crate::account_profile::ClaudeAccountMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode_stamp: Option<crate::account_profile::AccountLabelStamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderAccountCopyReceipt {
     pub operation_id: String,
     pub provider: String,

@@ -106,10 +106,13 @@ pub struct ProviderDescriptor {
     pub id: &'static str,
     /// What people call it, in text the kernel shows or sends.
     pub display_name: &'static str,
+    /// Short lowercase prefix for numbered fallback account names (`claude1`, `chatgpt1`, `antigravity1`, `opencode1`).
+    pub short_account_prefix: &'static str,
     /// What a person can pick when starting an agent of this provider, the default first.
-    /// A backend whose id differs from the provider id is another way to launch it
-    /// (Claude: `claude-p`, `claude-headless`).
     pub backends: &'static [ProviderBackend],
+    /// Older backend ids still accepted for stored Rooms, agents, workflows, and settings
+    /// (e.g. `claude-headless`), never advertised in provider pickers.
+    pub retired_backends: &'static [&'static str],
     /// Whether the provider's own catalog lists other vendors' models (OpenCode does):
     /// every catalog id that no provider claims belongs to it.
     pub hosts_third_party_models: bool,
@@ -165,27 +168,23 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "claude",
         display_name: "Claude",
-        backends: &[
-            ProviderBackend {
-                id: "claude-p",
-                label: "Claude",
-            },
-            ProviderBackend {
-                id: "claude-headless",
-                label: "Claude interactive",
-            },
-        ],
+        short_account_prefix: "claude",
+        backends: &[ProviderBackend {
+            id: "claude-p",
+            label: "Claude",
+        }],
+        retired_backends: &["claude-headless"],
         hosts_third_party_models: false,
         login_methods: &[
             ProviderLoginMethod {
                 value: "terminal",
-                label: "Claude subscription",
+                label: "Claude (this machine)",
                 vault_origin: None,
                 only_when_preferred: false,
             },
             ProviderLoginMethod {
                 value: "setup_token",
-                label: "Claude setup token (1 year)",
+                label: "Claude (other machines)",
                 vault_origin: None,
                 only_when_preferred: true,
             },
@@ -221,10 +220,12 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "codex",
         display_name: "Codex",
+        short_account_prefix: "chatgpt",
         backends: &[ProviderBackend {
             id: "codex",
             label: "Codex",
         }],
+        retired_backends: &[],
         hosts_third_party_models: false,
         login_methods: &[ProviderLoginMethod {
             value: "device_code",
@@ -263,10 +264,12 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "opencode",
         display_name: "OpenCode",
+        short_account_prefix: "opencode",
         backends: &[ProviderBackend {
             id: "opencode",
             label: "OpenCode",
         }],
+        retired_backends: &[],
         hosts_third_party_models: true,
         login_methods: &[
             ProviderLoginMethod {
@@ -325,10 +328,12 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "antigravity",
         display_name: "Antigravity",
+        short_account_prefix: "antigravity",
         backends: &[ProviderBackend {
             id: "antigravity",
             label: "Antigravity",
         }],
+        retired_backends: &[],
         hosts_third_party_models: false,
         login_methods: &[ProviderLoginMethod {
             value: "terminal",
@@ -436,7 +441,9 @@ pub fn provider_descriptor_for_launch_id_in<'a>(
 ) -> Option<&'a ProviderDescriptor> {
     let id = id.trim().to_ascii_lowercase();
     providers.iter().find(|descriptor| {
-        descriptor.id == id || descriptor.backends.iter().any(|backend| backend.id == id)
+        descriptor.id == id
+            || descriptor.backends.iter().any(|backend| backend.id == id)
+            || descriptor.retired_backends.contains(&id.as_str())
     })
 }
 
@@ -557,6 +564,7 @@ mod tests {
         const FIFTH: ProviderDescriptor = ProviderDescriptor {
             id: "dev-fifth",
             display_name: "Dev Fifth",
+            short_account_prefix: "fifth",
             backends: &[
                 ProviderBackend {
                     id: "dev-fifth",
@@ -567,6 +575,7 @@ mod tests {
                     label: "Dev Fifth CLI",
                 },
             ],
+            retired_backends: &[],
             hosts_third_party_models: false,
             login_methods: &[
                 ProviderLoginMethod {

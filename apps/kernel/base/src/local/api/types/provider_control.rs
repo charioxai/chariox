@@ -412,6 +412,19 @@ pub struct RenameProviderAccountProfileRequest {
     pub provider: String,
     pub account_profile: String,
     pub label: String,
+    /// Propagate this rename to the same account on the owner's other machines.
+    #[serde(default)]
+    pub everywhere: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetProviderAccountClaudeModeRequest {
+    pub provider: String,
+    pub account_profile: String,
+    pub claude_mode: crate::account_profile::ClaudeAccountMode,
+    /// Propagate this Claude mode change to the same account on the owner's other machines.
+    #[serde(default)]
+    pub everywhere: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

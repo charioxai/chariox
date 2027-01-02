@@ -141,8 +141,8 @@ pub fn preflight_selection(
         // never as a full login file (.credentials.json / macOS Keychain).
         if crate::provider::canonical_provider_family(&account.provider) == Some("claude") {
             return Err(error(format!(
-                "selected {} provider account `{}` has no transferable credentials; create a Claude setup token in Provider Accounts first",
-                account.provider, account.account_profile
+                "Claude account `{}` is only signed in locally; set it up for other machines in Settings > Accounts first",
+                account.account_profile
             )));
         }
         profiles

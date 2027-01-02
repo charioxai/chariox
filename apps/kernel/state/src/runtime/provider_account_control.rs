@@ -68,6 +68,14 @@ pub async fn execute_provider_account_request(
             )
             .await
         }
+        LocalDaemonRequest::RenameProviderAccountProfile(request) => runtime_state
+            .rename_provider_account_profile(&owner_user_id, request)
+            .await
+            .map(|profile| LocalDaemonResponse::ProviderAccountProfile { profile }),
+        LocalDaemonRequest::SetProviderAccountClaudeMode(request) => runtime_state
+            .set_provider_account_claude_mode(&owner_user_id, request)
+            .await
+            .map(|profile| LocalDaemonResponse::ProviderAccountProfile { profile }),
         request => tokio::task::spawn_blocking(move || {
             match request {
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => {
@@ -99,10 +107,25 @@ pub async fn execute_provider_account_request(
                 );
                 if let Some(summary) = account.summary.as_mut() {
                     for entry in &mut summary.top_agents {
-                        let (session_alias, agent_label) = runtime_for_checks
+                        let (live_session_alias, live_agent_label) = runtime_for_checks
                             .usage_agent_and_session_labels(&entry.session_id, &entry.agent_id);
-                        entry.session_alias = session_alias;
-                        entry.agent_label = agent_label;
+                        if let Some(alias) = live_session_alias {
+                            entry.session_alias = Some(alias);
+                        }
+                        if let Some(label) = live_agent_label {
+                            entry.agent_label = Some(label);
+                        } else if entry
+                            .agent_label
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(|label| label.is_empty() || label.starts_with("agent-"))
+                        {
+                            entry.agent_label = Some(if entry.is_assistant {
+                                "Deleted assistant".to_string()
+                            } else {
+                                "Deleted agent".to_string()
+                            });
+                        }
                     }
                 }
                 account.alert = runtime_for_checks
@@ -208,16 +231,6 @@ pub async fn execute_provider_account_request(
                     &owner_user_id,
                     &request.provider,
                     &home,
-                )?,
-            })
-        }
-        LocalDaemonRequest::RenameProviderAccountProfile(request) => {
-            Ok(LocalDaemonResponse::ProviderAccountProfile {
-                profile: registry.rename(
-                    &owner_user_id,
-                    &request.provider,
-                    &request.account_profile,
-                    &request.label,
                 )?,
             })
         }

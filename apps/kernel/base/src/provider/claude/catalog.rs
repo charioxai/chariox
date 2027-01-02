@@ -48,10 +48,7 @@ pub fn claude_provider_catalog() -> OpenCodeProviderCatalog {
             model.aliases.push((*alias).to_string());
         }
     }
-    let providers = [
-        (CLAUDE_HEADLESS_PROVIDER_ID, "Claude interactive"),
-        (CLAUDE_PRINT_PROVIDER_ID, "Claude"),
-    ];
+    let providers = [(CLAUDE_PRINT_PROVIDER_ID, "Claude")];
     let connected = if resolve_claude_executable().is_ok() {
         providers.iter().map(|(id, _)| (*id).to_string()).collect()
     } else {
@@ -499,7 +496,10 @@ mod tests {
             .map(|provider| (provider.id.as_str(), provider.name.as_str()))
             .collect::<BTreeMap<_, _>>();
         assert_eq!(names["claude-p"], "Claude");
-        assert_eq!(names["claude-headless"], "Claude interactive");
+        assert!(
+            !names.contains_key("claude-headless"),
+            "claude-headless must not appear as a separate selectable provider"
+        );
         for name in names.values() {
             assert!(!name.contains("-p"), "provider name leaked -p: {name}");
             assert!(
@@ -514,7 +514,10 @@ mod tests {
             .map(|backend| (backend.id, backend.label))
             .collect::<BTreeMap<_, _>>();
         assert_eq!(backend_labels["claude-p"], "Claude");
-        assert_eq!(backend_labels["claude-headless"], "Claude interactive");
+        assert!(!backend_labels.contains_key("claude-headless"));
+        assert!(claude_descriptor
+            .retired_backends
+            .contains(&"claude-headless"));
     }
 
     #[test]

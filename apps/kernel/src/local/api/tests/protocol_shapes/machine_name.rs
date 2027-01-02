@@ -12,7 +12,7 @@ fn machine_name_and_fan_out_snapshot_and_hash() {
     let bytes = include_bytes!("machine-name-fan-out.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c8cb7482f385fdba4977455865aa062a97224805d411eb322640b0c61c6c03a0"
+        "3d325668021a6fb577660ee46ff0b0f1a6d2e5a22846bee03de2cd0fc570cdd6"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

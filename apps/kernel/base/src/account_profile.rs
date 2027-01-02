@@ -25,6 +25,12 @@ pub use vault_login::{VaultLoginOpen, VaultLoginSeal};
 mod discovery;
 #[path = "account_profile_identity.rs"]
 mod identity;
+#[path = "account_profile_rename.rs"]
+mod rename;
+pub use rename::{
+    AccountLabelStamp, PendingAccountClaudeMode, PendingAccountRename,
+    ProviderAccountIdentityMatch, RemoteAccountRenameOutcome,
+};
 #[path = "account_profile_usage.rs"]
 mod usage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +90,12 @@ mod managed_fs;
 mod materialization_tests;
 #[path = "account_profile_replica_refresh.rs"]
 mod replica_refresh;
+#[cfg(test)]
+#[path = "account_profile_row3288_tests.rs"]
+mod row3288_tests;
+#[cfg(test)]
+#[path = "account_profile_row3419_tests.rs"]
+mod row3419_tests;
 pub const MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -912,6 +924,63 @@ pub struct ProviderAccountProfile {
     /// answers a read; never stored. Absent when the client's own order holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_login_method: Option<String>,
+    /// Peer machines that still have an open cross-machine rename pending for this account
+    /// (offline machines or machines on an older relay peer version). Filled on read; never stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_rename_peers: Vec<String>,
+    /// How Claude runs for this account: `standard` (`claude-p`, default when omitted) or
+    /// `interactive` (`claude-headless`). Only set on Claude accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode: Option<ClaudeAccountMode>,
+}
+
+/// How Claude runs for a Claude account profile: Standard (`claude-p`) or Interactive (`claude-headless`).
+/// Omitted/missing means `Standard`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeAccountMode {
+    #[default]
+    Standard,
+    Interactive,
+}
+
+impl ClaudeAccountMode {
+    /// Internal launch provider id used by the kernel when starting a turn on this account.
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::Standard => "claude-p",
+            Self::Interactive => "claude-headless",
+        }
+    }
+
+    /// Plain display name shown in Settings at the account and in CLI output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Interactive => "Interactive",
+        }
+    }
+
+    /// Wire / CLI keyword (`standard` or `interactive`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, DaemonError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "interactive" => Ok(Self::Interactive),
+            other => Err(DaemonError::LocalTransport {
+                operation: "set claude account mode",
+                message: format!(
+                    "unsupported Claude account mode `{other}`; use `standard` or `interactive`"
+                ),
+            }),
+        }
+    }
 }
 
 /// Whether a managed machine's context transfer can carry this login. Provider-native
@@ -1355,6 +1424,15 @@ pub struct StoredProviderAccountProfile {
     /// was kept: nobody knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_in_once: Option<bool>,
+    /// Stable cross-machine account lineage ID shared by an account and its copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
+    /// Hybrid Logical Clock stamp of the most recent explicit or cross-machine rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_stamp: Option<AccountLabelStamp>,
+    /// Hybrid Logical Clock stamp of the most recent local or cross-machine Claude mode change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode_stamp: Option<AccountLabelStamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1414,6 +1492,22 @@ pub struct RegistryDocument {
     pending_account_removals: Vec<LocalAccountRemoval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     seen_machine_locations: Vec<discovery::SeenMachineLocation>,
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    hlc_last_ms: u64,
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    hlc_last_counter: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_account_renames: Vec<PendingAccountRename>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_claude_mode_updates: Vec<PendingAccountClaudeMode>,
+}
+
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1436,6 +1530,10 @@ impl Default for RegistryDocument {
             pending_replica_cleanup: Vec::new(),
             pending_account_removals: Vec::new(),
             seen_machine_locations: Vec::new(),
+            hlc_last_ms: 0,
+            hlc_last_counter: 0,
+            pending_account_renames: Vec::new(),
+            pending_claude_mode_updates: Vec::new(),
         }
     }
 }
@@ -1653,7 +1751,9 @@ impl ProviderAccountProfileRegistry {
             );
             document.profiles.push(StoredProviderAccountProfile {
                 public: profile,
-                provider_account_id: locator.claude_account_id(),
+                provider_account_id: locator
+                    .claude_account_id()
+                    .or_else(|| locator.codex_account_id()),
                 antigravity_account_id: locator.antigravity_account_id(),
                 locator,
                 label_source: Some(ProviderAccountLabelSource::AutomaticAlias),
@@ -1666,6 +1766,9 @@ impl ProviderAccountProfileRegistry {
                 transferred_from: None,
                 local_credential_source: None,
                 signed_in_once: None,
+                lineage_id: None,
+                label_stamp: None,
+                claude_mode_stamp: None,
             });
             changed = true;
         }
@@ -1973,13 +2076,28 @@ impl ProviderAccountProfileRegistry {
         let mut document = self.write_document()?;
         let profile_index = resolved_profile_index(&document, owner_user_id, provider, profile_id)?;
         let stored = &mut document.profiles[profile_index];
-        if provider == "claude" && auth_state == ProviderAccountAuthState::Authenticated {
-            stored.observe_claude_account_id()?;
+        if auth_state == ProviderAccountAuthState::Authenticated {
+            stored.observe_locator_account_ids()?;
         }
-        if provider == "antigravity" && auth_state == ProviderAccountAuthState::Authenticated {
-            stored.observe_antigravity_account_id();
-        }
-        let has_provider_id = stored.provider_account_id.is_some();
+        // A Claude setup-token verification reports no email/plan of its own; keep any
+        // previously observed (or on-disk `.claude.json`) identity and plan intact.
+        let (identity_summary, plan) = if provider == "claude"
+            && auth_state == ProviderAccountAuthState::Authenticated
+            && crate::provider::provider_account_credential_registered(
+                &stored.public.owner_user_id,
+                &stored.public.provider,
+                &stored.public.profile_id,
+            )? {
+            let preserved_identity = identity_summary
+                .or_else(|| stored.public.identity_summary.clone())
+                .or_else(|| stored.locator.claude_email_identity());
+            let preserved_plan = plan.or_else(|| stored.public.plan.clone());
+            (preserved_identity, preserved_plan)
+        } else {
+            (identity_summary, plan)
+        };
+        let stored_provider_id = stored.provider_account_id.clone();
+        let has_provider_id = stored_provider_id.is_some();
         let incoming_antigravity_id = (provider == "antigravity")
             .then(|| stored.resolved_antigravity_account_id())
             .flatten();
@@ -2018,7 +2136,16 @@ impl ProviderAccountProfileRegistry {
                             && !candidate
                                 .locator
                                 .same_credential_scope(&document.profiles[profile_index].locator)
-                            && !(has_provider_id && candidate.provider_account_id.is_some())
+                            && !(provider == "claude"
+                                && has_provider_id
+                                && candidate.provider_account_id.is_some())
+                            && !matches!(
+                                (
+                                    stored_provider_id.as_deref(),
+                                    candidate.provider_account_id.as_deref(),
+                                ),
+                                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+                            )
                             && candidate.public.auth_state
                                 == ProviderAccountAuthState::Authenticated
                             && normalized_account_identity(
@@ -2554,6 +2681,9 @@ impl ProviderAccountProfileRegistry {
             transferred_from: None,
             local_credential_source: None,
             signed_in_once: Some(false),
+            lineage_id: None,
+            label_stamp: None,
+            claude_mode_stamp: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2589,8 +2719,11 @@ impl ProviderAccountProfileRegistry {
                 ),
             ));
         }
-        let provider_account_id = locator.claude_account_id();
-        if let Some(existing) = provider_account_id
+        let claude_account_id = locator.claude_account_id();
+        let provider_account_id = claude_account_id
+            .clone()
+            .or_else(|| locator.codex_account_id());
+        if let Some(existing) = claude_account_id
             .as_deref()
             .and_then(|id| document.claude_account(owner_user_id, id))
         {
@@ -2646,6 +2779,9 @@ impl ProviderAccountProfileRegistry {
             transferred_from: None,
             local_credential_source: None,
             signed_in_once: None,
+            lineage_id: None,
+            label_stamp: None,
+            claude_mode_stamp: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2681,8 +2817,11 @@ impl ProviderAccountProfileRegistry {
         }) {
             return Ok(project_usage_freshness(existing.public.clone()));
         }
-        let provider_account_id = locator.claude_account_id();
-        if let Some(existing) = provider_account_id
+        let claude_account_id = locator.claude_account_id();
+        let provider_account_id = claude_account_id
+            .clone()
+            .or_else(|| locator.codex_account_id());
+        if let Some(existing) = claude_account_id
             .as_deref()
             .and_then(|id| document.claude_visible_profile(owner_user_id, id))
         {
@@ -2716,6 +2855,9 @@ impl ProviderAccountProfileRegistry {
             transferred_from: None,
             local_credential_source: None,
             signed_in_once: None,
+            lineage_id: None,
+            label_stamp: None,
+            claude_mode_stamp: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2728,21 +2870,16 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
         label: &str,
     ) -> Result<ProviderAccountProfile, DaemonError> {
-        let provider = normalize_provider(provider)?;
-        let label = validate_label(label)?;
-        let mut document = self.write_document()?;
-        let index = resolved_profile_index(&document, owner_user_id, provider, profile_id)?;
-        // An account that groups several bindings is renamed where its name is kept.
-        let holder = document.name_holder(&document.profiles[index]);
-        let holder_id = holder.public.profile_id.clone();
-        ensure_unique_label_except(&document, owner_user_id, provider, label, &holder_id)?;
-        let profile =
-            resolve_stored_profile_mut(&mut document, owner_user_id, provider, &holder_id)?;
-        profile.public.label = label.to_string();
-        profile.label_source = Some(ProviderAccountLabelSource::Explicit);
-        let result = profile.public.clone();
-        self.persist_locked(&document)?;
-        Ok(project_usage_freshness(result))
+        self.rename_with_everywhere(
+            owner_user_id,
+            provider,
+            profile_id,
+            label,
+            false,
+            "",
+            crate::session::unix_epoch_ms(),
+        )
+        .map(|(profile, _)| profile)
     }
 
     pub fn set_default(
@@ -3393,7 +3530,11 @@ impl ProviderAccountProfileRegistry {
                 })
                 .transpose()?;
             let profile = ProviderAccountReplicaMetadata {
-                provider_account_id: stored.provider_account_id.clone(),
+                // Only Claude's account UUID crosses in replica metadata; receivers reject
+                // non-Claude provider_account_id values in `imported_claude_account_id`.
+                provider_account_id: (stored.public.provider == "claude")
+                    .then(|| stored.provider_account_id.clone())
+                    .flatten(),
                 owner_user_id: stored.public.owner_user_id.clone(),
                 provider: stored.public.provider.clone(),
                 profile_id: stored.public.profile_id.clone(),
@@ -3513,7 +3654,8 @@ impl ProviderAccountProfileRegistry {
                 return Err(AccountMaterializationExportError::Other(registry_error(
                     "export managed context provider account",
                     format!(
-                        "selected {provider} provider account `{profile_id}` has no transferable credentials; create a Claude setup token in Provider Accounts first"
+                        "Claude account `{}` is only signed in locally; set it up for other machines in Settings > Accounts first",
+                        stored.public.label
                     ),
                 )));
             }
@@ -3531,7 +3673,9 @@ impl ProviderAccountProfileRegistry {
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(ProviderAccountMaterialization {
             profile: ProviderAccountReplicaMetadata {
-                provider_account_id: stored.provider_account_id.clone(),
+                provider_account_id: (stored.public.provider == "claude")
+                    .then(|| stored.provider_account_id.clone())
+                    .flatten(),
                 owner_user_id: stored.public.owner_user_id.clone(),
                 provider: stored.public.provider.clone(),
                 profile_id: stored.public.profile_id.clone(),
@@ -4474,6 +4618,9 @@ impl ProviderAccountProfileRegistry {
                 transferred_from: None,
                 local_credential_source: None,
                 signed_in_once: None,
+                lineage_id: None,
+                label_stamp: None,
+                claude_mode_stamp: None,
             });
             public
         };
@@ -4603,6 +4750,9 @@ impl ProviderAccountProfileRegistry {
                 transferred_from: None,
                 local_credential_source: replaced.local_credential_source,
                 signed_in_once: None,
+                lineage_id: None,
+                label_stamp: None,
+                claude_mode_stamp: None,
             };
         } else {
             document.profiles.remove(index);
@@ -5074,6 +5224,8 @@ pub fn new_public_profile(
         materializations: Vec::new(),
         context_transfer: ProviderAccountContextTransfer::Available,
         preferred_login_method: None,
+        pending_rename_peers: Vec::new(),
+        claude_mode: None,
     }
 }
 
@@ -5133,9 +5285,8 @@ fn resolved_new_profile_label(
     }
 }
 
-/// The local part of an email identity, when the summary is a single, clean
-/// address usable as a label. Non-email summaries keep the fallback alias.
-fn identity_label_base(identity: Option<&str>) -> Option<&str> {
+/// Splits a clean email identity into `(full, local, domain)`.
+fn split_email_identity(identity: Option<&str>) -> Option<(&str, &str, &str)> {
     let identity = normalized_account_identity(identity)?;
     if identity
         .chars()
@@ -5153,23 +5304,64 @@ fn identity_label_base(identity: Option<&str>) -> Option<&str> {
     {
         return None;
     }
-    validate_label(local).ok().map(|_| local)
+    validate_label(local).ok()?;
+    validate_label(identity).ok()?;
+    Some((identity, local, domain))
 }
 
-/// Give an automatic label the account's email local part, suffixed `-2`,
-/// `-3`, ... on a collision within the provider. A `<provider>-<n>` fallback
-/// alias is always replaced once an email is known. A label already derived
-/// from an email is kept only while `previous_identity` has the same local
-/// part, so an unchanged email never churns the label (or its suffix) and a
-/// changed one is always re-derived, whatever the old label looks like.
+/// The local part of an email identity, when the summary is a single, clean
+/// address usable as a label. Non-email summaries keep the fallback alias.
+fn identity_label_base(identity: Option<&str>) -> Option<&str> {
+    split_email_identity(identity).map(|(_, local, _)| local)
+}
+
+fn has_cross_domain_local_collision(
+    document: &RegistryDocument,
+    index: usize,
+    owner_user_id: &str,
+    provider: &str,
+    local: &str,
+    domain: &str,
+) -> bool {
+    document.profiles.iter().enumerate().any(|(other, stored)| {
+        other != index
+            && stored.public.owner_user_id == owner_user_id
+            && stored.public.provider == provider
+            && split_email_identity(stored.public.identity_summary.as_deref()).is_some_and(
+                |(_, other_local, other_domain)| {
+                    other_local.eq_ignore_ascii_case(local)
+                        && !other_domain.eq_ignore_ascii_case(domain)
+                },
+            )
+    })
+}
+
+/// Give an automatic label the account's email local part — or its full email when
+/// another account of the same provider shares that local part at a different domain.
+/// Never appends `(<machine>)`. A fallback alias is always replaced once an email is
+/// known, and a person-chosen (`Explicit`) name is never touched here.
 fn refresh_automatic_label(
     document: &mut RegistryDocument,
     index: usize,
     previous_identity: Option<&str>,
 ) -> bool {
     let profile = &document.profiles[index];
+    if profile.label_source == Some(ProviderAccountLabelSource::Explicit) {
+        return false;
+    }
     let is_legacy_copy_label =
-        account_copy::is_generated_copy_label(&profile.public.label, &profile.public.profile_id);
+        account_copy::is_generated_copy_label(&profile.public.label, &profile.public.profile_id)
+            || account_copy::is_legacy_provider_copy_label(
+                &profile.public.label,
+                &profile.public.provider,
+            );
+    let has_legacy_machine_suffix = profile
+        .transferred_from
+        .as_ref()
+        .and_then(|origin| origin.source_machine_label.as_deref())
+        .is_some_and(|machine| {
+            account_copy::strip_legacy_machine_suffix(&profile.public.label, machine).is_some()
+        });
     let source = if is_legacy_copy_label {
         ProviderAccountLabelSource::AutomaticAlias
     } else if let Some(source) = profile.label_source.filter(|source| source.is_automatic()) {
@@ -5177,39 +5369,98 @@ fn refresh_automatic_label(
     } else {
         return false;
     };
-    let Some(base) = identity_label_base(profile.public.identity_summary.as_deref()) else {
+    let Some((full_email, base, domain)) =
+        split_email_identity(profile.public.identity_summary.as_deref())
+            .map(|(f, l, d)| (f.to_string(), l.to_string(), d.to_string()))
+    else {
         return false;
     };
+    let owner_user_id = profile.public.owner_user_id.clone();
+    let provider = profile.public.provider.clone();
+    let cross_domain_collision = has_cross_domain_local_collision(
+        document,
+        index,
+        &owner_user_id,
+        &provider,
+        &base,
+        &domain,
+    );
+    let already_disambiguated = document.profiles[index]
+        .public
+        .label
+        .eq_ignore_ascii_case(&full_email);
     if !is_legacy_copy_label
+        && !has_legacy_machine_suffix
         && source == ProviderAccountLabelSource::AutomaticIdentity
         && identity_label_base(previous_identity)
-            .is_some_and(|previous| previous.eq_ignore_ascii_case(base))
+            .is_some_and(|previous| previous.eq_ignore_ascii_case(&base))
+        && (!cross_domain_collision || already_disambiguated)
     {
         return false;
     }
-    let machine_label = profile
-        .transferred_from
-        .as_ref()
-        .and_then(|origin| origin.source_machine_label.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let desired = if let Some(machine) = machine_label {
-        account_copy::format_copied_account_label(
-            Some(base),
-            Some(machine),
-            &profile.public.provider,
-        )
-    } else {
-        base.to_string()
-    };
-    let (owner_user_id, provider) = (&profile.public.owner_user_id, &profile.public.provider);
+
+    let mut changed = false;
+    // When two automatic-identity accounts share an email local-part at different domains,
+    // disambiguate the existing peer(s) to their full email as well.
+    if cross_domain_collision {
+        let peer_indices: Vec<(usize, String)> = document
+            .profiles
+            .iter()
+            .enumerate()
+            .filter_map(|(other, stored)| {
+                if other == index
+                    || stored.public.owner_user_id != owner_user_id
+                    || stored.public.provider != provider
+                    || stored.label_source != Some(ProviderAccountLabelSource::AutomaticIdentity)
+                {
+                    return None;
+                }
+                let (other_full, other_local, other_domain) =
+                    split_email_identity(stored.public.identity_summary.as_deref())?;
+                if other_local.eq_ignore_ascii_case(&base)
+                    && !other_domain.eq_ignore_ascii_case(&domain)
+                    && !stored.public.label.eq_ignore_ascii_case(other_full)
+                {
+                    Some((other, other_full.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (peer_idx, peer_full) in peer_indices {
+            let taken = |candidate: &str| {
+                document.profiles.iter().enumerate().any(|(other, stored)| {
+                    other != peer_idx
+                        && stored.public.owner_user_id == owner_user_id
+                        && stored.public.provider == provider
+                        && stored.public.label.eq_ignore_ascii_case(candidate)
+                })
+            };
+            let mut peer_label = peer_full.clone();
+            let mut suffix = 2_u64;
+            while taken(&peer_label) {
+                peer_label = format!("{peer_full}-{suffix}");
+                suffix += 1;
+            }
+            if document.profiles[peer_idx].public.label != peer_label {
+                document.profiles[peer_idx].public.label = peer_label;
+                changed = true;
+            }
+        }
+    }
+
     let label_taken = |candidate: &str| {
         document.profiles.iter().enumerate().any(|(other, stored)| {
             other != index
-                && stored.public.owner_user_id == *owner_user_id
-                && stored.public.provider == *provider
+                && stored.public.owner_user_id == owner_user_id
+                && stored.public.provider == provider
                 && stored.public.label.eq_ignore_ascii_case(candidate)
         })
+    };
+    let desired = if cross_domain_collision {
+        full_email
+    } else {
+        base
     };
     let mut label = desired.clone();
     let mut suffix = 2_u64;
@@ -5217,9 +5468,15 @@ fn refresh_automatic_label(
         label = format!("{desired}-{suffix}");
         suffix += 1;
     }
-    document.profiles[index].public.label = label;
-    document.profiles[index].label_source = Some(ProviderAccountLabelSource::AutomaticIdentity);
-    true
+    if document.profiles[index].public.label != label
+        || document.profiles[index].label_source
+            != Some(ProviderAccountLabelSource::AutomaticIdentity)
+    {
+        document.profiles[index].public.label = label;
+        document.profiles[index].label_source = Some(ProviderAccountLabelSource::AutomaticIdentity);
+        changed = true;
+    }
+    changed
 }
 
 fn next_automatic_label(
@@ -5227,9 +5484,12 @@ fn next_automatic_label(
     owner_user_id: &str,
     provider: &str,
 ) -> String {
+    let prefix = crate::provider::provider_descriptor(provider)
+        .map(|descriptor| descriptor.short_account_prefix)
+        .unwrap_or(provider);
     let mut index = 1_u64;
     loop {
-        let candidate = format!("{provider}-{index}");
+        let candidate = format!("{prefix}{index}");
         if !document.profiles.iter().any(|profile| {
             profile.public.owner_user_id == owner_user_id
                 && profile.public.provider == provider
@@ -5366,26 +5626,59 @@ fn migrate_legacy_default_profile_labels(document: &mut RegistryDocument) -> boo
     !legacy_profiles.is_empty()
 }
 
-/// Records written before label tracking count as automatic only when they
-/// still carry the `<provider>-<n>` alias or their last observed email local part;
-/// a replica's label is its source's.
-/// Every automatic label then follows a known account email.
+fn is_legacy_hyphenated_alias(label: &str, provider: &str) -> bool {
+    label
+        .trim()
+        .strip_prefix(provider)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn is_short_automatic_alias(label: &str, provider: &str) -> bool {
+    let prefix = crate::provider::provider_descriptor(provider)
+        .map(|descriptor| descriptor.short_account_prefix)
+        .unwrap_or(provider);
+    label.trim().strip_prefix(prefix).is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// Records written before label tracking count as automatic when they carry a legacy
+/// generated alias (`<provider>-<n>`, `Copied/Linked account <hex>`, `<Provider> copy`,
+/// `<base> (<source_machine>)`, or their email local part); person-chosen (`Explicit`)
+/// names are never replaced.
 fn migrate_automatic_labels(document: &mut RegistryDocument) -> bool {
     let mut changed = false;
     for index in 0..document.profiles.len() {
         let profile = &mut document.profiles[index];
+        let is_legacy_copy = account_copy::is_generated_copy_label(
+            &profile.public.label,
+            &profile.public.profile_id,
+        ) || account_copy::is_legacy_provider_copy_label(
+            &profile.public.label,
+            &profile.public.provider,
+        );
+        let is_legacy_alias =
+            is_legacy_hyphenated_alias(&profile.public.label, &profile.public.provider);
+        let stripped_machine = profile
+            .transferred_from
+            .as_ref()
+            .and_then(|origin| origin.source_machine_label.as_deref())
+            .and_then(|machine| {
+                account_copy::strip_legacy_machine_suffix(&profile.public.label, machine)
+            })
+            .map(str::to_string);
+
         if profile.label_source.is_none() {
             let automatic = !profile.materialized_replica
-                && (profile
-                    .public
-                    .label
-                    .strip_prefix(profile.public.provider.as_str())
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(|number| {
-                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                    })
+                && (is_legacy_copy
+                    || is_legacy_alias
+                    || is_short_automatic_alias(&profile.public.label, &profile.public.provider)
+                    || stripped_machine.is_some()
                     || identity_label_base(profile.public.identity_summary.as_deref())
-                        == Some(profile.public.label.as_str()));
+                        .is_some_and(|base| base.eq_ignore_ascii_case(&profile.public.label)));
             profile.label_source = Some(if automatic {
                 ProviderAccountLabelSource::AutomaticAlias
             } else {
@@ -5393,9 +5686,65 @@ fn migrate_automatic_labels(document: &mut RegistryDocument) -> bool {
             });
             changed = true;
         }
+        // Person-chosen (`Explicit`) names are NEVER touched by migration.
+        if document.profiles[index].label_source == Some(ProviderAccountLabelSource::Explicit) {
+            continue;
+        }
+
         // Loading does not change the identity, so it is its own previous one.
         let identity = document.profiles[index].public.identity_summary.clone();
-        changed |= refresh_automatic_label(document, index, identity.as_deref());
+        if refresh_automatic_label(document, index, identity.as_deref()) {
+            changed = true;
+            continue;
+        }
+
+        // No clean email identity: still migrate legacy generated labels (`Copied/Linked account <hex>`,
+        // `<Provider> copy`, `<provider>-<n>`, or automatic `<base> (<machine>)`) to clean names.
+        let owner_user_id = document.profiles[index].public.owner_user_id.clone();
+        let provider = document.profiles[index].public.provider.clone();
+        let needs_cleanup = is_legacy_copy || is_legacy_alias || stripped_machine.is_some();
+        if needs_cleanup {
+            let clean_source = document.profiles[index]
+                .transferred_from
+                .as_ref()
+                .and_then(|origin| origin.source_account_label.as_deref())
+                .map(|src| {
+                    account_copy::format_copied_account_label(
+                        Some(src),
+                        document.profiles[index]
+                            .transferred_from
+                            .as_ref()
+                            .and_then(|o| o.source_machine_label.as_deref()),
+                        &provider,
+                    )
+                })
+                .filter(|value| !value.is_empty());
+            let cleaned_base = stripped_machine
+                .as_deref()
+                .map(|base| account_copy::format_copied_account_label(Some(base), None, &provider))
+                .filter(|value| !value.is_empty());
+            let desired = cleaned_base
+                .or(clean_source)
+                .unwrap_or_else(|| next_automatic_label(document, &owner_user_id, &provider));
+            let label_taken = |candidate: &str| {
+                document.profiles.iter().enumerate().any(|(other, stored)| {
+                    other != index
+                        && stored.public.owner_user_id == owner_user_id
+                        && stored.public.provider == provider
+                        && stored.public.label.eq_ignore_ascii_case(candidate)
+                })
+            };
+            let mut label = desired.clone();
+            let mut suffix = 2_u64;
+            while label_taken(&label) {
+                label = format!("{desired}-{suffix}");
+                suffix += 1;
+            }
+            if document.profiles[index].public.label != label {
+                document.profiles[index].public.label = label;
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -8865,9 +9214,12 @@ mod tests {
         assert_eq!(first.len(), crate::provider::PROVIDER_IDS.len());
         assert_eq!(second.len(), crate::provider::PROVIDER_IDS.len());
         assert!(first.iter().all(|profile| profile.profile_id != "default"));
-        assert!(first
-            .iter()
-            .all(|profile| profile.label == format!("{}-1", profile.provider)));
+        assert!(first.iter().all(|profile| {
+            let prefix = crate::provider::provider_descriptor(&profile.provider)
+                .map(|d| d.short_account_prefix)
+                .unwrap_or(profile.provider.as_str());
+            profile.label == format!("{prefix}1")
+        }));
         assert_eq!(
             first
                 .iter()
@@ -8999,8 +9351,8 @@ mod tests {
             .create_managed("owner-a", "codex", "client-work")
             .unwrap();
 
-        assert_eq!(second.label, "codex-2");
-        assert_eq!(third.label, "codex-3");
+        assert_eq!(second.label, "chatgpt2");
+        assert_eq!(third.label, "chatgpt3");
         assert_eq!(named.label, "client-work");
         let _ = fs::remove_dir_all(root);
     }
@@ -9036,10 +9388,10 @@ mod tests {
             .unwrap();
         let created = registry.create_managed("owner-a", "codex", "").unwrap();
         let unnamed = registry.create_managed("owner-a", "codex", "").unwrap();
-        assert_eq!(native.label, "codex-1");
+        assert_eq!(native.label, "chatgpt1");
         assert_eq!(
             (created.label.as_str(), unnamed.label.as_str()),
-            ("codex-2", "codex-3")
+            ("chatgpt2", "chatgpt3")
         );
 
         let native = observe_identity(
@@ -9060,8 +9412,8 @@ mod tests {
 
         assert_eq!(native.label, "kaissandra.ai");
         assert_eq!(created.label, "work");
-        assert_eq!(unnamed.label, "codex-3");
-        assert_eq!(not_an_email.label, "codex-3");
+        assert_eq!(unnamed.label, "chatgpt3");
+        assert_eq!(not_an_email.label, "chatgpt3");
         let stored = fs::read_to_string(root.join("accounts.json")).unwrap();
         // The two codex profiles that learned an email are identity-derived; the
         // unnamed codex profile (and the other providers' defaults) stay aliases.
@@ -9156,9 +9508,9 @@ mod tests {
         );
 
         assert_eq!(first.label, "dev-2");
-        assert_eq!(second.label, "DEV-3");
+        assert_eq!(second.label, "DEV@other.test");
         assert_eq!(other_provider.label, "dev");
-        assert_eq!(first_again.label, "dev-2");
+        assert_eq!(first_again.label, "dev@example.test");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -9215,7 +9567,7 @@ mod tests {
         let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
         let label = |profile_id: &str| registry.get("owner-a", "codex", profile_id).unwrap().label;
         assert_eq!(label(&known.profile_id), "known");
-        assert_eq!(label(&unknown.profile_id), "codex-2");
+        assert_eq!(label(&unknown.profile_id), "chatgpt2");
         assert_eq!(label(&chosen.profile_id), "Personal");
         let unknown = observe_identity(
             &registry,
@@ -9242,11 +9594,10 @@ mod tests {
         let second = registry.create_managed("owner-a", "codex", "").unwrap();
         assert_eq!(
             (first.label.as_str(), second.label.as_str()),
-            ("codex-1", "codex-2")
+            ("chatgpt1", "chatgpt2")
         );
 
-        // `codex-2` reads like a `codex` suffix, but it is a fallback alias, so
-        // the known email `codex@` still claims the base label `codex`.
+        // `chatgpt2` is a fallback alias, so the known email `codex@` claims `codex`.
         let second = observe_identity(
             &registry,
             "codex",
@@ -9267,7 +9618,7 @@ mod tests {
                 .get("owner-a", "codex", &first.profile_id)
                 .unwrap()
                 .label,
-            "codex-1"
+            "chatgpt1"
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -9318,7 +9669,7 @@ mod tests {
         ] {
             let observed = observe_identity(&registry, "codex", &profile.profile_id, Some(summary));
             assert_eq!(
-                observed.label, "codex-1",
+                observed.label, "chatgpt1",
                 "summary {summary:?} should not relabel"
             );
         }
@@ -9565,7 +9916,7 @@ mod tests {
             .find(|candidate| candidate.profile_id == profile.profile_id)
             .unwrap();
 
-        assert_eq!(migrated.label, "codex-1");
+        assert_eq!(migrated.label, "chatgpt1");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -10601,7 +10952,7 @@ mod tests {
             .export_managed_context_materialization("owner-a", "claude", &profile.profile_id)
             .expect_err("Claude full login files must never export to managed contexts");
         assert!(
-            export_error.to_string().contains("setup token"),
+            export_error.to_string().contains("Settings > Accounts"),
             "{export_error}"
         );
 
@@ -11792,7 +12143,7 @@ echo "$3" >> "$HOME/calls"
                 Some("Work Mac"),
                 "antigravity",
             ),
-            "Alice (Work Mac)"
+            "Alice"
         );
         assert_eq!(
             account_copy::format_copied_account_label(
@@ -11800,11 +12151,11 @@ echo "$3" >> "$HOME/calls"
                 Some("Work Mac"),
                 "antigravity",
             ),
-            "Alice (Work Mac)"
+            "Alice"
         );
         assert_eq!(
             account_copy::format_copied_account_label(None, Some("Work Mac"), "antigravity"),
-            "Antigravity (Work Mac)"
+            ""
         );
 
         let (root, registry) = fixture();
@@ -11835,7 +12186,7 @@ echo "$3" >> "$HOME/calls"
             copy_id,
         ));
 
-        // Applying origin metadata replaces the legacy hex placeholder with account + machine name.
+        // Applying origin metadata replaces the legacy hex placeholder with the plain account name.
         assert!(registry
             .apply_copied_account_labels(
                 "owner-a",
@@ -11846,9 +12197,9 @@ echo "$3" >> "$HOME/calls"
             )
             .unwrap());
         let updated = registry.get("owner-a", "antigravity", copy_id).unwrap();
-        assert_eq!(updated.label, "Alice (Falkenstein 28)");
+        assert_eq!(updated.label, "Alice");
 
-        // Even without source_account_label, observing an identity upgrades a legacy label using source_machine_label.
+        // Even without source_account_label, observing an identity upgrades a legacy label to the plain email local part.
         let legacy2 = registry
             .create_managed("owner-a", "antigravity", "placeholder-2")
             .unwrap();
@@ -11883,7 +12234,7 @@ echo "$3" >> "$HOME/calls"
                 None,
             )
             .unwrap();
-        assert_eq!(observed.label, "carol (Studio Mac)");
+        assert_eq!(observed.label, "carol");
         let _ = fs::remove_dir_all(root);
     }
 

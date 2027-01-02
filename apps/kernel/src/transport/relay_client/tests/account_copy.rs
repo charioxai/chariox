@@ -310,6 +310,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
                 ),
                 token_issued_at_ms: None,
                 resume_after_unlock: resume,
+                account_metadata: None,
             },
         )
         .await

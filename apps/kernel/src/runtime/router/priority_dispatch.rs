@@ -1105,6 +1105,7 @@ impl CommandRouter {
             | LocalDaemonRequest::LinkProviderAccountProfile(_)
             | LocalDaemonRequest::ImportNativeProviderAccountProfile(_)
             | LocalDaemonRequest::RenameProviderAccountProfile(_)
+            | LocalDaemonRequest::SetProviderAccountClaudeMode(_)
             | LocalDaemonRequest::SetDefaultProviderAccountProfile(_)
             | LocalDaemonRequest::RefreshProviderAccountProfile(_)
             | LocalDaemonRequest::RemoveProviderAccountProfile(_)

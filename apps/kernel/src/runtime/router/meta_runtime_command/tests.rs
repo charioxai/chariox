@@ -363,6 +363,62 @@ fn account_copy_commands_keep_pinned_identity_and_operation() {
 }
 
 #[test]
+fn row3288_agent_account_commands_support_rename_and_set_default() {
+    let parse = |command: &str| {
+        super::provider_accounts::account_copy_request(
+            &crate::runtime::metaagent_command_registry::tokenize_command(command).unwrap(),
+        )
+    };
+    assert!(matches!(
+        parse("provider accounts set-default claude claude1").unwrap(),
+        LocalDaemonRequest::SetDefaultProviderAccountProfile(req)
+            if req.provider == "claude" && req.account_profile == "claude1"
+    ));
+    assert!(matches!(
+        parse("provider accounts rename claude claude1 Work").unwrap(),
+        LocalDaemonRequest::RenameProviderAccountProfile(req)
+            if req.provider == "claude"
+                && req.account_profile == "claude1"
+                && req.label == "Work"
+                && req.everywhere
+    ));
+    assert!(matches!(
+        parse("provider accounts rename claude claude1 Work --everywhere").unwrap(),
+        LocalDaemonRequest::RenameProviderAccountProfile(req)
+            if req.provider == "claude"
+                && req.account_profile == "claude1"
+                && req.label == "Work"
+                && req.everywhere
+    ));
+    assert!(matches!(
+        parse("provider accounts rename claude claude1 Work --this-machine").unwrap(),
+        LocalDaemonRequest::RenameProviderAccountProfile(req)
+            if req.provider == "claude"
+                && req.account_profile == "claude1"
+                && req.label == "Work"
+                && !req.everywhere
+    ));
+    assert!(matches!(
+        parse("provider accounts mode claude1 interactive").unwrap(),
+        LocalDaemonRequest::SetProviderAccountClaudeMode(req)
+            if req.provider == "claude"
+                && req.account_profile == "claude1"
+                && req.claude_mode == crate::account_profile::ClaudeAccountMode::Interactive
+                && req.everywhere
+    ));
+    assert!(matches!(
+        parse("provider accounts mode claude1 standard --this-machine").unwrap(),
+        LocalDaemonRequest::SetProviderAccountClaudeMode(req)
+            if req.provider == "claude"
+                && req.account_profile == "claude1"
+                && req.claude_mode == crate::account_profile::ClaudeAccountMode::Standard
+                && !req.everywhere
+    ));
+    assert!(parse("provider accounts mode claude1 headless").is_err());
+    assert!(parse("provider accounts mode claude1 -p").is_err());
+}
+
+#[test]
 fn account_copy_commands_are_discovered_and_admitted() {
     use crate::runtime::metaagent_command_registry::{
         execution_policy, tokenize_command, MetaCommandExecutionPolicy,
@@ -370,6 +426,13 @@ fn account_copy_commands_are_discovered_and_admitted() {
     for command in [
         "provider accounts list",
         "provider accounts list antigravity",
+        "provider accounts rename claude claude1 Work",
+        "provider accounts rename claude claude1 Work --everywhere",
+        "provider accounts rename claude claude1 Work --this-machine",
+        "provider accounts mode claude1 interactive",
+        "provider accounts mode claude1 standard --this-machine",
+        "provider accounts set-default claude claude1",
+        "provider accounts use-on claude claude1 worker-2",
         "provider accounts remove antigravity empty-entry",
         "provider accounts copy-offers",
         "provider accounts copy-targets",

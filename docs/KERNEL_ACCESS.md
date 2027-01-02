@@ -92,7 +92,7 @@ Registered provider ids (generated from `apps/kernel/src/provider/descriptors.rs
 <!-- provider-registry:start -->
 | Provider | ID | Launch backends |
 | --- | --- | --- |
-| Claude | `claude` | `claude-p` (Claude), `claude-headless` (Claude interactive) |
+| Claude | `claude` | `claude-p` (Claude) |
 | Codex | `codex` | `codex` (Codex) |
 | OpenCode | `opencode` | `opencode` (OpenCode) |
 | Antigravity | `antigravity` | `antigravity` (Antigravity) |

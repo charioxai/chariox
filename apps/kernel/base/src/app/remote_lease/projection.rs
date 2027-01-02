@@ -1734,12 +1734,34 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     flushed.recorded_at_ms,
                 );
             }
+            let attribution = {
+                let agent = self.app.agents().get_agent(agent_id).ok();
+                let agent_label = agent
+                    .as_ref()
+                    .and_then(|a| a.alias())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                let session_alias = session
+                    .alias()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                let is_assistant = agent
+                    .as_ref()
+                    .is_some_and(|a| session.is_assistant_agent(a));
+                crate::history::model_usage::AgentUsageAttribution {
+                    agent_label,
+                    session_alias,
+                    is_assistant,
+                }
+            };
             for completion in &matching_completions {
                 if completion.home_prompt_id.as_deref() == Some(prompt.id()) {
                     if let Err(error) = self
                         .app
                         .operational_history_store()
-                        .save_model_usage_with_account(
+                        .save_model_usage_with_attribution(
                             session_id,
                             agent_id,
                             prompt.id(),
@@ -1748,6 +1770,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             account_profile.as_deref(),
                             completion.completed_at_ms,
                             &completion.model_usage,
+                            &attribution,
                         )
                     {
                         self.app
@@ -1765,6 +1788,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                                     owner_user_id: owner_user_id.clone(),
                                     recorded_at_ms: completion.completed_at_ms,
                                     usage: completion.model_usage.clone(),
+                                    attribution: attribution.clone(),
                                 },
                             );
                         tracing::warn!(

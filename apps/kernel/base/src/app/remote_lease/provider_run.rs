@@ -209,9 +209,32 @@ impl<'a> RemoteLeaseRuntime<'a> {
             &leased_agent.backing_session_id,
             &leased_agent.backing_agent_id,
         );
+        let account_owner = crate::account_profile::provider_account_authority_owner_for_lease(
+            self.app.config(),
+            &self.app.provider_account_profiles,
+            &lease.owner_user_id,
+            &leased_agent.provider,
+            &leased_agent.account_profile,
+        )
+        .unwrap_or_else(|_| {
+            crate::account_profile::provider_account_authority_owner_user_id(
+                self.app.config(),
+                &lease.owner_user_id,
+            )
+        });
+        let expected_provider = self
+            .app
+            .provider_account_profiles
+            .resolve_claude_launch_provider(
+                &account_owner,
+                &leased_agent.provider,
+                &leased_agent.account_profile,
+            );
         let existing_profile_matches = existing.as_ref().is_some_and(|run| {
-            run.provider() == leased_agent.provider
-                && run.account_profile() == leased_agent.account_profile
+            run.provider() == expected_provider
+                && (run.account_profile() == leased_agent.account_profile
+                    || crate::account_profile::provider_account_selection_for_run(run)
+                        == leased_agent.account_profile)
                 && run.model() == leased_agent.model.as_deref().unwrap_or("default")
                 && run.variant() == leased_agent.effort.as_deref()
                 && run.service_tier() == leased_agent.service_tier.as_deref()

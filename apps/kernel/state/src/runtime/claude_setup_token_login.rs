@@ -101,7 +101,7 @@ pub async fn ensure_replacement_allowed(
     .map_err(|error| login_error(&format!("check setup token replacement: {error}")))??;
     if exists {
         return Err(login_error(
-            "A setup token already exists for this profile. Choose Log in in Provider Accounts to authorize a replacement.",
+            "A sign-in already exists for this account. Choose Sign in in Provider Accounts to replace it.",
         ));
     }
     Ok(())
@@ -185,7 +185,7 @@ pub async fn reconcile(
     store.append_setup_token_note(
         owner_user_id,
         &record.login_id,
-        "Verifying the setup token with Claude…",
+        "Verifying your Claude sign-in…",
         crate::session::unix_epoch_ms(),
     )?;
     if let Err(message) = verify(
@@ -495,7 +495,7 @@ async fn store_token(
             store.append_setup_token_note(
                 owner_user_id,
                 &record.login_id,
-                "Claude setup token verified and stored in the Chariox Vault. Unattended agents can now use this account.",
+                "Claude sign-in verified and saved. Agents can now use this account.",
                 now_ms,
             )?;
             runtime_state.invalidate_claude_token_check(owner_user_id, &record.account_profile).await;

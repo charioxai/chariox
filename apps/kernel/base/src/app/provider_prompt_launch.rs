@@ -52,7 +52,10 @@ impl DaemonApp {
             run.provider(),
             run.account_profile(),
         )?;
-        Ok((selected.profile_id == launched.profile_id).then_some(run))
+        let claude_mode_matches = crate::provider::canonical_provider_family(run.provider())
+            != Some("claude")
+            || run.provider() == selected.claude_mode.unwrap_or_default().provider_id();
+        Ok((selected.profile_id == launched.profile_id && claude_mode_matches).then_some(run))
     }
 
     #[cfg(test)]
@@ -138,6 +141,20 @@ impl DaemonApp {
         run: &crate::provider::RuntimeProviderRun,
         agent: &crate::agent::AgentInstance,
     ) -> bool {
+        if crate::provider::canonical_provider_family(run.provider()) == Some("claude") {
+            if let Ok(authority_owner) = self.provider_account_authority_owner_for_agent(agent) {
+                let desired = self
+                    .provider_account_profiles
+                    .resolve_claude_launch_provider(
+                        &authority_owner,
+                        run.provider(),
+                        run.account_profile(),
+                    );
+                if desired != run.provider() {
+                    return false;
+                }
+            }
+        }
         let relaunchable = crate::boundary_helpers::can_relaunch_run_with_held_credential(
             &self.config,
             &self.provider_account_profiles,
@@ -245,8 +262,14 @@ impl DaemonApp {
                 ),
             });
         }
-        let provider = crate::provider::provider_id_for_launch(agent.provider());
-        let adapter_key = crate::provider::adapter_key_for_provider(provider);
+        let provider = self
+            .provider_account_profiles
+            .resolve_claude_launch_provider(
+                &account_owner,
+                agent.provider(),
+                agent.provider_account_profile(),
+            );
+        let adapter_key = crate::provider::adapter_key_for_provider(&provider);
         let session = self.sessions.get_session(session_id)?;
         let effective_config =
             self.agents()
@@ -254,7 +277,7 @@ impl DaemonApp {
         let mut request = LaunchProviderRequest::new(
             session_id,
             adapter_key,
-            provider,
+            provider.as_str(),
             agent.provider_account_profile(),
             agent.model().unwrap_or("default"),
         )
@@ -265,7 +288,7 @@ impl DaemonApp {
         .with_permission_level(effective_config.permission_level);
         request = request.with_workspace_live_sync_mode(
             crate::provider::provider_workspace_live_sync_mode_for_session(
-                provider,
+                &provider,
                 &self.config,
                 Some(&session),
             ),
@@ -289,7 +312,14 @@ impl DaemonApp {
         if let Some(stale_run) = self
             .providers
             .get_run_for_agent(session_id, agent_id)
-            .filter(|run| crate::boundary_helpers::run_profile_is_stale_for_agent(run, &agent))
+            .filter(|run| {
+                crate::boundary_helpers::run_profile_is_stale_for_agent(run, &agent)
+                    || (run.client_interface().is_chariox()
+                        && run.state() != ProviderRunState::Ended
+                        && crate::provider::canonical_provider_family(run.provider())
+                            == Some("claude")
+                        && run.provider() != provider)
+            })
         {
             // A background command is a child of this process, and the provider's notification
             // turn for it comes from the same process: ending it would end both. A command whose

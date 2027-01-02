@@ -127,6 +127,11 @@ pub fn command(tokens: &[String]) -> Result<(), DaemonError> {
                     matches!(
                         v.as_str(),
                         "list"
+                            | "rename"
+                            | "mode"
+                            | "set-default"
+                            | "default"
+                            | "use-on"
                             | "remove"
                             | "copy-offers"
                             | "copy-targets"

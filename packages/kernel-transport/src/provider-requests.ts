@@ -24,6 +24,7 @@ export {
   linkProviderAccountProfileRequest,
   importNativeProviderAccountProfileRequest,
   renameProviderAccountProfileRequest,
+  setProviderAccountClaudeModeRequest,
   setDefaultProviderAccountProfileRequest,
   refreshProviderAccountProfileRequest,
   removeProviderAccountProfileRequest,

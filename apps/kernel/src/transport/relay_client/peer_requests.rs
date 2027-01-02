@@ -416,6 +416,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
         credential,
         token_issued_at_ms,
         resume_after_unlock,
+        account_metadata,
     } = request
     {
         let identity = match admitted_account_copy_sender(
@@ -453,6 +454,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             binding,
                             credential.issued_at(token_issued_at_ms),
                             resume_after_unlock,
+                            account_metadata,
                         )
                         .await;
                     let response = match result {
@@ -461,6 +463,96 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             code: map_relay_error(&error).code,
                         },
                     };
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
+            .await;
+    }
+    if let RelayPeerRequest::RenameProviderAccount {
+        identity: account_identity,
+        label,
+        stamp,
+    } = request
+    {
+        let identity = match admitted_account_copy_sender(
+            router,
+            from_daemon_id,
+            &requester_public_key,
+            caller_identity.as_ref(),
+            &encrypted_request,
+        ) {
+            Ok(identity) => identity,
+            Err(()) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::ProviderAccountRenamed {
+                        outcome: crate::account_profile::RemoteAccountRenameOutcome::Unauthorized,
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let response = router
+                        .runtime_state()
+                        .handle_remote_provider_account_rename(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            account_identity,
+                            label,
+                            stamp,
+                        )
+                        .await;
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
+            .await;
+    }
+    if let RelayPeerRequest::SetProviderAccountClaudeMode {
+        identity: account_identity,
+        claude_mode,
+        stamp,
+    } = request
+    {
+        let identity = match admitted_account_copy_sender(
+            router,
+            from_daemon_id,
+            &requester_public_key,
+            caller_identity.as_ref(),
+            &encrypted_request,
+        ) {
+            Ok(identity) => identity,
+            Err(()) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::ProviderAccountClaudeModeUpdated {
+                        outcome: crate::account_profile::RemoteAccountRenameOutcome::Unauthorized,
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let response = router
+                        .runtime_state()
+                        .handle_remote_provider_account_claude_mode(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            account_identity,
+                            claude_mode,
+                            stamp,
+                        )
+                        .await;
                     encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
                 },
             )
@@ -1282,6 +1374,8 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     }
                 }
                 RelayPeerRequest::InstallProviderAccountCopy { .. }
+                | RelayPeerRequest::RenameProviderAccount { .. }
+                | RelayPeerRequest::SetProviderAccountClaudeMode { .. }
                 | RelayPeerRequest::InstallVaultEntryCopy { .. }
                 | RelayPeerRequest::RequestProviderAccountCopy { .. }
                 | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {

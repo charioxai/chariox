@@ -29,7 +29,7 @@ registerRecordedKernelProviders()
 test("provider catalog projection owns backend grouping and labels", () => {
   const catalog = providerCatalog()
 
-  assert.deepEqual(providerCatalogBackendOptions(catalog), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
+  assert.deepEqual(providerCatalogBackendOptions(catalog), ["antigravity", "claude-p", "codex", "opencode"])
   assert.deepEqual(providerCatalogBackendOptions(null), [])
   assert.equal(providerCatalogItemBelongsToBackend("codex", "codex"), true)
   assert.equal(providerCatalogItemBelongsToBackend("openrouter", "opencode"), true)
@@ -43,7 +43,7 @@ test("provider catalog projection owns backend grouping and labels", () => {
   assert.equal(formatBackendProviderLabel("codex"), "Codex")
   assert.equal(formatBackendProviderLabel("opencode"), "OpenCode")
   assert.equal(formatBackendProviderLabel("antigravity"), "Antigravity")
-  assert.equal(formatBackendProviderLabel("claude-headless"), "Claude interactive")
+  assert.equal(formatBackendProviderLabel("claude-headless"), "Claude")
   assert.equal(formatBackendProviderLabel("claude-p"), "Claude")
   assert.equal(formatBackendProviderLabel("claude"), "Claude")
   assert.equal(isBackendProviderId("claude-p"), true)
@@ -67,15 +67,15 @@ test("provider catalog projection keeps models under their selected backend", ()
   )
   assert.deepEqual(
     providerCatalogModelOptions(catalog, "claude-headless").map((option) => option.id),
-    ["claude-headless/opus"],
+    ["claude-p/opus", "claude-headless/opus"],
   )
   assert.deepEqual(
     providerCatalogModelOptions(catalog, "claude-p").map((option) => option.id),
-    ["claude-p/opus"],
+    ["claude-p/opus", "claude-headless/opus"],
   )
   assert.deepEqual(
     providerCatalogModelOptions(catalog, "claude").map((option) => option.id),
-    ["claude-p/opus"],
+    ["claude-p/opus", "claude-headless/opus"],
   )
   assert.deepEqual(
     providerCatalogModelOptions(catalog, "antigravity").map((option) => option.id),

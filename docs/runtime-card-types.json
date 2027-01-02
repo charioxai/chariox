@@ -60,7 +60,7 @@
       "verification_body": "{provider} account `{account}` on {machine} requires verification before continuing.\n\nComplete account verification in your browser (or Provider Accounts), then choose Retry — or dismiss this card to switch the agent to another provider or account.",
       "verification_retry_label": "Retry after verifying",
       "verification_dismiss_label": "Dismiss (switch provider)",
-      "claude_setup_token_recovery_body": "{provider} on {machine}: {reason}. Sign in with a Claude setup token; other machines are not affected."
+      "claude_setup_token_recovery_body": "{provider} on {machine}: {reason}. Sign in to Claude again; other machines are not affected."
     }
   },
   {
@@ -474,11 +474,11 @@
     "type": "provider_sign_in_notice_origin_kernel",
     "class": "person action or answer",
     "copy": {
-      "claude_setup_token_expiring_title": "Renew Claude setup token on {machine}",
-      "claude_setup_token_expiring_body": "Your one-year Claude setup token for {account} on {machine} expires on {end_date}. Create a new setup token so Claude keeps working on this machine.",
-      "claude_setup_token_expired_title": "Claude setup token expired on {machine}",
-      "claude_setup_token_expired_body": "Your one-year Claude setup token for {account} on {machine} has reached its end date. Create a new setup token to keep Claude working on this machine.",
-      "claude_setup_token_renew_action": "Create new setup token on {machine}"
+      "claude_setup_token_expiring_title": "Renew Claude sign-in on {machine}",
+      "claude_setup_token_expiring_body": "Your Claude sign-in for {account} on {machine} expires on {end_date}. Sign in again so Claude keeps working on this machine.",
+      "claude_setup_token_expired_title": "Claude sign-in expired on {machine}",
+      "claude_setup_token_expired_body": "Your Claude sign-in for {account} on {machine} has expired. Sign in again to keep Claude working on this machine.",
+      "claude_setup_token_renew_action": "Sign in to Claude on {machine}"
     }
   },
   {
