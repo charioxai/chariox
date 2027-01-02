@@ -125,6 +125,11 @@ export const slicesStyles = `
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 38%, var(--line));
 }
+.slices-button[data-slice-action="start"],
+.slices-button[data-slice-action="stop"],
+.slices-button[data-slice-action="remove"] {
+  min-width: 13ch;
+}
 .slices-detail {
   display: flex;
   flex-direction: column;
