@@ -39,7 +39,7 @@ export const messagesProgramStyles = `
 .terminal-os .messages-thread-title { margin: 0; font: inherit; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .messages-thread-sub { color: var(--muted); }
 .terminal-os .messages-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: calc(var(--density-gap) * 2); display: flex; flex-direction: column; gap: var(--density-gap); }
-.terminal-os .messages-scroll > time { align-self: center; }
+.terminal-os .messages-scroll > time { align-self: center; font-variant-numeric: tabular-nums; }
 .terminal-os .messages-bubble-wrap { display: flex; flex-direction: column; max-width: 82%; }
 .terminal-os .messages-bubble-wrap[data-direction="inbound"] { align-self: flex-start; align-items: flex-start; }
 .terminal-os .messages-bubble-wrap[data-direction="outbound"] { align-self: flex-end; align-items: flex-end; }
@@ -67,7 +67,7 @@ export const messagesProgramStyles = `
 .terminal-os .messages-field { display: flex; flex-direction: column; gap: var(--density-pad-block); }
 .terminal-os .messages-label { font-weight: 600; color: var(--muted); }
 .terminal-os .messages-contact-list { display: flex; flex-direction: column; border: var(--rule); border-radius: var(--density-radius); background: var(--panel); overflow: hidden; max-height: calc(var(--px) * 220); overflow-y: auto; }
-.terminal-os .messages-contact-item { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: calc(var(--px) * 44); padding: var(--density-gap) calc(var(--px) * 12); border: 0; border-bottom: var(--rule); background: transparent; color: inherit; font: inherit; text-align: left; cursor: var(--cursor-pointer); }
+.terminal-os .messages-contact-item { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: calc(var(--px) * 44); padding: var(--density-gap) calc(var(--px) * 12); border: 0; border-bottom: var(--rule); background: transparent; color: inherit; font: inherit; font-variant-numeric: tabular-nums; text-align: left; cursor: var(--cursor-pointer); }
 .terminal-os .messages-contact-item:hover { background: var(--surface-hover); }
 .terminal-os .messages-contact-item:last-child { border-bottom: 0; }
 .terminal-os .messages-empty { padding: calc(var(--px) * 28) calc(var(--px) * 18); text-align: center; color: var(--muted); }
