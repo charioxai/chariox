@@ -142,7 +142,7 @@ test("Row 2491: workflow node prompt bar resolves raw internal agent ID to the a
     nodeAgentId: rawAgentId,
     listedAgents: [{ id: rawAgentId, name: "agent-1" }],
   })
-  assert.equal(input.placeholder, "Message agent-1…")
+  assert.equal(input.placeholder, "agent-1")
 })
 
 test("Row 2491: workflow node prompt bar preserves explicit human node aliases", async t => {
@@ -151,7 +151,7 @@ test("Row 2491: workflow node prompt bar preserves explicit human node aliases",
     nodeAgentId: rawAgentId,
     listedAgents: [{ id: rawAgentId, name: "agent-1" }],
   })
-  assert.equal(input.placeholder, "Message Review…")
+  assert.equal(input.placeholder, "Review")
 })
 
 test("Row 2491: workflow node prompt bar falls back to selected node when agent alias is unavailable and node label is a raw ID", async t => {
@@ -160,7 +160,7 @@ test("Row 2491: workflow node prompt bar falls back to selected node when agent 
     nodeAgentId: rawAgentId,
     listedAgents: [],
   })
-  assert.equal(input.placeholder, "Message selected node…")
+  assert.equal(input.placeholder, "selected node")
 })
 
 test("Row 2491: workflow node prompt bar falls back to selected node when node name equals node id and agent alias is unavailable", async t => {
@@ -170,7 +170,7 @@ test("Row 2491: workflow node prompt bar falls back to selected node when node n
     nodeAgentId: null,
     listedAgents: [],
   })
-  assert.equal(shortIdInput.placeholder, "Message selected node…")
+  assert.equal(shortIdInput.placeholder, "selected node")
 
   const rawNodeIdInput = await renderWorkflowPromptBar(t, {
     nodeId: "node-01a1cf196da00002",
@@ -178,5 +178,5 @@ test("Row 2491: workflow node prompt bar falls back to selected node when node n
     nodeAgentId: rawAgentId,
     listedAgents: [],
   })
-  assert.equal(rawNodeIdInput.placeholder, "Message selected node…")
+  assert.equal(rawNodeIdInput.placeholder, "selected node")
 })

@@ -26,6 +26,7 @@ export const RoomHidden = memo(function RoomHidden({ navigator, kernelId, roomId
   useFastTouchTap(menu, compact && open, ".nav-row-trailing-action", ".room-hidden-menu")
   // Unhide shows at once (the agent leaves this list and its stripe returns); a refusal brings it back here and says so below the row.
   const unhide = async (agent: RoomAgent) => {
+    if (agents.length <= 1) setOpen(false)
     try { await navigator.prompts.hideAgent({ kernelId, sessionId: roomId, agentId: agent.id }, false) }
     catch (error) { reportUiError("room-hidden.unhide", error) }
   }

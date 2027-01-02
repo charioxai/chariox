@@ -19,8 +19,6 @@ export const agentsPanelMoreStyles = `
 /* Expanded rows are two lines like their text: the compact third line (machine and Room) takes no height there, and the Room column
    puts the Project and the machine side by side under the Room. */
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-content { grid-template-rows: var(--size-20) minmax(0, auto) 0; overflow: hidden; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-content { grid-template-rows: none; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-route { display: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary[data-empty="true"],
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary[data-inline-route="true"][data-no-provider="true"] { display: none; }
 .terminal-os .agents-where-room { grid-column: 1 / -1; }
@@ -46,7 +44,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-now { color: color-mix(in srgb, var(--ink) 82%, var(--muted)); }
 .terminal-os .agents-now.problem { color: color-mix(in srgb, var(--status-waiting) 48%, var(--ink)); font-weight: 500; }
 .terminal-os .agents-said, .terminal-os .agents-cell-where small { color: var(--muted); }
-.terminal-os .agents-cell-where > span { color: var(--ink); }
+.terminal-os .agents-cell-where > span, .terminal-os .agents-cell-where > .agents-where-project { color: var(--ink); }
 .terminal-os .agents-where-machine { display: inline-flex !important; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .agents-where-machine > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* A search line sits 2px into its row's bottom padding: the row gives that up, so their boxes never overlap, at rest or in a move. */

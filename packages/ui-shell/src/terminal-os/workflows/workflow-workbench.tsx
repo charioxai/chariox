@@ -708,7 +708,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const workflowReady = surface !== "canvas" || graph.nodes.length === 0 || canvasReady
   return <><div ref={workbenchRef} className="workflow-workbench" data-workflow-workbench={workflow.id} data-workflow-ready={workflowReady}>
     <header className="workflow-command-bar">
-      <nav className="workflow-view-tabs" aria-label="Workflow views">{viewOptions.map(([id, title]) => <ActionControl key={id} action="workflow.surface"><button type="button" className={surface === id ? "active" : ""} data-phone-section={id} aria-current={surface === id || undefined} aria-pressed={surface === id} onClick={() => { setSurface(id); setViewMenuOpen(false) }}>{title}</button></ActionControl>)}</nav>
+      <nav className="workflow-view-tabs" aria-label="Workflow views">{viewOptions.map(([id, title]) => <ActionControl key={id} action="workflow.surface"><button type="button" className={surface === id ? "active" : ""} data-workflow-surface={id} aria-current={surface === id || undefined} aria-pressed={surface === id} onClick={() => { setSurface(id); setViewMenuOpen(false) }}>{title}</button></ActionControl>)}</nav>
       <div ref={viewMenu} className="workflow-view-overflow">
         <ActionControl action="workflow.surface"><button type="button" className={`workflow-view-overflow-trigger${viewMenuOpen ? " active" : ""}`} aria-label="Workflow views" aria-haspopup="menu" aria-expanded={viewMenuOpen} onClick={() => setViewMenuOpen(value => !value)}><Icon name="plus" /></button></ActionControl>
         <div className="provider-menu workflow-view-menu" aria-label="Workflow views" role="menu" hidden={!viewMenuOpen}>

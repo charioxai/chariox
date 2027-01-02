@@ -13,6 +13,7 @@ import { ActionControl } from "./action-control.js"
 import { DeleteAgentConfirm, useRunningAgentsForDelete } from "./delete-agent-confirm.js"
 import { useOutsidePressDismiss } from "./dismiss-gesture.js"
 import { Icon } from "./icon.js"
+import { PhoneSheet } from "./phone-sheet.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import { isPhoneSheetMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
@@ -99,7 +100,7 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
   useOutsidePressDismiss(
     () => anchor.ownerDocument,
     !confirmingDelete && !editingInstructions,
-    target => Boolean(menu.current?.contains(target) || submenu.current?.contains(target) || anchor.contains(target) || target?.closest?.(".agent-option-submenu")),
+    target => Boolean(menu.current?.contains(target) || submenu.current?.contains(target) || anchor.contains(target) || target?.closest?.(".agent-option-submenu, [data-phone-menu-scrim], .phone-home-edge")),
     onClose,
   )
   useEffect(() => {
@@ -108,10 +109,11 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || doc.querySelector(".agent-option-submenu")) return
       event.preventDefault()
+      event.stopPropagation()
       if (openedRef.current) { setOpened(false); configuration.current?.focus() } else { onClose(); anchor.focus() }
     }
-    doc.addEventListener("keydown", escape)
-    return () => { doc.removeEventListener("keydown", escape) }
+    doc.addEventListener("keydown", escape, true)
+    return () => { doc.removeEventListener("keydown", escape, true) }
   }, [anchor, onClose, confirmingDelete, editingInstructions])
   // A delete leaves at once and offers Undo (UI-OPTIMISTIC-01) when idle; running work asks first and names what will stop.
   const remove = () => {
@@ -137,22 +139,24 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
   }
   return createPortal(<>
     <div ref={menu} className="provider-menu agent-options-menu agent-row-options-menu room-agent-menu" role="menu" aria-label={`${agent.name} options`}>
+      <PhoneSheet back={() => { if (openedRef.current) setOpened(false); else onClose() }} opener={anchor} deferFocus={compact} />
       <div className="agent-option-list">
-        <ActionControl action="agent.setting"><MenuRow className="agent-management-option" ref={configuration} role="menuitem" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></MenuRow></ActionControl>
-        {hide ? <ActionControl action="room.agent_hide"><MenuRow className="agent-management-option" role="menuitem" data-action="hide-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={() => { hide(); onClose() }}><span>Hide</span><Icon name="eye-closed" /></MenuRow></ActionControl> : null}
-        <ActionControl action="room.agent_delete"><MenuRow className="agent-management-option agent-delete-option" role="menuitem" data-action="delete-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={remove}><span>Delete</span><Icon name="trash" /></MenuRow></ActionControl>
+        <ActionControl action="agent.setting"><MenuRow className="agent-management-option" ref={configuration} role="menuitem" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={event => { if (!compact && event.pointerType !== "touch") setOpened(true) }}><span>Configuration</span><Icon name="chevron" /></MenuRow></ActionControl>
+        {hide ? <ActionControl action="room.agent_hide"><MenuRow className="agent-management-option" role="menuitem" data-action="hide-agent" onPointerEnter={event => { if (!compact && event.pointerType !== "touch") { setOpened(false); controls.close() } }} onClick={() => { hide(); onClose() }}><span>Hide</span><Icon name="eye-closed" /></MenuRow></ActionControl> : null}
+        <ActionControl action="room.agent_delete"><MenuRow className="agent-management-option agent-delete-option" role="menuitem" data-action="delete-agent" onPointerEnter={event => { if (!compact && event.pointerType !== "touch") { setOpened(false); controls.close() } }} onClick={remove}><span>Delete</span><Icon name="trash" /></MenuRow></ActionControl>
       </div>
     </div>
-    {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} onEditInstructions={() => { controls.close(); setEditingInstructions(true) }} /> : null}
+    {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} onBack={() => setOpened(false)} onEditInstructions={() => { controls.close(); setEditingInstructions(true) }} /> : null}
   </>, host)
 })
 
-const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls, onEditInstructions }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings>; readonly onEditInstructions: () => void }) {
+const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls, onBack, onEditInstructions }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings>; readonly onBack: () => void; readonly onEditInstructions: () => void }) {
   const compact = useCompact()
   usePlaced(reference, anchor, false)
   useFastTouchTap(reference, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   return (
     <div ref={reference} className="provider-menu agent-options-menu agent-row-options-menu room-agent-configuration" role="menu" aria-label={`${name} configuration`}>
+      <PhoneSheet back={onBack} opener={anchor} deferFocus={compact} />
       <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu /><AgentInstructionsOption navigator={navigator} target={target} onEdit={onEditInstructions} onEnter={controls.close} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
       <AgentChoices settings={controls} hover />
     </div>

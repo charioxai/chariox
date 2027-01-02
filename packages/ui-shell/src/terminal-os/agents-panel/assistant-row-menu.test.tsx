@@ -67,29 +67,40 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
   await act(async () => { shell.kernel.setStatus(connected) })
   await settle(40)
 
-  // Phone CSS keeps the 44px touch trigger visible and reserves trailing space on assistant rows.
+  // Phone CSS hides permanent three-dots buttons and keeps full-width touch-height rows (press-and-hold opens the menu).
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-item\.has-agent-menu\s*>\s*\.assistant-menu-row\s*\{[^}]*padding-inline-end:\s*calc\(var\(--touch-target\)\s*\+\s*var\(--density-pad-block\)\);/,
-    "phone assistant rows reserve trailing space for the touch options trigger",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-menu-trigger\s*\{\s*display:\s*none;\s*\}/,
+    "phone assistant rows hide the hover-only options trigger",
   )
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.assistant-menu-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*width:\s*var\(--touch-target\);[^}]*height:\s*var\(--touch-target\);[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/,
-    "phone assistant options trigger stays visible at touch-target size",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-row\s*\{\s*min-height:\s*var\(--touch-target\);\s*\}/,
+    "phone assistant rows keep touch-target row height",
   )
 
   // Open the phone Agents panel.
   await shell.click("[data-dock-start]")
-  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-action='assistant-row-menu']"); i++) await settle(15)
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-assistant='k1/asst-ada']"); i++) await settle(15)
 
-  const adaTrigger = shell.doc.querySelector<HTMLButtonElement>("[data-action='assistant-row-menu'][aria-label='Options for Ada']")
-  const bobTrigger = shell.doc.querySelector<HTMLButtonElement>("[data-action='assistant-row-menu'][aria-label='Options for Bob']")
-  assert.ok(adaTrigger, "default Assistant row shows an Options button on phone")
-  assert.ok(bobTrigger, "non-default Assistant row shows an Options button on phone")
+  const adaRow = shell.doc.querySelector<HTMLButtonElement>("[data-assistant='k1/asst-ada']")!
+  const bobRow = shell.doc.querySelector<HTMLButtonElement>("[data-assistant='k1/asst-bob']")!
+  assert.ok(adaRow, "default Assistant row renders on phone")
+  assert.ok(bobRow, "non-default Assistant row renders on phone")
 
-  // 1) Default Assistant (Ada) shows Clear default, Rename, and Delete (hiding redundant Set as default).
-  await shell.click("[data-action='assistant-row-menu'][aria-label='Options for Ada']")
+  // 1) Press-and-hold on default Assistant (Ada) opens Clear default, Rename, and Delete (hiding redundant Set as default).
+  await act(async () => {
+    const down = new shell.doc.defaultView!.Event("pointerdown", { bubbles: true, cancelable: true })
+    Object.assign(down, { pointerType: "touch", pointerId: 11, clientX: 80, clientY: 160 })
+    adaRow.dispatchEvent(down)
+  })
+  await settle(480)
+  await act(async () => {
+    const up = new shell.doc.defaultView!.Event("pointerup", { bubbles: true, cancelable: true })
+    Object.assign(up, { pointerType: "touch", pointerId: 11, clientX: 80, clientY: 160 })
+    adaRow.dispatchEvent(up)
+    adaRow.click()
+  })
   await settle()
   assert.deepEqual(
     shell.text("[data-assistant-row-menu] [role='menuitem']"),

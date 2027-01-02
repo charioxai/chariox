@@ -87,7 +87,7 @@ test("Screenshot Editor inherits terminal-os look, uses border-box sizing and 44
 test("phone Sub-Agents stripe and tree card controls meet 44px touch targets", () => {
   assert.match(
     phoneShellStyles,
-    /\[data-sub-agents-stripe\]\s+:is\(\.work-copy,\s*\.work-icon-action\)\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+    /\[data-sub-agents-stripe\]\s+:is\(\.work-copy, \.work-icon-action\)::before \{[^}]*min-height: var\(--touch-target\);/,
   )
   assert.match(
     phoneShellStyles,

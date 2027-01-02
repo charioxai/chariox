@@ -20,7 +20,7 @@ export const OptionChooser = memo(function OptionChooser({ anchor, label, choice
   const panel = useRef<HTMLDivElement>(null)
   useChoiceMenu(anchor, panel, onClose, choices, anchor.closest(".room-window-settings-menu") ? "beside-bottom" : anchor.closest(submenuParents) ? "beside" : "auto", takeFocus)
   useFastTouchTap(panel, compact, ".agent-option-choice", ".provider-menu, .agent-option-choices")
-  const host = anchor.closest<HTMLElement>(".provider-menu, .session-flyout-panel") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
+  const host = (compact ? null : anchor.closest<HTMLElement>(".provider-menu:not([data-phone-sheet]), .session-flyout-panel:not([data-phone-sheet])")) ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const carried = Boolean(anchor.closest(".carry-panel, [data-carried-options]"))
   return createPortal(<div ref={panel} data-carried-options={carried ? true : undefined} className="provider-menu agent-option-submenu" role="menu" tabIndex={-1} aria-label={label} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave && (event => onPointerLeave(event.relatedTarget))}>
     <PhoneSheet back={onClose} opener={anchor} deferFocus={compact} />

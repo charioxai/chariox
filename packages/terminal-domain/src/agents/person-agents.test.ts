@@ -13,7 +13,7 @@ import { personInboxResource, type PersonInbox } from "../notification-center/pe
 import type { RoomInteraction } from "../room/room-state.js"
 import { agentsPanelView } from "./agents-panel-view.js"
 import { noAgentsPanelFilters } from "./agents-panel-state.js"
-import { personAgentKey, personAgents, waitingForText } from "./person-agents.js"
+import { personAgentKey, personAgents } from "./person-agents.js"
 
 const mac = kernelId("mac"), b3 = kernelId("b3")
 const now = 10_000_000
@@ -368,10 +368,10 @@ test("Row 1396: waiting_on from Room list carries into PersonAgentRow and format
   const byId = (id: string) => rows.find(row => row.agent_id === id)!
 
   assert.equal(byId("a-proc").status, "waiting")
-  assert.equal(waitingForText(byId("a-proc").waiting_on, now), "Waiting for cargo test · 4 min")
-  assert.equal(waitingForText(byId("a-timer").waiting_on, now), "Waiting for check review · 1 min")
-  assert.equal(waitingForText(byId("a-sub").waiting_on, now), "Waiting for reply from opus1 · 35 s")
-  assert.equal(waitingForText(byId("a-old").waiting_on, now), "Waiting")
+  assert.equal(byId("a-proc").waiting_on?.kind, "background_command")
+  assert.equal(byId("a-timer").status, "waiting")
+  assert.equal(byId("a-sub").status, "waiting")
+  assert.equal(byId("a-old").status, "waiting")
   assert.equal(byId("a-prov").status, "idle", "provider wait kind is an active turn, not a between-turns wait")
   assert.equal(byId("a-prov").waiting_on, null)
   assert.equal(byId("a-work").status, "working")

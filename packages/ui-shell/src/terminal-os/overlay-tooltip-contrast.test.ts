@@ -72,7 +72,6 @@ test("Row 1670: every lens overlay (including tooltips and toasts) pairs --lens 
         <div id="sub-agents" class="sub-agents-popup">Sub-agents</div>
         <div id="desk-pop" class="desk-arrangement-popover">Desk</div>
         <div id="phone-sheet" class="phone-model-sheet">Sheet</div>
-        <div id="phone-menu" class="phone-room-menu">Menu</div>
         <div id="notif" class="notification-banner">Notice</div>
         <div id="carry" class="carry-panel">Carry</div>
       </div>
@@ -95,7 +94,7 @@ test("Row 1670: every lens overlay (including tooltips and toasts) pairs --lens 
 
   // Cascade check: across prototypeStyles + materialSurfaces, tooltips and every lens overlay end up with var(--ink) on var(--lens).
   const allRules = [...protoRules, ...surfaceRules]
-  const ids = ["app-tip", "pick-tip", "ds-tip", "toast", "menu", "listbox", "dialog", "sub-agents", "desk-pop", "phone-sheet", "phone-menu", "notif", "carry"]
+  const ids = ["app-tip", "pick-tip", "ds-tip", "toast", "menu", "listbox", "dialog", "sub-agents", "desk-pop", "phone-sheet", "notif", "carry"]
   for (const id of ids) {
     const el = document.getElementById(id)!
     let bg = ""

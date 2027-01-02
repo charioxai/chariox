@@ -33,7 +33,6 @@ import { AssistantRowMenu, RoomAgentMenu } from "../lazy-surfaces.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
-import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import type { RevealHit } from "../prepared-rooms.js"
@@ -209,9 +208,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const [menu, setMenu] = useState<Menu | null>(null)
   const [roomMenu, setRoomMenu] = useState<RoomMenu | null>(null)
   const [rowMenu, setRowMenu] = useState<{ readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null>(null)
-  const hasWaitingTimer = visibleAgents.rows.some(row => !row.unreachable && row.status === "waiting" && Boolean(row.waiting_on))
-  const now = useHalfMinuteNow(hasWaitingTimer)
-  const waitClock = hasWaitingTimer ? now : Date.now()
+  const now = Date.now()
   // An agent that leaves the list (deleted, or its Room archived) takes its menu with it.
   useEffect(() => { if (rowMenu && !visibleAgents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, visibleAgents.rows])
   // Outside click and Esc: a pinned expanded panel goes back to compact (the slot closes an unpinned one). A menu or the search field takes Esc first.
@@ -267,6 +264,12 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   }, [width])
 
   const baseView = useMemo(() => agentsPanelView(visibleAgents, filters, group, { query: search, hits }), [visibleAgents, filters, group, search, hits])
+  // The expanded Agents table keeps each agent's folder readable even with one project or a narrow filter, unless grouped by project.
+  const expandedShow = useMemo(() => {
+    if (width !== "expanded" || group === "project" || baseView.show.project) return baseView.show
+    const hasProject = baseView.sections.some(section => section.rows.some(({ row }) => row.project !== null))
+    return hasProject ? { ...baseView.show, project: true } : baseView.show
+  }, [width, group, baseView.show, baseView.sections])
   const agentColumns = useMemo((): readonly DataTableColumn<AgentsPanelRow>[] => width !== "expanded" ? [] : [
     {
       key: "agent",
@@ -280,7 +283,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       width: "26%",
       sort: {
         value: entry => {
-          const placeText = rowPlace(baseView.show, entry.row)
+          const placeText = rowPlace(expandedShow, entry.row)
           return [placeText.room, placeText.project, placeText.machine].filter(Boolean).join(" ") || null
         },
         ariaLabel: "Sort by location",
@@ -317,7 +320,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       },
     },
     { key: "actions", label: "Actions", srOnly: true },
-  ], [agentUsage, baseView.show, tableSort, width])
+  ], [agentUsage, expandedShow, tableSort, width])
   const sections = useMemo(
     () => tableSort
       ? baseView.sections.map(section => ({ ...section, rows: sortRows(section.rows, tableSort, agentColumns) }))
@@ -390,7 +393,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   useEffect(() => { if (width === "expanded") setPopover(null) }, [width])
   const inPopover = menu !== null && popover !== null && popover.ownerDocument.querySelector(".agents-filter-popover")?.contains(menu.anchor) === true
   const chip = view.show.machine || view.show.room
-  const hasWhere = view.show.room || view.show.project || view.show.machine
+  const hasWhere = expandedShow.room || expandedShow.project || expandedShow.machine
 
   const empty: ReactNode = view.empty === "none" ? <p className="agents-empty" data-empty="none">No agents yet.</p>
     : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><SettingButton onClick={() => change(current => ({ ...current, filters: noAgentsPanelFilters }))}>Show all</SettingButton></ActionControl></div>
@@ -444,7 +447,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
           <ExpandedAgentsTable
             columns={agentColumns}
             sections={view.sections}
-            show={view.show}
+            show={expandedShow}
             group={group}
             collapsedStatuses={collapsedStatuses}
             onToggleStatus={onToggleStatus}
@@ -454,7 +457,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
             onToggleHidden={toggleHidden}
             query={query}
             selected={selected}
-            now={waitClock}
+            now={now}
             rowMenu={rowMenu}
             agentUsage={agentUsage}
             favoriteRooms={favoriteRooms}
@@ -493,7 +496,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
                 </header>
                 {collapsed ? null : visibleRows.map(({ row, hit }) => (
                   <Fragment key={personAgentKey(row)}>
-                    <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock} matchBelow={Boolean(hit)}
+                    <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={now} matchBelow={Boolean(hit)}
                       onMenu={anchorElement => { ensureAgentsPanelMoreStyles(); setRowMenu(current => current && personAgentKey(current.row) === personAgentKey(row) ? null : { row, anchor: anchorElement }) }}
                       onWarm={onWarmRoom ? () => onWarmRoom(row.kernel_id, row.room_id, row.agent_id) : undefined}
                       onOpen={() => open(row, null)} />
@@ -670,7 +673,7 @@ function ExpandedAgentsTable({
               <td>
                 <span className="agents-cell-where">
                   {where.room ? <span className="agents-where-room" data-tooltip={where.room} data-tooltip-overflow>{where.room}</span> : null}
-                  {where.project ? <small className="agents-where-project">{where.project}</small> : null}
+                  {where.project ? <small className="agents-where-project" data-tooltip={where.project} data-tooltip-overflow>{where.project}</small> : null}
                   {where.machine ? <small className="agents-where-machine"><KernelStatus kernelId={row.kernel_id} name={where.machine} connectivity={rowConnectivity(row)} /><MachineName name={where.machine} /></small> : null}
                 </span>
               </td>

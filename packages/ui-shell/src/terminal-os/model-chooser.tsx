@@ -77,7 +77,7 @@ export const ModelChooser = memo(function ModelChooser({
   }, [filtered])
   const { placement, host, carried } = useMemo(() => ({
     placement: anchor.closest(submenuParents) ? "beside" as const : "auto" as const,
-    host: anchor.closest<HTMLElement>(".provider-menu, .session-flyout-panel") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body,
+    host: anchor.closest<HTMLElement>(".provider-menu:not([data-phone-sheet]), .session-flyout-panel:not([data-phone-sheet])") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body,
     carried: Boolean(anchor.closest(".carry-panel, [data-carried-options]")),
   }), [anchor])
 

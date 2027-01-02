@@ -3,14 +3,14 @@
 import { useDownloadAnnouncements } from "./download-announcement.js"
 import { retireOsRoomPreview } from "../platform/os-view-cache-page.js"
 // A Room window: the Room panel (its agents) beside the canvas of agent panes,
-// and the footer with the Room's kernel and agent states. The panes show the
+// and the footer with the Room's agent states and controls. The panes show the
 // kernel's own transcripts; the window never talks to a provider.
-import { KernelStatusOf } from "./kernel-status.js"
 import { useRoomKernelState } from "./data/use-room-kernels.js"
 import { reportUiError } from "./ui-error.js"
 import { useStillLoading } from "./loading-patience.js"
 import { createPortal } from "react-dom"
 import { usePanelResize, panelResizeKey } from "./use-panel-resize.js"
+import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useRoomNarrow } from "./use-room-narrow.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -25,6 +25,7 @@ import { filesSplitOf, widthFromDrag, shouldCollapseInnerPanel, subAgentsView, r
 import { stripPanes } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { useCompletionAnnouncement } from "./completion-announcement.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { AgentDot, AgentPane, CrossRoomSubAgentPane } from "./agent-pane.js"
 import { useCarryAgent } from "./carry-state.js"
@@ -220,7 +221,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const creating = creatingRoomOf(tab)
   // A Room still being created shows the Project the popup named, or a blank for one the kernel has yet to name.
   const listedRoom = listedRooms.rooms.find(room => room.id === roomId)
-  const projectName = creating ? creating.project : listedRoom ? listedRooms.projects.find(project => project.id === listedRoom.projectId)?.name ?? "None" : null
   const listed = useMemo(() => new Map(roomAgentList.map(agent => [agent.id, agent])), [roomAgentList])
   const remoteKernelIds = useMemo(() => {
     const ids: KernelId[] = []
@@ -230,7 +230,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     return ids
   }, [listed, kernelId])
   // Subscribe only to this Room's kernel and any remote kernels hosting its agents so unrelated kernel heartbeats do not re-render the Room.
-  const { roomKernelsStore, kernel, connected, speaksBrowserDownloads, remoteKernel } = useRoomKernelState(navigator, kernelId, remoteKernelIds)
+  const { kernel, connected, speaksBrowserDownloads, remoteKernel } = useRoomKernelState(navigator, kernelId, remoteKernelIds)
   // While the person's own machine has not answered, the "Open a view" menu keeps the places of the owner's views and says they are loading. On a machine someone shared with them it says nothing of these views.
   const ownerViewsPending = !viewerOwnsRoom && kernel !== undefined && !kernel.shared && state.phase !== "ready" && state.phase !== "archived"
   const ownerViewsLoading = useStillLoading(ownerViewsPending, `${kernelId}:${roomId}`)
@@ -424,8 +424,28 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const [panelWidth, setPanelWidth] = useState(180)
   // A narrow window collapses the panel by itself until the person expands it; one they collapsed stays collapsed.
   const [panelChoice, setPanelChoice] = useState<"collapsed" | "expanded" | null>(null)
-  const narrow = useRoomNarrow(roomShell)
+  const compact = useCompact()
+  const narrowWindow = useRoomNarrow(roomShell)
+  const narrow = compact || narrowWindow
   const panelCollapsed = shouldCollapseInnerPanel({ width: narrow ? 0 : Infinity, collapsedByUser: panelChoice === "collapsed", expandedByUser: panelChoice === "expanded" })
+  const overlay = narrow && !panelCollapsed
+  const panelToggle = useRef<HTMLButtonElement>(null)
+  const footerToggle = useRef<HTMLButtonElement>(null)
+  const keepOutsideFocus = useRef(false)
+  const closePanel = () => setPanelChoice("collapsed")
+  const closePanelKeepFocus = useCallback(() => { keepOutsideFocus.current = true; setPanelChoice("collapsed") }, [])
+  const togglePanel = () => setPanelChoice(panelCollapsed ? "expanded" : "collapsed")
+  const wasOpen = useRef(!panelCollapsed)
+  useLayoutEffect(() => {
+    if (wasOpen.current === !panelCollapsed) return
+    wasOpen.current = !panelCollapsed
+    if (!deskActive) return
+    if (panelCollapsed && keepOutsideFocus.current) { keepOutsideFocus.current = false; return }
+    keepOutsideFocus.current = false
+    const opener = compact ? roomShell.current?.closest(".shell")?.querySelector<HTMLButtonElement>("[data-phone-window-menu]") : footerToggle.current
+    const target = panelCollapsed ? opener : panelToggle.current
+    target?.focus({ preventScroll: true })
+  }, [compact, deskActive, panelCollapsed])
   const [creatingWorkflow, setCreatingWorkflow] = useState(false)
   const workflowCreationPending = useRef(false)
   const resizePanel = usePanelResize()
@@ -485,7 +505,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     setFileRequest(previous => ({ ...place, nonce: (previous?.nonce ?? 0) + 1 }))
   }
   const openTrigger = useRef<HTMLButtonElement>(null)
-  const compact = useCompact()
   const openMenu = useRef<HTMLDivElement>(null)
   // An App's view is the owner's: the kernel answers its open and its calls to the owner only, so only the owner is offered Apps.
   const apps = useOwnerRoomApps(navigator, kernelId, roomId, menu && (viewerOwnsRoom || ownerViewsPending))
@@ -720,8 +739,8 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
       case "newPane": void addAgent(); break
       case "overview": activeStrip.toggleOverview(); break
       case "fullScreen": fullScreen(); break
-      case "togglePanel": setPanelChoice(panelCollapsed ? "expanded" : "collapsed"); break
-      case "collapsePanel": setPanelChoice("collapsed"); break
+      case "togglePanel": togglePanel(); break
+      case "collapsePanel": closePanel(); break
       case "expandPanel": setPanelChoice("expanded"); break
       case "carrySelected": { const agent = shownAgents.find(candidate => candidate.id === selected); if (agent && carry) carry.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser); break }
       case "retrySetup": void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)); break
@@ -885,14 +904,15 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     files: Boolean(files && viewerOwnsRoom),
   })
   return (
-    <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase} data-phone-service-view={phoneServiceLayout ? "true" : undefined}>
-      <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />
-      <div className="inner-panel room-panel">
-        <div className="inner-panel-head"><strong>{tab.kind === "workflow" ? "Workflow" : "Room"}</strong><span className="inner-panel-head-actions"><ActionControl action="room.panel"><button type="button" data-action="toggle-room-panel" data-tooltip-shortcut="toggleRoomPanel" aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"} data-tooltip={panelCollapsed ? "Expand panel" : "Collapse panel"} onClick={event => {
-          const menu = event.currentTarget.closest(".shell")?.querySelector<HTMLButtonElement>("[data-phone-window-menu]")
-          if (menu) menu.click()
-          else setPanelChoice(panelCollapsed ? "expanded" : "collapsed")
-        }}><Icon name="panel" /></button></ActionControl></span></div>
+    <section ref={roomShell} className="room-shell" data-panel-overlay={overlay || undefined} data-room-narrow={narrow || undefined} style={{ gridTemplateColumns: `${panelCollapsed || narrow ? "0px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase} data-phone-service-view={phoneServiceLayout ? "true" : undefined}>
+      {!panelCollapsed && !narrow && <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />}
+      {overlay && deskActive && <PanelBackdrop compact={compact} close={closePanel} closeOutside={closePanelKeepFocus} />}
+      <div className="inner-panel room-panel" hidden={panelCollapsed} onKeyDown={event => {
+        if (overlay && event.key === "Escape" && !event.defaultPrevented) { event.stopPropagation(); closePanel() }
+      }} onClick={event => {
+        if (overlay && (event.target as Element).closest("[data-room-panel],[data-room-agent],[data-room-workflow],[data-sub-agent-tree-node],[data-open-room-view],[data-open-room-app],[data-action=create-room-workflow],[data-room-action=create-agent]")) closePanel()
+      }}>
+        <div className="inner-panel-head"><strong>{tab.kind === "workflow" ? "Workflow" : "Room"}</strong><span className="inner-panel-head-actions"><ActionControl action="room.panel"><ToolbarButton ref={panelToggle} data-action="toggle-room-panel" data-room-toggle="" aria-expanded={!panelCollapsed} data-tooltip-shortcut="toggleRoomPanel" label={panelCollapsed ? "Expand panel" : "Collapse panel"} data-tooltip="Collapse panel" onClick={togglePanel}><Icon name="panel" /></ToolbarButton></ActionControl></span></div>
         <nav className="inner-panel-tabs" aria-label={`${settingsTitle || "Room"} views`}>
           {tab.kind === "workflow" ? <>{workflowRow}{agentsRow}</> : <>{agentsRow}{workflowRow}</>}
           <div className="nav-row-action"><ActionControl action="room.view_select"><button type="button" className={rowClass("collaborators")} data-room-panel="collaborators" aria-current={shown === "collaborators" ? "true" : undefined} onClick={() => views.select("collaborators")}><Icon name="people" /><span>Collaborators</span><small className="nav-row-count">{state.collaborators?.length ?? null}</small></button></ActionControl></div>
@@ -918,7 +938,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
         </div>
         {tab.kind === "room" ? <RoomHidden navigator={navigator} kernelId={kernelId} roomId={roomId} title={settingsTitle || "Room"} agents={orderAgentsByActivity(hiddenAgents.map(agent => shownOnKernel(agent, kernelOffline)), agent => listed.get(agent.id)?.createdAtMs, agentAwaitingDecision)} unseen={unseen} /> : null}
       </div>
-      <div className="room-workspace">
+      <div className="room-workspace" inert={overlay}>
         <PaneOpenFileContext.Provider value={fileLinks}>
           <RoomViewLayout tab={tab} views={viewLabels} content={viewContent} heading={viewHeading} phoneServiceLayout={phoneServiceLayout} tiles={{ select: views.select, close: views.closeTile, arrange: views.arrange, move: views.move, fullScreen: views.fullScreen, resize: views.resize }} />
         </PaneOpenFileContext.Provider>
@@ -932,17 +952,8 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
         const footerLabel = footerView === subAgentsView ? "Sub-agents status and controls" : footerView === "agents" ? "Room status and settings" : `${footerViewInfo?.label ?? "View"} status and settings`
         const remoteJobs = viewerOwnsRoom && !creating && tab.kind === "room" ? { navigator, kernelId, sessionId: roomId } : undefined
         return (
-          <footer className="app-kernel-footer room-window-footer" data-room-footer-view={footerView} data-sub-agents-footer={inSubAgentsView ? "" : undefined} aria-label={footerLabel}>
-            {inSubAgentsView ? null : (
-              <div className="room-footer-context">
-                <span className="room-footer-field" data-room-project><Icon name="folder" />{projectName === null ? <span className="room-footer-value agent-inline-pending" aria-hidden="true">Project name</span> : <span className="room-footer-value">{projectName}</span>}</span>
-                <span className="room-footer-field" data-room-name><Icon name="room" /><span className="room-footer-value">{state.title}</span></span>
-                <span className="room-footer-field" data-room-kernel={kernelId}>
-                  <KernelStatusOf kernels={roomKernelsStore} id={kernelId} name={creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)} />
-                  <span className="room-footer-value">{creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)}</span>
-                </span>
-              </div>
-            )}
+          <footer className="app-kernel-footer room-window-footer" data-room-footer-view={footerView} data-sub-agents-footer={inSubAgentsView ? "" : undefined} aria-label={footerLabel} inert={overlay}>
+            {panelCollapsed && !compact && <ActionControl action="room.panel"><ToolbarButton ref={footerToggle} className="pane-action room-panel-reopen" data-action="expand-room-panel" label="Expand panel" data-tooltip="Expand panel" data-tooltip-shortcut="toggleRoomPanel" onClick={togglePanel}><Icon name="menu" /></ToolbarButton></ActionControl>}
             {showAgentStrip ? <div className="room-footer-panes" role="group" aria-label="Pane view"><PaneMinimap strip={activeStrip} platform={platform} /></div> : null}
             {showAgentStrip ? (
               <div className="room-agent-summary" role="group" aria-label={`${inSubAgentsView ? "Sub-agent" : "Agent"} states: ${summaryItems.map(name => `${summaryCounts[name as keyof typeof summaryCounts]} ${name === "unreachable" ? "not reachable" : name}`).join(", ") || (inSubAgentsView ? "No sub-agents" : "No agents")}`}>
@@ -972,7 +983,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   )
 })
 
-
 const RoomSubAgentTreeHost = memo(function RoomSubAgentTreeHost(props: { readonly roots: readonly SubAgentTreeRootView[]; readonly fallbackRows: readonly SubAgentFallbackItem[]; readonly selectedSubAgentId: string | null; readonly unreachable: boolean; readonly collapsed: boolean; readonly onFocusRoomAgent: (agentId: string) => void; readonly onSelectSubAgent: (agentId: string) => void }) {
   const state = useDeferredChunk(subAgentUiChunk)
   if (state === "loading") return <LoadingMark />
@@ -981,3 +991,26 @@ const RoomSubAgentTreeHost = memo(function RoomSubAgentTreeHost(props: { readonl
 })
 
 export type { RoomBanner }
+
+function PanelPhoneBack({ close }: { close: () => void }) {
+  usePhoneScreenBack(close)
+  return null
+}
+
+function PanelBackdrop({ compact, close, closeOutside }: { compact: boolean; close: () => void; closeOutside: () => void }) {
+  useEffect(() => {
+    const onPrompt = (event: Event) => {
+      if ((event.target as Element | null)?.closest?.(".prompt-bar")) closeOutside()
+    }
+    document.addEventListener("pointerdown", onPrompt, true)
+    document.addEventListener("focusin", onPrompt, true)
+    return () => {
+      document.removeEventListener("pointerdown", onPrompt, true)
+      document.removeEventListener("focusin", onPrompt, true)
+    }
+  }, [closeOutside])
+  return <>
+    {compact ? <PanelPhoneBack close={close} /> : null}
+    <div className="room-panel-backdrop" aria-hidden="true" onClick={close} />
+  </>
+}

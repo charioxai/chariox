@@ -5,6 +5,7 @@
 // phone needs on top of them: the folded "Show prompt" pill and touch-sized attachment removal.
 export const phonePromptStyles = `
 @media (max-width: 700px) {
+  .terminal-os .shell .prompt-bar[data-phone-expanded="true"] .prompt-controls-settings > .prompt-recipient { margin-inline-start: var(--size-4); }
   .terminal-os .shell > .desktop {
     --phone-prompt-reserve: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
@@ -62,6 +63,8 @@ export const phonePromptStyles = `
   .terminal-os .prompt-bar .prompt-file-remove:hover, .terminal-os .prompt-bar .prompt-file-remove:focus-visible { background: transparent; }
   .terminal-os .prompt-bar .prompt-file-remove:focus-visible .icon { outline: var(--line-2) solid var(--accent); outline-offset: var(--size-2); border-radius: var(--density-pad-block); }
   .terminal-os .prompt-bar .prompt-file-remove .icon { width: var(--size-14); height: var(--size-14); }
+  /* Only while the phone keyboard is up and the prompt is expanded to two rows, hide the narrow Room footer so its icons are never cut in half; at rest with an attachment/dictation/Stop, the footer stays visible above the bar. */
+  .terminal-os .shell:has(> .prompt-bar[data-phone-typing="true"][data-phone-expanded="true"]) .room-shell[data-room-narrow] > .room-window-footer { visibility: hidden; pointer-events: none; }
   .terminal-os .dictation-dismiss { min-height: var(--touch-target); min-width: var(--touch-target); }
 }
 `

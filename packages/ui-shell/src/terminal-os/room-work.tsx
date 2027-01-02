@@ -72,6 +72,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const openMachinesRow = useContext(OpenMachinesRowContext)
   useEffect(() => { if (!deskActive) { setEditing(null); setEditingGoal(null); setVisitorsOf(null) } }, [deskActive])
   const stack = useRef<HTMLElement | null>(null)
+  const scroll = useRef<HTMLDivElement | null>(null)
   // A prompt still on its way to the kernel's queue is a queue row already (`queue:` id): the same element, without the controls the kernel's id gives it.
   const inQueue = (banner: RoomBanner) => banner.queuedPromptId !== undefined || banner.id.startsWith("queue:")
   // Queue changes show at once (UI-OPTIMISTIC-01): a removed prompt leaves its row, a steered one says it is being sent, an edited one shows its new text.
@@ -165,7 +166,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const current = useMemo(() => { const gone = new Set(passed.split("\n")); return shown.filter(banner => !gone.has(banner.id)) }, [shown, passed])
   const settled = useSettledQueue(current, banner => banner.id.startsWith("queue:local:"))
   const ordered = useMemo(() => [...settled.filter(banner => banner.processId), ...settled.filter(banner => !banner.processId && !inQueue(banner)), ...settled.filter(inQueue)], [settled])
-  const rows = useWorkRowMotion(stack, ordered)
+  const rows = useWorkRowMotion(scroll, ordered)
   const run = async (action: () => Promise<void>) => {
     if (disabled) return
     try { await action(); setEditing(null) } catch (error) { reportUiError("room-work", error) }
@@ -303,17 +304,22 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const stackHasWorkChoice = hasWorkChoice || (Boolean(interactionActions) && passkeys.length > 0) || hasLiveSudo
   const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgentStripe(subAgents.tree) !== null ? subAgents : null
   const hasDecisionCard = Boolean(requests) || (Boolean(interactionActions) && passkeys.length > 0)
-  if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !requests && !usageLimit && notices.entries.length === 0) return null
+  const noOtherWork = rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !requests && !usageLimit && notices.entries.length === 0
+  if (noOtherWork && !subAgentTree) return null
   return (
     <>
-      <section ref={stack} className="agent-work-stack" data-agent-work-stack data-has-work-choice={stackHasWorkChoice ? "true" : undefined} aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
-        {rows.filter(row => row.banner.processId).map(renderRow)}
+      <section ref={stack} className="agent-work-stack" data-agent-work-stack data-has-work-choice={stackHasWorkChoice ? "true" : undefined} aria-label={name ? `Work for ${name}` : "Work"}>
         {subAgentTree ? <SubAgentsStripe navigator={navigator} room={agent} tree={subAgentTree.tree} onOpenSubAgent={subAgentTree.open} readOnly={readOnly} /> : null}
-        {requests}
-        {usageLimit}
-        {interactionActions ? <InteractionStripes sudoWindows={sudoWindows} passkeys={passkeys} actions={interactionActions} /> : null}
-        {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
-        {rows.filter(row => !row.banner.processId).map(renderRow)}
+        {!noOtherWork ? (
+          <div ref={scroll} className="agent-work-scroll" data-agent-work-scroll tabIndex={0}>
+            {rows.filter(row => row.banner.processId).map(renderRow)}
+            {requests}
+            {usageLimit}
+            {interactionActions ? <InteractionStripes sudoWindows={sudoWindows} passkeys={passkeys} actions={interactionActions} /> : null}
+            {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
+            {rows.filter(row => !row.banner.processId).map(renderRow)}
+          </div>
+        ) : null}
       </section>
       {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => inspect(null)}>
         <div className="app-popup-body" data-work-detail={selected.id}>

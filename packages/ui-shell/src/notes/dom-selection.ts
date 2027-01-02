@@ -8,7 +8,7 @@ import type { NativeSelection, NoteSurface } from "./registry.js"
 export type DomNoteTarget = { element: Element; agentId: string | null; native: NativeSelection; surface: NoteSurface }
 const elementFor = (node: Node | null) => node instanceof Element ? node : node?.parentElement ?? null
 /** Sheets, modals and popups never show the floating "Leave a note" button (row 1842). */
-export const sheetOrPopupSelector = '.shell-overlay,dialog,[role="alertdialog"],[aria-modal="true"],[data-phone-sheet],.app-popup,.provider-menu,.session-flyout-panel,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu'
+export const sheetOrPopupSelector = '.shell-overlay,dialog,[role="alertdialog"],[aria-modal="true"],[data-phone-sheet],.app-popup,.provider-menu,.session-flyout-panel,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet'
 const openModalSelector = '[aria-modal="true"],dialog[open]:not([data-modeless])'
 /** Prompt bar and window/browser chrome are never note-eligible content (row 2925). */
 export const nonContentChromeSelector = '[data-prompt-bar],.prompt-bar,.prompt-box,.window-header,.window-resize-handle,.phone-sheet-controls,.kernel-browser-toolbar,.kernel-browser-bar,.kernel-browser-band'
