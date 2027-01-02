@@ -495,16 +495,6 @@ fn tcp_access_line(tcp: &serde_json::Value) -> Option<String> {
     None
 }
 
-fn known_generator_name(generator: &str) -> &str {
-    match generator {
-        "dev.chariox.github" => "GitHub",
-        "dev.chariox.gitlab" => "GitLab",
-        "dev.chariox.linear" => "Linear",
-        "dev.chariox.slack" => "Slack",
-        other => other,
-    }
-}
-
 fn capability_lines(review: &serde_json::Value) -> Vec<String> {
     let Some(caps) = review
         .get("capabilities")
@@ -615,7 +605,7 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
     {
         lines.push(format!(
             "Receives events from {}",
-            known_generator_name(generator)
+            crate::event_connection::known_generator_name(generator)
         ));
     }
     if caps

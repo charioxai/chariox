@@ -110,9 +110,11 @@ fn local_daemon_managed_context_outbound_shape_is_versioned() {
             },
         ),
         LocalDaemonResponse::ManagedContextTransferStarted {
+            copy_summary: None,
             status: status.clone(),
         },
         LocalDaemonResponse::ManagedContextTransferStatus {
+            copy_summary: None,
             status: status.clone(),
         },
         LocalDaemonResponse::ManagedContextLaunchTarget {
@@ -263,6 +265,7 @@ fn local_daemon_managed_context_completed_receipt_uses_public_camel_case_shape()
         .is_none());
 
     let response = LocalDaemonResponse::ManagedContextTransferStatus {
+            copy_summary: None,
         status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus {
             context_id: "context-1".to_string(),
             plan_digest: "sha256:plan".to_string(),

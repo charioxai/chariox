@@ -376,6 +376,22 @@ test("kernel debug-bundle rejects detached and invalid usage", async () => {
   ])
 })
 
+test("copy status shows only the names reported by the kernel for the completed copy", async () => {
+  const notices: string[] = []
+  const summary = "GitHub connection copied to Studio"
+  await handleKernelSlashCommand({
+    isAttached: () => true, sessionState: () => makeSession(),
+    appendNotice: text => { notices.push(text) },
+    flashFooter: () => {},
+    transitionToNoSession: () => {},
+    getContextTransferStatus: async id => ({
+      contextId: id, phase: "completed", planDigest: "plan", acceptedBytes: 12,
+      packageSizeBytes: 12, retryable: false, updatedAtMs: 1, copySummary: summary,
+    }),
+  }, { kind: "kernel", raw: "/kernel copy-status context-1", args: ["copy-status", "context-1"] })
+  assert.deepEqual(notices, [summary])
+})
+
 test("MP-08/MP-11 BY-05 TUI copy status shows the authoritative refusal and action", async () => {
   for (const [code, message] of [
     ["owner_context_authorization_revoked", "This copy approval was revoked by the owner. Ask for a new approval."],

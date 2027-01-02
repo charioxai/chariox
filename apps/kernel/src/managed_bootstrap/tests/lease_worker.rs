@@ -324,7 +324,7 @@ async fn enrolled_lease_worker_materializes_selected_project_via_public_context_
                 ),
             )
             .await;
-            if let Ok(LocalDaemonResponse::ManagedContextTransferStatus { status }) = status {
+            if let Ok(LocalDaemonResponse::ManagedContextTransferStatus { status, .. }) = status {
                 if matches!(
                     status.phase,
                     ManagedContextOutboundOperationPhase::Completed

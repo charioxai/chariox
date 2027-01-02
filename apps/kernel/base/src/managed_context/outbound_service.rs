@@ -1,5 +1,7 @@
 #[path = "outbound_completion.rs"]
 mod completion;
+#[path = "copy_summary.rs"]
+mod copy_summary;
 #[path = "outbound_operation_store.rs"]
 pub mod operation_store;
 #[path = "outbound_report.rs"]
@@ -100,6 +102,9 @@ pub struct ManagedContextOutboundImportReceipt {
     pub development: ManagedContextOutboundDevelopmentImportReceipt,
     pub kernel_context: ManagedContextOutboundKernelContextImportReceipt,
     pub receipt_sha256: String,
+    /// Local operation store only. Projected outside the strict public receipt on IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +174,7 @@ impl From<RelayManagedContextImportReceipt> for ManagedContextOutboundImportRece
             development: receipt.development.into(),
             kernel_context: receipt.kernel_context.into(),
             receipt_sha256: receipt.receipt_sha256,
+            copy_summary: None,
         }
     }
 }
@@ -605,33 +611,13 @@ async fn run_outbound_operation(
             return;
         }
     };
-    // MP-08/MP-11: owner confirmation gates every selection, including
-    // kernel-only copies, before either development preparation or packaging.
-    let owner_copy = authoritative_ticket
-        .context_plan
-        .package_binding()
-        .destination
-        .is_some();
-    if owner_copy {
-        let review = match (caller.as_ref(), interactive) {
-            (Some(caller), true) => {
-                caller
-                    .runtime
-                    .review_credential_free_owner_context(
-                        &authoritative_ticket
-                            .context_plan
-                            .package_binding()
-                            .development,
-                        &context_id,
-                        &authoritative_ticket.target.machine_id,
-                    )
-                    .await
-            }
-            _ => Err(crate::managed_context::owner_managed::admission_error(
-                "Owner-managed context copy requires native source confirmation",
-            )),
-        };
-        if let Err(error) = review {
+    // The authenticated Copy request selects the owner and destination. It
+    // needs no open Room, provider turn or second interaction.
+    let destination_name = if plan.destination.is_some() {
+        let Some(caller) = caller.as_ref().filter(|_| interactive) else {
+            let error = crate::managed_context::owner_managed::admission_error(
+                "Select a destination on your own account to copy this context",
+            );
             let retirement_error = retire_matching_artifact_after_terminal_preflight(
                 &config,
                 &store,
@@ -642,8 +628,15 @@ async fn run_outbound_operation(
                 fail_terminal_preflight_status(status, &error, retirement_error.as_ref())
             });
             return;
-        }
-    }
+        };
+        Some(
+            caller
+                .runtime
+                .copy_destination_name(&authoritative_ticket.target.machine_id),
+        )
+    } else {
+        None
+    };
     // A Vault login or this kernel's own Vault is read from the Vault, which preflight's unlock
     // may no longer cover.
     let vault_open = match caller.as_ref() {
@@ -768,6 +761,8 @@ async fn run_outbound_operation(
                 &task_context_id,
                 &prepared.artifact_root,
                 result,
+                destination_name
+                    .and_then(|name| copy_summary::describe(&prepared.copy_names, &name)),
             )
         }
         Err(error) => {
@@ -991,6 +986,7 @@ fn prepare_managed_context_package_for_ticket(
     create_private_directory(&artifact_root)?;
     drop(artifact_guard);
     let mut cleanup = ArtifactRootCleanup::new(artifact_root.clone());
+    let mut copy_names = Vec::new();
     let development = match &plan.development {
         ManagedContextDevelopmentSelection::Empty => ManagedContextPackageDevelopment::Empty,
         ManagedContextDevelopmentSelection::SourceProjects { projects } => {
@@ -1017,6 +1013,9 @@ fn prepare_managed_context_package_for_ticket(
                     project_names.get(&project.project_id).map(String::as_str),
                     Some(&vault),
                 )?;
+                if plan.destination.is_some() {
+                    copy_names.extend(exported.manifest.project_name);
+                }
                 archives.push(ManagedContextPackageDevelopmentArchive {
                     archive_path: exported.archive_path,
                     archive_sha256: exported.archive_sha256,
@@ -1232,6 +1231,7 @@ fn prepare_managed_context_package_for_ticket(
         }
     };
     if plan.destination.is_some() {
+        copy_summary::append_names(&mut copy_names, &kernel_context, &event_connections);
         if let (
             ManagedContextPackageDevelopment::FromSource { archives },
             ManagedContextDevelopmentSelection::SourceProjects { projects },
@@ -1274,6 +1274,7 @@ fn prepare_managed_context_package_for_ticket(
     }
     let capability = random_managed_context_capability();
     let persisted = PersistedOutboundArtifact {
+        copy_names: copy_names.clone(),
         destination: ticket.context_plan.package_binding().destination.clone(),
         schema_version: OUTBOUND_ARTIFACT_SCHEMA_VERSION,
         created_at_ms: crate::session::unix_epoch_ms(),
@@ -1306,6 +1307,7 @@ fn prepare_managed_context_package_for_ticket(
     )?;
     cleanup.keep();
     Ok(PreparedOutboundArtifact {
+        copy_names,
         package,
         capability,
         artifact_root,
@@ -1344,6 +1346,8 @@ fn append_bounded_provider_account_materialization(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedOutboundArtifact {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copy_names: Vec<String>,
     schema_version: u32,
     created_at_ms: u64,
     environment_id: String,
@@ -1685,6 +1689,7 @@ fn retire_artifact_root(root: &Path) -> Result<(), DaemonError> {
 }
 
 struct PreparedOutboundArtifact {
+    copy_names: Vec<String>,
     package: crate::managed_context::package::ManagedContextPackageExportResult,
     capability: crate::transport::relay_peer::RelayManagedContextCapability,
     artifact_root: PathBuf,
@@ -1738,6 +1743,7 @@ fn restore_prepared_artifact(
         ));
     }
     Ok(PreparedOutboundArtifact {
+        copy_names: persisted.copy_names,
         package: crate::managed_context::package::ManagedContextPackageExportResult {
             plan,
             package_path,
@@ -3268,6 +3274,7 @@ mod tests {
                     receipt_sha256: "d".repeat(64),
                 },
             },
+            None,
         );
         assert!(
             artifact.join("managed-context.pkg").exists(),
@@ -4059,6 +4066,7 @@ mod tests {
             "restart-capability-canary".to_string(),
         );
         let persisted = PersistedOutboundArtifact {
+            copy_names: Vec::new(),
             destination: None,
             schema_version: OUTBOUND_ARTIFACT_SCHEMA_VERSION,
             created_at_ms: crate::session::unix_epoch_ms(),
@@ -4133,6 +4141,73 @@ mod tests {
         assert!(inventory.retained.is_empty());
         assert!(root.exists());
         remove_artifact_root(&parent).expect("cleanup");
+    }
+
+    #[test]
+    fn owner_copy_retry_uses_the_exported_inventory() {
+        use crate::managed_context::owner_managed::{
+            OwnerManagedContextSelection, OwnerManagedDevelopmentSelection,
+            OwnerManagedKernelSelection, OwnerManagedTransfer,
+        };
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let parent = std::env::temp_dir().join(format!("copy-{:032x}", rand::random::<u128>()));
+        let _cleanup = ArtifactRootCleanup::new(parent.clone());
+        let isolation = parent.join("capabilities");
+        fs::create_dir_all(isolation.join("user")).unwrap();
+        std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", &isolation);
+        std::env::set_var("CHARIOX_HOME", parent.join("home"));
+        let rules = isolation.join("user/user-rules.md");
+        fs::write(&rules, "private instruction text").unwrap();
+        let script_root = isolation.join("user/scripts/check");
+        fs::create_dir_all(&script_root).expect("script root should create");
+        fs::write(script_root.join("script.py"), "print('ok')\n").expect("script should write");
+        fs::write(
+            script_root.join("metadata.json"),
+            r#"{"name":"check","runtime":"python","entrypoint":"script.py","description":"Check","input_schema":{},"definition_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .expect("script metadata should write");
+
+        let mut config = DaemonConfig::for_tests();
+        config.cloud_relay = Some(PersistedCloudRelayProfile {
+            realm_id: "realm-1".into(),
+            machine_id: Some(config.host_machine_id.clone()),
+            ..Default::default()
+        });
+        let mut ticket = source_project_test_ticket(&config, "unused", &config.relay_public_key);
+        let selection = OwnerManagedTransfer {
+            target: ticket.target.clone(),
+            context_selection: OwnerManagedContextSelection {
+                event_connections: Default::default(),
+                kernel_context: OwnerManagedKernelSelection::SourceKernelWithoutCredentials,
+                development_setup: OwnerManagedDevelopmentSelection::Empty,
+            },
+        };
+        ticket.context_plan =
+            ManagedKernelContextPlan::for_owner_managed(&config, &selection).unwrap();
+        ticket.environment_id.clear();
+        let store = ManagedContextOutboundOperationStore::open(parent.join("outbound")).unwrap();
+        let profiles = crate::account_profile::ProviderAccountProfileRegistry::open(
+            parent.join("profiles.json"),
+        )
+        .unwrap();
+        for first in [true, false] {
+            let prepared =
+                prepare_managed_context_package(&config, &store, &profiles, &ticket).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(
+                &fs::read(prepared.artifact_root.join("state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prepared.copy_names, ["user-rules.md", "check"]);
+            assert_eq!(
+                saved["copyNames"],
+                serde_json::json!(["user-rules.md", "check"])
+            );
+            if first {
+                fs::remove_file(&rules).unwrap();
+                fs::remove_dir_all(&script_root).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -4501,6 +4576,7 @@ pub mod test_artifact_helpers {
         package_size_bytes: u64,
     ) -> PersistedOutboundArtifact {
         PersistedOutboundArtifact {
+            copy_names: Vec::new(),
             destination: None,
             schema_version: OUTBOUND_ARTIFACT_SCHEMA_VERSION,
             created_at_ms,

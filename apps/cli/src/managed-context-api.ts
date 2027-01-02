@@ -10,8 +10,9 @@ export async function getManagedContextTransferStatus(
   const response = await client.send<Record<string, unknown>>(
     getManagedContextTransferStatusRequest(contextId),
   )
-  return expectVariant<{ status: ManagedContextTransferStatus }>(
+  const { status, copySummary } = expectVariant<{ status: ManagedContextTransferStatus; copySummary?: string }>(
     response,
     "ManagedContextTransferStatus",
-  ).status
+  )
+  return copySummary ? { ...status, copySummary } : status
 }

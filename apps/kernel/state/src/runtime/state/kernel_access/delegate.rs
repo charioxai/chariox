@@ -260,10 +260,3 @@ impl KernelRuntimeState {
         );
     }
 }
-
-impl crate::runtime::state::KernelRuntimeOwnedState {
-    /// Whether `answerer` is an external agent answering for the person.
-    pub fn answers_for_person(&self, answerer: Option<&KernelCaller>) -> bool {
-        answerer.is_some_and(answers_for_person)
-    }
-}

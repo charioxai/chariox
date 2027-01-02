@@ -371,8 +371,16 @@ pub enum LocalDaemonResponse {
     CredentialVaultManaged { status: crate::secret::CharioxVaultUnlockStatus, action: String, },
     ProviderAccountPortabilityPreflightPassed {},
     KernelRuntimeIdentityObserved { acknowledgement: KernelRuntimeIdentityObservationAcknowledgement, },
-    ManagedContextTransferStarted { status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus, },
-    ManagedContextTransferStatus { status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus, },
+    ManagedContextTransferStarted {
+        status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus,
+        #[serde(default, rename = "copySummary", skip_serializing_if = "Option::is_none")]
+        copy_summary: Option<String>,
+    },
+    ManagedContextTransferStatus {
+        status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus,
+        #[serde(default, rename = "copySummary", skip_serializing_if = "Option::is_none")]
+        copy_summary: Option<String>,
+    },
     ManagedContextLaunchTarget { target: ManagedContextLaunchTarget, },
     SlicesListed {
         slices: Vec<SliceRecord>,

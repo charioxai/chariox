@@ -272,7 +272,7 @@ async fn assert_owner_authorization_recovery(consumed: bool, legacy: bool) {
             recovered
                 .failure_message
                 .unwrap()
-                .contains("native source confirmation"),
+                .contains("Select a destination on your own account"),
             "a failure before consumption must preserve first issuance after restart"
         );
         assert_eq!(issues.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -358,11 +358,11 @@ async fn assert_owner_authorization_recovery(consumed: bool, legacy: bool) {
     )
     .unwrap();
     let fresh = failure(&store, &fresh_id).await;
-    // Ticket consumption succeeds; native owner confirmation is the next gate.
+    // Ticket consumption succeeded, but this request has no authenticated Copy caller.
     assert!(fresh
         .failure_message
         .unwrap()
-        .contains("native source confirmation"));
+        .contains("Select a destination on your own account"));
     assert_eq!(*attempts.lock().unwrap(), vec![fresh_id]);
     assert_eq!(consumed_ids.lock().unwrap().len(), 2);
     server.abort();

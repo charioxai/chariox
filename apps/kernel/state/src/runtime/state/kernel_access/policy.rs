@@ -169,10 +169,8 @@ impl KernelRuntimeState {
                 }
             }
         }
-        // Row 2782: owner agents may export redacted debug bundles, with the guest check in front.
-        if matches!(request, LocalDaemonRequest::ExportDebugBundle(_))
-            && !self.reach_agent_acts_without_guest(&caller.agent_id)
-        {
+        // A guest writing to an owner agent cannot authorize a copy or export.
+        if owner_only_export(request) && !self.reach_agent_acts_without_guest(&caller.agent_id) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::HumanOnly.error());
         }
@@ -794,7 +792,12 @@ fn grant_restricted_request(grant_id: &str, request: &LocalDaemonRequest) -> boo
     let owners_agent = owners_reach_or_owner || grant_id.starts_with("sudo:");
     restricted_request(request)
         || (!owners_agent && changes_cloud_identity(request))
-        || (!owners_reach_or_owner && matches!(request, LocalDaemonRequest::ExportDebugBundle(_)))
+        || (!owners_reach_or_owner && owner_only_export(request))
+}
+
+pub(crate) fn owner_only_export(request: &LocalDaemonRequest) -> bool {
+    matches!(request, LocalDaemonRequest::ExportDebugBundle(_))
+        || matches!(request, LocalDaemonRequest::StartManagedContextTransfer(copy) if copy.owner_managed.is_some())
 }
 
 fn changes_cloud_identity(request: &LocalDaemonRequest) -> bool {

@@ -633,29 +633,19 @@ impl KernelRuntimeOwnedState {
             self.timeout_runtime_interaction(session_id, interaction_id)?;
             return Err(interaction_error("Question deadline elapsed"));
         }
-        let review = super::owner_context_review::is_owner_context_review(&interaction);
         if let Some(owner) = pending
             .kernel_operation_owner
             .as_deref()
             .or(pending.terminal_credential_owner.as_deref())
         {
-            let owner = if review {
-                self.owner_context_review_owner(owner)
-            } else {
-                owner.to_owned()
-            };
             if !(task_owner_answer
                 || self.is_decision_owner_in(
                     session
                         .as_ref()
                         .map(crate::session::RuntimeSession::owner_user_id),
                     caller_user_id,
-                    &owner,
+                    owner,
                 ))
-                || (review
-                    && session.as_ref().is_none_or(|session| {
-                        self.owner_context_review_owner(session.owner_user_id()) != owner
-                    }))
             {
                 return Err(interaction_error(
                     "Only the operation owner can answer this decision",
@@ -670,14 +660,6 @@ impl KernelRuntimeOwnedState {
             return Err(super::critical_approval_passkey::passkey_error(
                 super::critical_approval_passkey::PASSKEY_REQUIRED,
                 "approving this critical action needs your Chariox passkey",
-            ));
-        }
-        if super::owner_context_review::is_owner_context_review(&interaction)
-            && !terminal_answer
-            && !self.answers_for_person(answerer)
-        {
-            return Err(interaction_error(
-                "Only the owner's Chariox terminal can answer this review",
             ));
         }
         // Accepting an App's offer, choosing its files and saving its file each hand the payload to

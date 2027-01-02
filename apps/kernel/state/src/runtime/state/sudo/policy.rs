@@ -212,6 +212,7 @@ impl KernelRuntimeState {
 
 pub fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
     crate::runtime::state::kernel_access::policy::restricted_request(request)
+        || crate::runtime::state::kernel_access::policy::owner_only_export(request)
         || matches!(
             request,
             LocalDaemonRequest::RequestKernelSudo(_)
@@ -229,7 +230,6 @@ pub fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::CopyVaultEntryToKernel(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
             | LocalDaemonRequest::CreateSessionInvite(_)
-            | LocalDaemonRequest::ExportDebugBundle(_)
             // MP-08/MP-10/MP-11 F6: raw credential enrollment remains owner input.
             | LocalDaemonRequest::StartProviderLogin(_)
             | LocalDaemonRequest::SendProviderLoginInput(_)

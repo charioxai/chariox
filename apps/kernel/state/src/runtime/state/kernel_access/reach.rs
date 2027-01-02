@@ -63,13 +63,13 @@ pub fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
     // handle) never hands a secret to the model; interactive sign-in stays with the person and
     // Vault fills mask the login screen. Raw stdin and credential import variants stay excluded.
     if is_outside_event_request(request)
+        || super::policy::owner_only_export(request)
         || matches!(
             request,
             LocalDaemonRequest::RespondToInteraction(_)
                 | LocalDaemonRequest::StartProviderLogin(_)
                 | LocalDaemonRequest::StartSliceProviderLogin(_)
                 | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
-                | LocalDaemonRequest::ExportDebugBundle(_)
         )
     {
         return ReachNeed::Owner;

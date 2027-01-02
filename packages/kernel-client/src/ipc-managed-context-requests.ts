@@ -14,6 +14,7 @@ export type ManagedContextTransferStatus = {
   readonly acceptedBytes: number
   readonly packageSizeBytes: number
   readonly receipt?: unknown
+  readonly copySummary?: string
   readonly failureCode?: string
   readonly failureMessage?: string
   readonly retryable: boolean

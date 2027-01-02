@@ -23,7 +23,7 @@ export async function runContextCommand(argv: string[]): Promise<boolean> {
     } else args.push(arg)
   }
   if (args.length === 1 && args[0] === "--help") {
-    process.stdout.write(`${usage}\nCopy requires approval in the source Project's Chariox terminal.\n`)
+    process.stdout.write(`${usage}\nCopy sends your selection to another machine on your account. Check status for the names of the items copied.\n`)
     return true
   }
   const options = parseArgs(connection)

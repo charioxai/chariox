@@ -22,13 +22,12 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::DaemonError;
-use crate::managed_context::package::ManagedContextDevelopmentSelection;
 
 pub type VaultExportFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Box<dyn Any + Send>, DaemonError>> + Send + 'a>>;
 
 /// Narrow runtime port used by `managed_context` to query Projects, Event Connections,
-/// owner context review, and Vault unlock holds without depending on upper `KernelRuntimeState`.
+/// destination names, and Vault unlock holds without depending on upper `KernelRuntimeState`.
 pub trait ManagedContextRuntimePort: Send + Sync {
     fn list_room_list_projects(&self, owner_user_id: &str) -> Vec<crate::session::RuntimeProject>;
 
@@ -36,12 +35,7 @@ pub trait ManagedContextRuntimePort: Send + Sync {
 
     fn project_name_for_export(&self, project_id: &str) -> Option<String>;
 
-    fn review_credential_free_owner_context<'a>(
-        &'a self,
-        development: &'a ManagedContextDevelopmentSelection,
-        context_id: &'a str,
-        target_machine_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DaemonError>> + Send + 'a>>;
+    fn copy_destination_name(&self, target_machine_id: &str) -> String;
 
     fn vault_for_login_export<'a>(
         &'a self,

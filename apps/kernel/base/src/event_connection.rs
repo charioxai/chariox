@@ -16,6 +16,16 @@ const AUTHORIZATION_UPSERTED: &str = "event_connection.authorization.upserted";
 const AUTHORIZATION_REMOVED: &str = "event_connection.authorization.removed";
 const CONNECTION_OBSERVATION_PERSIST_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 
+pub fn known_generator_name(generator: &str) -> &str {
+    match generator {
+        "dev.chariox.github" => "GitHub",
+        "dev.chariox.gitlab" => "GitLab",
+        "dev.chariox.linear" => "Linear",
+        "dev.chariox.slack" => "Slack",
+        other => other,
+    }
+}
+
 pub fn canonical_event_generator_id(value: &str) -> String {
     value.trim().strip_prefix("dev.arroba.").map_or_else(
         || value.trim().to_string(),

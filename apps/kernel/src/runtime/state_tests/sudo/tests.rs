@@ -119,97 +119,30 @@ async fn a12_external_sudo_still_asks_the_owner_with_many_agent_decisions_pendin
     }
 }
 
-// MP-08/MP-11: even an owner-authorized sudo turn cannot perform owner review.
 #[tokio::test]
-async fn mp08_mp11_owner_context_review_rejects_sudo_agent_approval() {
-    owner_context_review_rejects_sudo().await;
-}
-
-async fn owner_context_review_rejects_sudo() {
+async fn sudo_does_not_turn_an_outside_agent_into_the_copy_owner() {
     let f = fixture();
     let turn = running(&f);
-    let worktree = crate::test_support::TestWorktree::new("sudo-owner-context-review");
-    let (session, _) = crate::app::KernelSessionService::new(&mut *f.app.lock().await)
-        .create_session(worktree.session_request())
-        .unwrap();
-    let mut config = f.state.owned.config_projection.snapshot();
-    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
-        user_id: session.owner_user_id().into(),
-        ..Default::default()
-    });
-    f.state.owned.config_projection.update(config);
-    let development = crate::managed_context::package::ManagedContextDevelopmentSelection::Empty;
-    let reviewer = f.state.clone();
-    let task = tokio::spawn(async move {
-        reviewer
-            .review_credential_free_owner_context(
-                &development,
-                "sudo-owner-review",
-                "Owner target machine",
-            )
-            .await
-    });
-    let id = "owner-context:sudo-owner-review";
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if f.state
-                .session_snapshot(session.id())
-                .await
-                .unwrap()
-                .active_interactions()
-                .iter()
-                .any(|i| i.id() == id)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        f.state
-            .authorize_sudo_request(
-                &turn.entry_id,
-                &LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
-                    session_id: session.id().into(),
-                    interaction_id: id.into(),
-                    choice_id: "continue".into(),
-                    custom_reply: None,
-                    username: None,
-                    passkey: None,
-                    passkey_remember_minutes: None,
-                    files: None,
-                })
-            )
-            .is_err(),
-        "MP-11 sudo agent must not approve source owner review"
-    );
-    // MP-11: an owner ID and verified flag alone are not a terminal answer.
+    let request = LocalDaemonRequest::StartManagedContextTransfer(Box::new(
+        crate::local::StartManagedContextTransferRequest {
+            ticket: None,
+            owner_managed: Some(
+                serde_json::from_value(serde_json::json!({
+                    "target":{"relayRealmId":"realm","machineId":"studio","kernelId":"other",
+                        "relayPublicKey":"test","keyThumbprint":"test"},
+                    "contextSelection":{"kernelContext":"source_kernel_without_credentials",
+                        "developmentSetup":{"kind":"empty"}}
+                }))
+                .unwrap(),
+            ),
+            interactive: true,
+            launch_id: None,
+        },
+    ));
     assert!(f
         .state
-        .owned
-        .resolve_runtime_interaction(
-            session.id(),
-            id,
-            "continue",
-            None,
-            Some(session.owner_user_id()),
-            true,
-        )
+        .authorize_sudo_request(&turn.entry_id, &request)
         .is_err());
-    assert!(!task.is_finished());
-    f.state
-        .resolve_terminal_runtime_interaction(
-            session.id(),
-            id,
-            "cancel",
-            None,
-            Some(session.owner_user_id()),
-        )
-        .await
-        .unwrap();
-    assert!(task.await.unwrap().is_err());
 }
 
 pub(super) struct Fixture {

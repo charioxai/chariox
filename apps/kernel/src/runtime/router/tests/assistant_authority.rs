@@ -1830,6 +1830,23 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         );
                     }
 
+                    let copy = LocalDaemonRequest::StartManagedContextTransfer(Box::new(
+                        crate::local::StartManagedContextTransferRequest {
+                            ticket: None,
+                            owner_managed: Some(serde_json::from_value(serde_json::json!({
+                                "target":{"relayRealmId":"realm","machineId":"studio","kernelId":"other",
+                                    "relayPublicKey":"test","keyThumbprint":"test"},
+                                "contextSelection":{"kernelContext":"source_kernel_without_credentials",
+                                    "developmentSetup":{"kind":"empty"}}
+                            })).unwrap()),
+                            interactive:true, launch_id:None,
+                        }));
+                    let copy_json = serde_json::to_value(&copy).unwrap();
+                    // Only the owner's own callers get as far as the offline source.
+                    for token in [&assistant_token, &sitter_token] {
+                        let error = kernel_request(&router, token, copy_json.clone()).await.unwrap_err();
+                        assert!(error.contains("not connected to Chariox Cloud"), "owner copy: {error}");
+                    }
                     // 2b. Guest check in front: once a guest writes in the ordinary owner agent's
                     //     active turn (admitted by `launch_test_provider` when `room_agent_tools`
                     //     is enabled), debug bundle export is refused.
@@ -1860,6 +1877,11 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         guest_turn_refused.contains("Only the person"),
                         "owner agent acting on a guest-written turn must be refused: {guest_turn_refused}"
                     );
+
+                    let denied = kernel_request(&router, &sitter_token, copy_json.clone()).await.unwrap_err();
+                    assert!(denied.contains("Only the person"), "guest-written copy: {denied}");
+                    let foreign = kernel_request(&router, &guest_agent_token, copy_json).await.unwrap_err();
+                    assert!(!foreign.contains("not connected to Chariox Cloud"), "foreign agent reached transfer: {foreign}");
 
                     // 3. Guest (invited guest terminal, uninvited guest terminal, and guest Room
                     //    agent) stays refused.
@@ -1896,6 +1918,10 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                     ext_cmd.caller.connection_class =
                         Some(crate::local::KernelConnectionClass::ExternalAgent);
                     ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let mut external_copy = KernelCommand::from_local_request("outside-copy", None, None, &copy);
+                    external_copy.caller = ext_cmd.caller.clone();
+                    let denied = router.dispatch(external_copy, copy).await.unwrap_err();
+                    assert!(!denied.to_string().contains("not connected to Chariox Cloud"), "external copy: {denied}");
                     let ext_err = router
                         .dispatch(ext_cmd, export_req)
                         .await
