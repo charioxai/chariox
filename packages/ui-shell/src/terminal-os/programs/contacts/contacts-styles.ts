@@ -740,6 +740,7 @@ ${contactAvatarStyles}
   background: var(--surface-selected);
   color: var(--ink);
   font-weight: 550;
+  white-space: nowrap;
 }
 .terminal-os .contacts-import-badge[data-action="create"] {
   background: color-mix(in srgb, var(--accent) 16%, var(--panel));

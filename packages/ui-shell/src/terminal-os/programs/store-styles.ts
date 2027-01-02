@@ -326,6 +326,7 @@ const STORE_CSS = `
   gap: calc(var(--px) * 3);
   color: var(--accent);
   font-weight: 500;
+  white-space: nowrap;
 }
 .store-status-pill {
   border-radius: calc(var(--px) * 999);
