@@ -17,6 +17,10 @@ import type { RoomStrip } from "./use-room-strip.js"
 const pinchThreshold = 30
 const pinchLock = 500
 const lineDeltaPx = 40
+const stallThresholdMs = 100
+const stallGraceMs = 80
+const stallWatchIdleMs = 450
+const stallFallbackTickMs = 16
 const contentScrollBlockSelector = "[data-room-terminal-screen], [data-room-terminal], .xterm"
 
 function wheelDeltaPx(value: number, deltaMode: number, pageSize: number): number {
@@ -46,6 +50,51 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
     const view = element.ownerDocument.defaultView!
     let gesture: WheelGesture | null = null
     let pinch = 0, lockedUntil = 0
+    // Track main-thread frame liveness ONLY while a switched gesture's run-out is active so a real
+    // 150-350 ms page stall is never mistaken for a finger pause (zero work while idle or scrolling).
+    let watchId = 0
+    let watchUsesRaf = false
+    let lastAliveFrameAt = 0
+    let lastStallEndedAt = 0
+    let lastSwitchedWheelAt = 0
+    const stopStallWatch = () => {
+      if (watchId !== 0) {
+        if (watchUsesRaf) view.cancelAnimationFrame?.(watchId)
+        else view.clearTimeout(watchId)
+        watchId = 0
+      }
+      lastAliveFrameAt = 0
+      lastStallEndedAt = 0
+    }
+    const scheduleStallTick = (tick: () => void) => {
+      if (typeof view.requestAnimationFrame === "function") {
+        watchUsesRaf = true
+        watchId = view.requestAnimationFrame(tick)
+      } else {
+        watchUsesRaf = false
+        watchId = view.setTimeout(tick, stallFallbackTickMs)
+      }
+    }
+    const startStallWatch = (now: number) => {
+      lastSwitchedWheelAt = now
+      if (watchId !== 0) return
+      lastAliveFrameAt = now
+      lastStallEndedAt = 0
+      const tick = () => {
+        watchId = 0
+        const frameNow = view.performance.now()
+        if (lastAliveFrameAt > 0 && frameNow - lastAliveFrameAt >= stallThresholdMs) {
+          lastStallEndedAt = frameNow
+        }
+        lastAliveFrameAt = frameNow
+        if (gesture?.phase === "switched" && frameNow - lastSwitchedWheelAt < stallWatchIdleMs) {
+          scheduleStallTick(tick)
+        } else {
+          lastAliveFrameAt = 0
+        }
+      }
+      scheduleStallTick(tick)
+    }
     const wheel = (event: WheelEvent) => {
       const { strip: current, scrollOverview: scrolled } = latest.current
       if (event.ctrlKey) {
@@ -72,6 +121,11 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
         || target?.closest(contentScrollBlockSelector)
         || hasNestedHorizontalScroller(target, element, node => view.getComputedStyle(node).overflowX),
       )
+      const now = view.performance.now()
+      const stalled = gesture?.phase === "switched" && (
+        (lastAliveFrameAt > 0 && now - lastAliveFrameAt >= stallThresholdMs)
+        || (lastStallEndedAt > 0 && now - lastStallEndedAt <= stallGraceMs)
+      )
       const step = advanceWheelGesture(gesture, {
         dx,
         dy,
@@ -79,8 +133,15 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
         paneWidth,
         shiftKey: event.shiftKey,
         blockedByContent,
+        stalled,
       })
       gesture = step.gesture
+      if (gesture.phase === "switched") {
+        if (stalled) { lastAliveFrameAt = now; lastStallEndedAt = 0 }
+        startStallWatch(now)
+      } else {
+        stopStallWatch()
+      }
       if (step.preventDefault) event.preventDefault()
       if (step.navigate !== 0) current.scroll(step.navigate)
     }
@@ -119,6 +180,7 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
     element.addEventListener("touchend", end, { passive: true })
     element.addEventListener("gesturechange", gestureChange)
     return () => {
+      stopStallWatch()
       element.removeEventListener("wheel", wheel); element.removeEventListener("touchstart", start); element.removeEventListener("touchmove", move)
       element.removeEventListener("touchend", end); element.removeEventListener("gesturechange", gestureChange)
     }
