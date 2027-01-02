@@ -251,6 +251,22 @@ pub(crate) fn format_copied_account_label(
     stripped.to_string()
 }
 
+fn inferred_copied_label_source(
+    label: &str,
+    provider: &str,
+    identity_summary: Option<&str>,
+) -> ProviderAccountLabelSource {
+    if is_short_automatic_alias(label, provider) || is_legacy_hyphenated_alias(label, provider) {
+        ProviderAccountLabelSource::AutomaticAlias
+    } else if split_email_identity(identity_summary).is_some_and(|(full, local, _)| {
+        label.eq_ignore_ascii_case(local) || label.eq_ignore_ascii_case(full)
+    }) {
+        ProviderAccountLabelSource::AutomaticIdentity
+    } else {
+        ProviderAccountLabelSource::Explicit
+    }
+}
+
 fn unique_automatic_profile_label(
     document: &RegistryDocument,
     owner: &str,
@@ -713,11 +729,23 @@ impl ProviderAccountProfileRegistry {
             &binding.provider,
         );
         let email_derived = identity_label_base(meta_identity.as_deref()).map(str::to_string);
-        let (desired_label, label_source) = if !formatted_source.is_empty() {
+        let (desired_label, label_source) = if meta_label_source
+            == Some(ProviderAccountLabelSource::Explicit)
+            && meta_label.is_some_and(|label| !label.trim().is_empty())
+        {
             (
-                formatted_source,
-                meta_label_source.unwrap_or(ProviderAccountLabelSource::AutomaticIdentity),
+                meta_label.unwrap().trim().to_string(),
+                ProviderAccountLabelSource::Explicit,
             )
+        } else if !formatted_source.is_empty() {
+            let inferred = meta_label_source.unwrap_or_else(|| {
+                inferred_copied_label_source(
+                    &formatted_source,
+                    &binding.provider,
+                    meta_identity.as_deref(),
+                )
+            });
+            (formatted_source, inferred)
         } else if let Some(email_base) = email_derived {
             (email_base, ProviderAccountLabelSource::AutomaticIdentity)
         } else {
@@ -769,7 +797,6 @@ impl ProviderAccountProfileRegistry {
                 .label_source
                 .is_none_or(|source| source.is_automatic())
                 || is_generated_copy_label(&public.label, &profile_id)
-                || is_legacy_provider_copy_label(&public.label, &binding.provider)
                 || meta_label_stamp.as_ref().is_some_and(|incoming| {
                     next.profiles[index].label_stamp.as_ref() < Some(incoming)
                 });
@@ -857,6 +884,11 @@ impl ProviderAccountProfileRegistry {
         if clean_account.is_none() && clean_machine.is_none() {
             return Ok(false);
         }
+        let had_source_account_label = document.profiles[index]
+            .transferred_from
+            .as_ref()
+            .and_then(|o| o.source_account_label.as_deref())
+            .is_some();
         let mut changed = false;
         if let Some(origin) = document.profiles[index].transferred_from.as_mut() {
             if clean_account.is_some() && origin.source_account_label != clean_account {
@@ -868,11 +900,17 @@ impl ProviderAccountProfileRegistry {
                 changed = true;
             }
         }
-        let can_relabel = document.profiles[index]
-            .label_source
-            .is_none_or(|source| source.is_automatic())
-            || is_generated_copy_label(&document.profiles[index].public.label, profile_id)
-            || is_legacy_provider_copy_label(&document.profiles[index].public.label, provider);
+        let is_generated_placeholder =
+            is_generated_copy_label(&document.profiles[index].public.label, profile_id);
+        let keep_authoritative_automatic_identity = had_source_account_label
+            && !is_generated_placeholder
+            && document.profiles[index].label_source
+                == Some(ProviderAccountLabelSource::AutomaticIdentity);
+        let can_relabel = !keep_authoritative_automatic_identity
+            && (document.profiles[index]
+                .label_source
+                .is_none_or(|source| source.is_automatic())
+                || is_generated_placeholder);
         if can_relabel {
             let effective_account = clean_account
                 .or_else(|| {
@@ -901,15 +939,37 @@ impl ProviderAccountProfileRegistry {
             } else {
                 next_automatic_label(&document, owner, provider)
             };
+            let before_labels: Vec<String> = document
+                .profiles
+                .iter()
+                .map(|stored| stored.public.label.clone())
+                .collect();
+            let before_source = document.profiles[index].label_source;
             let unique =
                 unique_automatic_profile_label(&document, owner, provider, &desired, Some(index));
-            if document.profiles[index].public.label != unique {
-                document.profiles[index].public.label = unique;
-                changed = true;
-            }
+            document.profiles[index].public.label = unique;
             if effective_account.is_some() {
-                document.profiles[index].label_source =
-                    Some(ProviderAccountLabelSource::AutomaticIdentity);
+                document.profiles[index].label_source = Some(inferred_copied_label_source(
+                    &desired,
+                    provider,
+                    document.profiles[index].public.identity_summary.as_deref(),
+                ));
+            }
+            if document.profiles[index]
+                .label_source
+                .is_some_and(|source| source.is_automatic())
+                && document.profiles[index].public.identity_summary.is_some()
+            {
+                refresh_automatic_label(&mut document, index, None);
+            }
+            if document.profiles[index].label_source != before_source
+                || document
+                    .profiles
+                    .iter()
+                    .map(|stored| stored.public.label.as_str())
+                    .ne(before_labels.iter().map(String::as_str))
+            {
+                changed = true;
             }
         }
         if changed {
