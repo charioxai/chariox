@@ -76,8 +76,10 @@ export const settingsAccountsStyles = `
 .terminal-os .account-rename-form .device-switch-row label { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--density-row-compact); cursor: var(--cursor-pointer); }
 .terminal-os .account-rename-actions { display: flex; justify-content: flex-end; }
 .terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
-.terminal-os .settings-account-claude-mode { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--density-gap) * 1.5); padding: 0 var(--density-pad-inline) var(--density-gap) calc(var(--density-pad-inline) + var(--density-gap) * 3 + var(--px) * 2); }
+.terminal-os .settings-account-claude-mode { display: flex; flex-wrap: wrap; align-items: center; column-gap: calc(var(--density-gap) * 2); row-gap: var(--density-pad-block); padding: 0 var(--density-pad-inline) var(--density-gap) calc(var(--density-pad-inline) + var(--density-gap) * 3 + var(--px) * 2); }
 .terminal-os .settings-account-claude-option { display: inline-flex; align-items: center; gap: calc(var(--density-pad-block) / 2); }
+.terminal-os .settings-account-claude-choice { display: inline-flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row-compact); margin: 0; color: var(--ink); cursor: var(--cursor-pointer); }
+.terminal-os .settings-account-claude-choice input[type="radio"] { accent-color: var(--accent); margin: 0; cursor: var(--cursor-pointer); }
 .terminal-os .settings-account-nowrap { white-space: nowrap; }
 @container (max-width: 28rem) {
   .terminal-os .settings-account-claude-mode { padding-left: var(--density-pad-inline); }

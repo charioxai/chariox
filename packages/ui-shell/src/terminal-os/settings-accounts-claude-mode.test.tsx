@@ -100,8 +100,8 @@ test("Row 3419: Claude accounts show Standard/Interactive choice with exact info
   await settle()
 
   // Switching to Interactive sends SetProviderAccountClaudeMode and updates state.
-  const interactiveBtn = claudeGroup.querySelector<HTMLButtonElement>('[data-claude-mode-choice="interactive"]')!
-  await act(async () => { interactiveBtn.click() })
+  const interactiveRadio = claudeGroup.querySelector<HTMLInputElement>('input[data-claude-mode-choice="interactive"]')!
+  await act(async () => { interactiveRadio.click() })
   await settle()
   assert.deepEqual(sent[0], {
     SetProviderAccountClaudeMode: {
@@ -112,5 +112,5 @@ test("Row 3419: Claude accounts show Standard/Interactive choice with exact info
     },
   })
   assert.ok(claudeGroup.querySelector('[data-account-claude-mode="interactive"]'))
-  assert.equal(interactiveBtn.getAttribute("aria-checked"), "true")
+  assert.equal(interactiveRadio.checked, true)
 })

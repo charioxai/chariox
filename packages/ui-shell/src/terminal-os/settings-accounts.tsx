@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { ActionButton } from "../design-system/ActionButton.js"
 import { InfoPopover } from "../design-system/InfoPopover.js"
+import { Radio } from "../design-system/Radio.js"
 import { ShellLink } from "./shell-link.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
@@ -294,36 +294,34 @@ const AccountRow = memo(function AccountRow({ account, connected, busyMode, summ
       {isClaude ? (
         <div className="settings-account-claude-mode" role="radiogroup" aria-label={`Claude mode for ${label}`} data-account-claude-mode={claudeMode}>
           <span className="settings-account-claude-option">
-            <ActionButton
-              kind={claudeMode === "standard" ? "inverted" : "secondary"}
-              compact
-              role="radio"
-              aria-checked={claudeMode === "standard"}
-              className="settings-account-claude-choice"
-              data-claude-mode-choice="standard"
-              disabled={!connected || busyMode}
-              onClick={() => { if (claudeMode !== "standard") onClaudeMode("standard") }}
-            >
-              Standard
-            </ActionButton>
+            <label className="settings-account-claude-choice">
+              <Radio
+                name={`claude-mode-${account.identity.profile_id}`}
+                value="standard"
+                data-claude-mode-choice="standard"
+                checked={claudeMode === "standard"}
+                disabled={!connected || busyMode}
+                onChange={() => { if (claudeMode !== "standard") onClaudeMode("standard") }}
+              />
+              <span>Standard</span>
+            </label>
             <InfoPopover label="About Standard mode">
               Chariox talks to Claude directly <span className="settings-account-nowrap">(claude -p)</span>. The fastest way. It might require API credits: see{" "}
               <ShellLink href={CLAUDE_TERMS_URL} target="_blank" rel="noopener noreferrer">Anthropic&apos;s terms</ShellLink>.
             </InfoPopover>
           </span>
           <span className="settings-account-claude-option">
-            <ActionButton
-              kind={claudeMode === "interactive" ? "inverted" : "secondary"}
-              compact
-              role="radio"
-              aria-checked={claudeMode === "interactive"}
-              className="settings-account-claude-choice"
-              data-claude-mode-choice="interactive"
-              disabled={!connected || busyMode}
-              onClick={() => { if (claudeMode !== "interactive") onClaudeMode("interactive") }}
-            >
-              Interactive
-            </ActionButton>
+            <label className="settings-account-claude-choice">
+              <Radio
+                name={`claude-mode-${account.identity.profile_id}`}
+                value="interactive"
+                data-claude-mode-choice="interactive"
+                checked={claudeMode === "interactive"}
+                disabled={!connected || busyMode}
+                onChange={() => { if (claudeMode !== "interactive") onClaudeMode("interactive") }}
+              />
+              <span>Interactive</span>
+            </label>
             <InfoPopover label="About Interactive mode">
               Chariox works through Claude&apos;s own screen, as you would yourself. A little slower. Uses your Claude plan.
             </InfoPopover>
