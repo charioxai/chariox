@@ -71,6 +71,8 @@ struct AntigravityTurn {
     next_request_id: u64,
     result_number: u64,
     stdout_closed: bool,
+    #[serde(default)]
+    pending_continuation_steer_prompt_ids: Vec<String>,
 }
 
 impl AntigravityHandover {
@@ -118,6 +120,7 @@ impl AntigravityHandover {
                 next_request_id: 2,
                 result_number: 0,
                 stdout_closed: false,
+                pending_continuation_steer_prompt_ids: Vec::new(),
             },
         }
     }
@@ -217,6 +220,9 @@ pub fn hand_over_antigravity_runtime(
             next_request_id: state.next_request_id,
             result_number: state.result_number,
             stdout_closed: state.stdout_closed,
+            pending_continuation_steer_prompt_ids: std::mem::take(
+                &mut state.pending_continuation_steer_prompt_ids,
+            ),
         },
     };
     // Leave child, pipes, and steer hook directory untouched for `exec`.
@@ -327,6 +333,7 @@ pub unsafe fn adopt(
         stdout_closed: handover.turn.stdout_closed,
         exit_reported: false,
         steer_channel,
+        pending_continuation_steer_prompt_ids: handover.turn.pending_continuation_steer_prompt_ids,
         native_approval_origin: None,
         tool_calls: handover.turn.tool_calls,
         last_background_tool_id: handover.turn.last_background_tool_id,

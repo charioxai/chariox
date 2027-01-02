@@ -1484,8 +1484,22 @@ impl KernelRuntimeState {
             }
             return Ok(payload);
         }
-        let attempt = self.attempt_urgent_agent_message(&event).await;
+        let (attempt, delivery_finished) = self.attempt_urgent_agent_message_tracked(&event).await;
         let mut payload = self.urgent_agent_message_receipt(&event, &attempt)?;
+        if matches!(
+            attempt,
+            super::agent_queued_messages::UrgentDeliveryAttempt::InFlight
+        ) && delivery_finished.load(std::sync::atomic::Ordering::Acquire)
+        {
+            // If the detached delivery settled between the timeout and MarkDeliveryNotice, run
+            // the same still-waiting follow-up check (covering deferred, held, failed, and unread
+            // staged steers) without racing.
+            self.notify_sender_if_in_flight_urgent_still_waiting(
+                target_room,
+                target.id(),
+                event.sequence,
+            );
+        }
         if let Some(note) =
             self.held_for_stopped_agent_note(target_room, target.id(), event.sequence)?
         {
@@ -1500,33 +1514,40 @@ impl KernelRuntimeState {
         &self,
         event: &ledger::InboxEvent,
     ) -> super::agent_queued_messages::UrgentDeliveryAttempt {
-        // A held receiver lane already tells us delivery cannot be confirmed yet.
-        let lane_held = self
-            .owned
-            .provider_store
-            .get_run_for_agent(&event.room_id, &event.agent_id)
-            .is_some_and(|run| self.provider_runtime_lanes.try_acquire(run.id()).is_none());
-        // Keep delivery independent of both the sender and its receipt deadline.
-        let delivery = self.spawn_agent_inbox_delivery(
+        self.attempt_urgent_agent_message_tracked(event).await.0
+    }
+
+    async fn attempt_urgent_agent_message_tracked(
+        &self,
+        event: &ledger::InboxEvent,
+    ) -> (
+        super::agent_queued_messages::UrgentDeliveryAttempt,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        // Keep delivery independent of both the sender and its receipt deadline. Wait up to the
+        // receipt window even when the receiver's lane is briefly held by a poll or dispatch so
+        // short contention confirms instead of returning unconfirmed.
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivery = self.spawn_agent_inbox_delivery_with_completion(
             event.room_id.clone(),
             event.agent_id.clone(),
             event.sequence,
+            Some(std::sync::Arc::clone(&finished)),
         );
-        if lane_held {
-            return super::agent_queued_messages::UrgentDeliveryAttempt::InFlight;
-        }
-        match tokio::time::timeout(std::time::Duration::from_millis(750), delivery).await {
-            Ok(Ok(Ok(outcome))) => {
-                super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome)
-            }
-            Ok(Ok(Err(error))) => {
-                super::agent_queued_messages::UrgentDeliveryAttempt::Failed(error)
-            }
-            Ok(Err(_)) => super::agent_queued_messages::UrgentDeliveryAttempt::Failed(
-                "delivery task ended before reporting a result".into(),
-            ),
-            Err(_) => super::agent_queued_messages::UrgentDeliveryAttempt::InFlight,
-        }
+        let attempt =
+            match tokio::time::timeout(std::time::Duration::from_millis(750), delivery).await {
+                Ok(Ok(Ok(outcome))) => {
+                    super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome)
+                }
+                Ok(Ok(Err(error))) => {
+                    super::agent_queued_messages::UrgentDeliveryAttempt::Failed(error)
+                }
+                Ok(Err(_)) => super::agent_queued_messages::UrgentDeliveryAttempt::Failed(
+                    "delivery task ended before reporting a result".into(),
+                ),
+                Err(_) => super::agent_queued_messages::UrgentDeliveryAttempt::InFlight,
+            };
+        (attempt, finished)
     }
 
     /// The stored message belongs to the receiver now: its delivery runs on the kernel's own account,
@@ -1538,13 +1559,25 @@ impl KernelRuntimeState {
         sequence: u64,
     ) -> tokio::task::JoinHandle<Result<super::agent_inbox_delivery::InboxDeliveryOutcome, String>>
     {
+        self.spawn_agent_inbox_delivery_with_completion(room, agent, sequence, None)
+    }
+
+    fn spawn_agent_inbox_delivery_with_completion(
+        &self,
+        room: String,
+        agent: String,
+        sequence: u64,
+        finished: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> tokio::task::JoinHandle<Result<super::agent_inbox_delivery::InboxDeliveryOutcome, String>>
+    {
         let state = self.as_kernel();
         #[cfg(any(test, feature = "test-support"))]
         let delivery_guard = self.in_flight_inbox_deliveries.track();
         tokio::spawn(async move {
             #[cfg(any(test, feature = "test-support"))]
             let _delivery_guard = delivery_guard;
-            match Box::pin(state.deliver_agent_inbox_with_outcome(&room, &agent)).await {
+            let result = match Box::pin(state.deliver_agent_inbox_with_outcome(&room, &agent)).await
+            {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => {
                     let redacted =
@@ -1561,7 +1594,12 @@ impl KernelRuntimeState {
                     );
                     Err(redacted)
                 }
+            };
+            if let Some(flag) = finished {
+                flag.store(true, std::sync::atomic::Ordering::Release);
             }
+            state.notify_sender_if_in_flight_urgent_still_waiting(&room, &agent, sequence);
+            result
         })
     }
     /// A message or steer to an agent on another kernel lands there as a stamped inbox message.
@@ -2607,6 +2645,58 @@ impl KernelRuntimeState {
                 _ => {}
             }
         }
+        // Row 3369: tell local senders once if a delayed urgent message's recipient was stopped,
+        // deleted, archived, or its Room was deleted before the message was taken.
+        for (room, agent) in self
+            .owned
+            .durable_state_store
+            .agent_pending_delivery_notice_recipients()?
+        {
+            let room_gone = match self.owned.session_store.get_session(&room) {
+                Ok(session) => session.status() == crate::session::SessionStatus::Ended,
+                Err(_) => true,
+            };
+            if room_gone {
+                self.notify_undelivered_urgent_messages(
+                    &room,
+                    Some(&agent),
+                    ledger::UndeliveredMessageReason::RoomDeleted,
+                );
+                continue;
+            }
+            match self.owned.agent_store.get_agent(&agent) {
+                Err(DaemonError::AgentNotFound { .. }) => {
+                    self.notify_undelivered_urgent_messages(
+                        &room,
+                        Some(&agent),
+                        ledger::UndeliveredMessageReason::AgentDeleted,
+                    );
+                }
+                Ok(recipient) if recipient.archived() => {
+                    self.notify_undelivered_urgent_messages(
+                        &room,
+                        Some(&agent),
+                        ledger::UndeliveredMessageReason::AgentArchived,
+                    );
+                }
+                Ok(_) => {
+                    let stopped = self
+                        .owned
+                        .durable_state_store
+                        .agent_tasks(Some(&room), Some(&agent))?
+                        .last()
+                        .is_some_and(ledger::AgentTaskExecution::stopped_by_owner);
+                    if stopped {
+                        self.notify_undelivered_urgent_messages(
+                            &room,
+                            Some(&agent),
+                            ledger::UndeliveredMessageReason::AgentStopped,
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
         step.enter("leased worker probes");
         Box::pin(self.check_leased_task_connections(&tasks, now)).await?;
@@ -2923,6 +3013,41 @@ impl KernelRuntimeState {
                     Box::pin(state.cancel_agent_task_resources(&cancelled)).await
                 },
             );
+        }
+        if task.state == ExecutionState::Working && task.wait.is_some() {
+            let is_antigravity = self
+                .owned
+                .provider_store
+                .get_run_for_agent(&task.room_id, &task.agent_id)
+                .is_some_and(|run| {
+                    crate::provider::canonical_provider_family(run.provider())
+                        == Some("antigravity")
+                });
+            if is_antigravity {
+                let (room_id, agent_id) = (task.room_id.clone(), task.agent_id.clone());
+                self.spawn_child_task_work(
+                    format!("yield-settle:{}", task.task_id),
+                    move |state| async move {
+                        let tasks = state
+                            .owned
+                            .durable_state_store
+                            .agent_tasks(Some(&room_id), Some(&agent_id))?;
+                        if !state.agent_has_deliverable_inbox_work(&room_id, &agent_id, &tasks)? {
+                            return Ok(());
+                        }
+                        if matches!(
+                            state
+                                .settle_open_yielded_turn_if_ready(&room_id, &agent_id)
+                                .await?,
+                            super::agent_inbox_delivery::YieldedTurnSettle::Settled
+                        ) {
+                            let _ = Box::pin(state.deliver_agent_inbox(&room_id, &agent_id)).await;
+                            let _ = state.owned.session_snapshot(&room_id);
+                        }
+                        Ok(())
+                    },
+                );
+            }
         }
         if task.state != ExecutionState::Working {
             // Stop's own cleanup may not have read the held run yet: the stop the worker

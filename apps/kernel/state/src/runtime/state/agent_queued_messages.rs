@@ -341,11 +341,19 @@ impl KernelRuntimeState {
             .owned
             .durable_state_store
             .agent_inbox_was_read(submitted.sequence)?;
-        let event = current.as_ref().map_or(submitted, |(event, _)| event);
+        let (event, shown) = match current.as_ref() {
+            Some((event, shown)) => (event, *shown),
+            None => (submitted, false),
+        };
         Ok(match event.state.as_str() {
             "accepted" | "acknowledged" | "handled" => {
                 if let Some(target) = &event.target_prompt_id {
-                    (Steered, Some(target.clone()))
+                    // Never claim a hook-staged steer arrived while the recipient has not read it.
+                    if shown || read || event.state != "accepted" {
+                        (Steered, Some(target.clone()))
+                    } else {
+                        (Queued, None)
+                    }
                 } else if let Some(prompt) = &event.prompt_id {
                     (Started, Some(prompt.clone()))
                 } else {
@@ -357,6 +365,168 @@ impl KernelRuntimeState {
             "pending" if !matches!(attempt, UrgentDeliveryAttempt::InFlight) => (Undelivered, None),
             _ => (Queued, None),
         })
+    }
+
+    fn active_turn_open_since(&self, room: &str, agent: &str, active: &PromptQueueItem) -> String {
+        let started_ms = self
+            .owned
+            .provider_store
+            .get_run_for_agent(room, agent)
+            .and_then(|run| self.owned.active_turns.get(run.id()))
+            .filter(|turn| turn.prompt_id == active.id())
+            .map(|turn| turn.started_at_ms)
+            .unwrap_or_else(|| active.created_at_ms());
+        super::agent_wake_scheduler::iso(started_ms)
+    }
+
+    /// Plain-words description of why an urgent message is currently waiting for its recipient.
+    pub fn describe_waiting_recipient_reason(
+        &self,
+        event: &InboxEvent,
+    ) -> Result<String, DaemonError> {
+        let name = self.agent_notice_name(&event.agent_id);
+        if let Some(note) =
+            self.held_for_stopped_agent_note(&event.room_id, &event.agent_id, event.sequence)?
+        {
+            return Ok(note);
+        }
+        if let Some(failure) = self
+            .owned
+            .durable_state_store
+            .agent_start_failure(event.sequence)?
+        {
+            let error = crate::secret_redaction::redact_secrets(&failure.error);
+            return Ok(format!("{name} could not start ({error})"));
+        }
+        if let Ok(target) = self.owned.agent_store.get_agent(&event.agent_id) {
+            if target.archived() {
+                return Ok(format!("{name} is archived"));
+            }
+            if target.usage_limit_wait().is_some() {
+                return Ok(format!("{name} is waiting for its usage limit to reset"));
+            }
+        }
+        if self
+            .owned
+            .sudo_work_task(&event.room_id, &event.agent_id)
+            .is_some()
+        {
+            return Ok(format!("{name} is running sudo-bound work"));
+        }
+        if let Ok(session) = self.owned.session_store.get_session(&event.room_id) {
+            if let Some(active) = self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &event.agent_id)
+            {
+                if active.prompt_origin() == crate::session::PromptOrigin::CompletionCheck {
+                    return Ok(format!("{name} is running a completion check"));
+                }
+                let since = self.active_turn_open_since(&event.room_id, &event.agent_id, &active);
+                let yielded_open = self
+                    .owned
+                    .durable_state_store
+                    .agent_tasks(Some(&event.room_id), Some(&event.agent_id))
+                    .ok()
+                    .is_some_and(|tasks| {
+                        tasks.iter().any(|task| {
+                            task.state == ledger::ExecutionState::Working
+                                && task.prompt_id == active.id()
+                                && task.wait.is_some()
+                        })
+                    });
+                if yielded_open {
+                    return Ok(format!("{name}'s yielded turn is still open since {since}"));
+                }
+                if event.state == "accepted" && event.target_prompt_id.is_some() {
+                    return Ok(format!(
+                        "{name}'s turn is open since {since}; queued for its next step"
+                    ));
+                }
+                return Ok(format!("{name}'s turn is open since {since}"));
+            }
+            if self
+                .owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &event.agent_id)
+                .is_some()
+            {
+                return Ok(format!("{name} already has a queued prompt ahead of it"));
+            }
+        }
+        Ok(format!("{name} is resting"))
+    }
+
+    /// When a detached urgent delivery settles without delivering/reading the message, tell the
+    /// sender once that the message is still waiting and why.
+    pub fn notify_sender_if_in_flight_urgent_still_waiting(
+        &self,
+        room: &str,
+        agent: &str,
+        sequence: u64,
+    ) {
+        let Ok(Some((event, shown))) = self.owned.durable_state_store.agent_inbox_event(sequence)
+        else {
+            return;
+        };
+        if event.room_id != room
+            || event.agent_id != agent
+            || event.kind != "message"
+            || !event.urgent
+            || event.payload[ledger::NOTIFY_SENDER_ON_DELIVERY] != true
+            || !event.payload["sender_kernel_id"].is_null()
+        {
+            return;
+        }
+        let still_waiting = matches!(event.state.as_str(), "pending" | "failed")
+            || (event.state == "accepted" && event.target_prompt_id.is_some() && !shown);
+        if !still_waiting {
+            return;
+        }
+        let reason = match self.describe_waiting_recipient_reason(&event) {
+            Ok(reason) => reason,
+            Err(_) => return,
+        };
+        let now = crate::session::unix_epoch_ms();
+        // Passive `message_waiting` row: stands in the sender's inbox and rides along on its next
+        // real turn without waking an idle sender solely to hear "still waiting".
+        let _ = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::NotifyMessageWaiting {
+                room: room.to_owned(),
+                agent: agent.to_owned(),
+                sequence,
+                reason,
+                now,
+            });
+    }
+
+    /// Tells local senders once when a recipient was stopped, deleted, archived, or its Room was
+    /// deleted before their delayed urgent messages were taken, and wakes surviving local senders.
+    pub fn notify_undelivered_urgent_messages(
+        &self,
+        room: &str,
+        agent: Option<&str>,
+        reason: ledger::UndeliveredMessageReason,
+    ) {
+        let recipient_name = agent.map(|id| self.agent_notice_name(id));
+        let now = crate::session::unix_epoch_ms();
+        if let Ok(ledger::Outcome::Events(notified)) = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::NotifyUndeliveredMessages {
+                room: room.to_owned(),
+                agent: agent.map(str::to_owned),
+                recipient_name,
+                reason,
+                now,
+            })
+        {
+            if !notified.is_empty() {
+                self.wake_delayed_message_senders(room, notified.iter());
+            }
+        }
     }
 
     fn urgent_not_delivered_note(
@@ -427,8 +597,9 @@ impl KernelRuntimeState {
                         "Message was not delivered: {name} is running a completion check; this message stays pending for its next turn."
                     ));
                 }
+                let since = self.active_turn_open_since(&event.room_id, &event.agent_id, &active);
                 return Ok(format!(
-                    "Message was not delivered: {name}'s running turn could not accept a steer; this message stays pending for its next turn. Stop {name}'s running turn if it cannot wait, and this message will start its next turn; you will get a notice when it arrives."
+                    "Message was not delivered: {name}'s running turn (open since {since}) could not accept a steer; this message stays pending for its next turn. Stop {name}'s running turn if it cannot wait, and this message will start its next turn; you will get a notice when it arrives."
                 ));
             }
             if self
@@ -520,7 +691,11 @@ impl KernelRuntimeState {
         if let Some(prompt_id) = prompt_id {
             receipt["prompt_id"] = prompt_id.into();
         } else if delivery == AgentMessageDelivery::Queued {
-            receipt["note"] = "The message is saved. Delivery has not been confirmed.".into();
+            let reason = self.describe_waiting_recipient_reason(event)?;
+            receipt["note"] = format!(
+                "The message is saved. Delivery has not been confirmed: still waiting ({reason}). You will get a notice when it arrives."
+            )
+            .into();
         } else if delivery == AgentMessageDelivery::AlreadyDelivered {
             receipt["note"] =
                 "The recipient already read this message; nothing is left to deliver.".into();

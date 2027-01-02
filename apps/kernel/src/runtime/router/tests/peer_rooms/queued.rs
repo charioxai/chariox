@@ -1817,3 +1817,1158 @@ fn row2987_promoted_nonurgent_message_emits_arrival_notice_once_delivered() {
         }
     });
 }
+
+#[test]
+fn row3369_in_flight_urgent_message_states_waiting_reason_and_followup_notice() {
+    run_peer_test("row3369-waiting-reason-followup", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let run_id = {
+            let app = rooms.app.lock().await;
+            let old = app
+                .providers()
+                .get_run_for_agent(&rooms.peer_room, rooms.peer.id())
+                .unwrap();
+            // Make the running turn unsteerable (no structured endpoint) so once the lane
+            // releases, the background delivery defers to pending instead of steering.
+            let request = crate::provider::LaunchProviderRequest::new(
+                &rooms.peer_room,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "model",
+            )
+            .with_agent_id(rooms.peer.id());
+            let run = crate::provider::RuntimeProviderRun::new(
+                old.id(),
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "unsteerable-turn".into(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: std::collections::BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            app.providers_mut().insert_run_for_test(run.clone());
+            app.update_provider_run_projection(run);
+            old.id().to_string()
+        };
+
+        // Hold the receiver's provider lane past the 750 ms receipt window so send_agent_message
+        // returns an in-flight queued receipt while the turn is open.
+        let held = rooms.router.provider_runtime_lanes.acquire(&run_id).await;
+        let sent = send_to(&rooms, "peer", serde_json::json!({"urgent": true})).await;
+        assert_eq!(sent["status"], "queued", "{sent}");
+        let note = sent["note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("open since"),
+            "in-flight urgent receipt must tell the sender why it waits (turn open since ...), got: {sent}"
+        );
+        let seq = sent["sequence"].as_u64().unwrap();
+
+        // Release the lane: background delivery tries to steer, gets refused, and defers to
+        // pending. The sender must receive a plain follow-up notice explaining it is still waiting
+        // and why, instead of hearing nothing back.
+        drop(held);
+        rooms
+            .router
+            .runtime_state
+            .wait_for_inbox_deliveries_for_tests()
+            .await;
+
+        let sender_inbox = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let waiting_notices: Vec<_> = sender_inbox
+            .iter()
+            .filter(|event| {
+                event.kind == crate::durable_state::agent_lifecycle::MESSAGE_WAITING
+                    && event.payload["message_sequence"] == seq
+                    && event.payload["delivery"] == "waiting"
+            })
+            .collect();
+        assert_eq!(
+            waiting_notices.len(),
+            1,
+            "sender must receive one passive waiting follow-up when an in-flight urgent message stays pending: {sender_inbox:?}"
+        );
+        assert!(
+            waiting_notices[0].quiet_notice(),
+            "waiting notice must be passive (quiet) so it never wakes an idle sender solely to hear still-waiting"
+        );
+        assert!(
+            waiting_notices[0].payload["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("still waiting") && s.contains("open since")),
+            "waiting follow-up must state still waiting and why: {:?}",
+            waiting_notices[0].payload
+        );
+        // Passive waiting row must NOT become a waking front for the sender.
+        let waking_front = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_work_delivery_front(&rooms.home, rooms.sender.id(), None)
+            .unwrap();
+        assert!(
+            waking_front.is_none(),
+            "message_waiting must never start an extra wake turn on the sender: {waking_front:?}"
+        );
+        // On the sender's next real turn, the passive waiting notice rides along quoted in the
+        // prompt and is marked shown (matching row 3368's quiet-notice rule).
+        let dummy_real_lead = crate::durable_state::agent_lifecycle::occurrence(
+            &rooms.home,
+            rooms.sender.id(),
+            rooms.peer.id(),
+            "real-next-turn",
+            "message",
+            serde_json::json!({"message": "unrelated real event"}),
+        );
+        let next_turn_wake = rooms
+            .router
+            .runtime_state
+            .inline_wake(&rooms.home, rooms.sender.id(), &dummy_real_lead, &[], 0)
+            .expect("render next real turn wake");
+        assert!(
+            next_turn_wake
+                .text
+                .contains("Earlier notices in your inbox")
+                && next_turn_wake.text.contains("still waiting"),
+            "next real turn must quote passive waiting notice: {}",
+            next_turn_wake.text
+        );
+        assert!(
+            next_turn_wake.shown.contains(&waiting_notices[0].sequence),
+            "next real turn must mark quoted waiting notice shown: {:?}",
+            next_turn_wake.shown
+        );
+
+        // Once the recipient reads the message, the pending waiting notice expires and the sender
+        // receives the final read notice with a concrete UTC timestamp.
+        rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({"sequence": seq}),
+            )
+            .expect("peer reads message");
+        let sender_inbox_after = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        assert!(
+            sender_inbox_after.iter().all(|event| {
+                !(event.kind == crate::durable_state::agent_lifecycle::MESSAGE_WAITING
+                    && event.payload["message_sequence"] == seq)
+                    || event.state == "expired"
+            }),
+            "arriving message must expire the pending message_waiting row so sender never sees both: {sender_inbox_after:?}"
+        );
+        let read_notices: Vec<_> = sender_inbox_after
+            .iter()
+            .filter(|event| {
+                event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                    && event.payload["message_sequence"] == seq
+                    && event.payload["delivery"] == "read_in_inbox"
+            })
+            .collect();
+        assert_eq!(read_notices.len(), 1, "{sender_inbox_after:?}");
+        assert!(
+            read_notices[0].payload["delivered_at"]
+                .as_str()
+                .is_some_and(|ts| ts.ends_with('Z')),
+            "final read notice must carry a UTC timestamp: {:?}",
+            read_notices[0].payload
+        );
+    });
+}
+
+#[test]
+fn row3369_antigravity_taken_steer_survives_cold_restart_without_duplicate() {
+    run_peer_test("row3369-taken-steer-cold-restart", || async {
+        use crate::durable_state::agent_lifecycle::Operation;
+        // Real cold restart: boot DaemonApp #1 with on-disk SQLite state, stage steers, write
+        // taken/*.json and continuation/*.json receipts, drop DaemonApp #1 completely (hard stop
+        // before MarkShown commits), then boot a brand-new DaemonApp #2 from the same saved state
+        // with an empty provider_store.
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let restart_config = config.clone();
+        let hook_dir = crate::test_support::TestTempDir::new("row3369-taken-restart");
+        let taken_dir = hook_dir.path().join("taken");
+        let cont_dir = hook_dir.path().join("continuation");
+        std::fs::create_dir_all(&taken_dir).unwrap();
+        std::fs::create_dir_all(&cont_dir).unwrap();
+
+        let (
+            home,
+            peer_room,
+            sender_id,
+            peer_id,
+            active_prompt_id,
+            run_id,
+            taken_seq,
+            cont_seq,
+            untaken_seq,
+        ) = {
+            let mut app1 = DaemonApp::bootstrap(config).expect("daemon 1 should boot");
+            let home = create_room(&mut app1, "restart-home", None);
+            let peer_room = create_room(&mut app1, "restart-peer", None);
+            let sender = spawn_with_level(&mut app1, &home, "sender", AgentPermissionLevel::Yolo);
+            let peer = spawn_with_level(&mut app1, &peer_room, "peer", AgentPermissionLevel::Yolo);
+            let (_, active_prompt_id) = running_turn(&mut app1, &peer_room, peer.id());
+            let run_id = app1
+                .providers()
+                .get_run_for_agent(&peer_room, peer.id())
+                .expect("peer run")
+                .id()
+                .to_string();
+
+            let store = app1.durable_state_store();
+            store
+                .set_agent_steer_hook_dir(&peer_room, peer.id(), &hook_dir.path().to_string_lossy())
+                .unwrap();
+            let now = crate::session::unix_epoch_ms();
+            let _ = store.agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: peer_room.clone(),
+                agent: peer.id().to_string(),
+                prompt: active_prompt_id.clone(),
+                run: Some(run_id.clone()),
+                now,
+            });
+            // Three urgent steers accepted into active turn with deferred MarkShown:
+            // - 0: hook wrote taken/*.json before hard stop
+            // - 1: continuation session/prompt wrote continuation/*.json before hard stop
+            // - 2: still in pending/ (neither taken/ nor continuation/) at hard stop
+            let mut seqs = Vec::new();
+            for (idx, body) in [
+                "taken-before-restart",
+                "continuation-before-restart",
+                "still-pending-at-restart",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut msg = crate::durable_state::agent_lifecycle::occurrence(
+                    &peer_room,
+                    peer.id(),
+                    sender.id(),
+                    &format!("restart-steer-{idx}"),
+                    "message",
+                    serde_json::json!({
+                        "message": body,
+                        "sender_agent_id": sender.id(),
+                        "sender_room_id": home,
+                    }),
+                );
+                msg.urgent = true;
+                let crate::durable_state::agent_lifecycle::Outcome::Event(sent) =
+                    store.agent_lifecycle(Operation::Occur(msg)).unwrap()
+                else {
+                    unreachable!()
+                };
+                store
+                    .agent_lifecycle(Operation::MarkDeliveryNotice {
+                        room: peer_room.clone(),
+                        agent: peer.id().to_string(),
+                        sequence: sent.sequence,
+                    })
+                    .unwrap();
+                let steer_prompt = format!("steer-prompt-{idx}");
+                store
+                    .agent_lifecycle(Operation::Attempt {
+                        room: peer_room.clone(),
+                        agent: peer.id().to_string(),
+                        sequence: sent.sequence,
+                        prompt: steer_prompt.clone(),
+                        target: Some(active_prompt_id.clone()),
+                        run: Some(run_id.clone()),
+                        now,
+                        work: None,
+                        through: 0,
+                    })
+                    .unwrap();
+                store
+                    .agent_lifecycle(Operation::Receipt {
+                        room: peer_room.clone(),
+                        agent: peer.id().to_string(),
+                        sequence: sent.sequence,
+                        state: "accepted".into(),
+                        now,
+                    })
+                    .unwrap();
+                if idx == 0 {
+                    std::fs::write(
+                        taken_dir.join("00000000000000000001.json"),
+                        serde_json::json!({"promptId": steer_prompt}).to_string(),
+                    )
+                    .unwrap();
+                } else if idx == 1 {
+                    std::fs::write(
+                        cont_dir.join("0000-cont.json"),
+                        serde_json::json!({"promptId": steer_prompt}).to_string(),
+                    )
+                    .unwrap();
+                }
+                seqs.push(sent.sequence);
+            }
+            // Simulate graceful stop / terminate trying to clean up the hook dir while taken/ and
+            // continuation/ still hold unreconciled receipts: the folder and receipts MUST survive.
+            crate::provider::cleanup_antigravity_steer_hook_dir(hook_dir.path());
+            assert!(
+                !crate::provider::read_taken_steer_prompt_ids(hook_dir.path()).is_empty(),
+                "graceful stop cleanup must not delete unreconciled taken/ or continuation/ receipts"
+            );
+            (
+                home,
+                peer_room,
+                sender.id().to_string(),
+                peer.id().to_string(),
+                active_prompt_id,
+                run_id,
+                seqs[0],
+                seqs[1],
+                seqs[2],
+            )
+            // app1 drops here: simulates kernel stop between receipt write and MarkShown.
+        };
+
+        // Boot a brand-new DaemonApp #2 from the saved SQLite state (empty provider_store!).
+        let app2 = Arc::new(Mutex::new(
+            DaemonApp::bootstrap(restart_config).expect("daemon 2 should boot from saved state"),
+        ));
+        assert!(
+            app2.lock()
+                .await
+                .providers()
+                .get_run_for_agent(&peer_room, &peer_id)
+                .is_none(),
+            "cold restart must start with an empty provider_store (no live run in memory)"
+        );
+        let router2 = CommandRouter::with_interactive_capacity(app2.clone(), 4);
+
+        // Cold restart recovery reconciles taken/ and continuation/ receipts BEFORE settling the
+        // interrupted turn (which runs unread_steers::turn_ended).
+        router2
+            .runtime_state
+            .reconcile_taken_antigravity_steers_for_agent(&peer_room, &peer_id);
+        let now = crate::session::unix_epoch_ms();
+        app2.lock()
+            .await
+            .durable_state_store()
+            .agent_lifecycle(Operation::Settle {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                prompt: active_prompt_id,
+                run: run_id,
+                has_answer: false,
+                cancelled: true,
+                now,
+            })
+            .unwrap();
+
+        let (taken_row, taken_shown, cont_row, cont_shown, untaken_row, untaken_shown) = {
+            let app = app2.lock().await;
+            let (t_row, t_shown) = app
+                .durable_state_store()
+                .agent_inbox_event(taken_seq)
+                .unwrap()
+                .unwrap();
+            let (c_row, c_shown) = app
+                .durable_state_store()
+                .agent_inbox_event(cont_seq)
+                .unwrap()
+                .unwrap();
+            let (u_row, u_shown) = app
+                .durable_state_store()
+                .agent_inbox_event(untaken_seq)
+                .unwrap()
+                .unwrap();
+            (t_row, t_shown, c_row, c_shown, u_row, u_shown)
+        };
+        assert!(
+            taken_shown && matches!(taken_row.state.as_str(), "accepted" | "acknowledged"),
+            "steer positively recorded in taken/ before hard restart must stay shown and never revert/duplicate: {taken_row:?} shown={taken_shown}"
+        );
+        assert!(
+            cont_shown && matches!(cont_row.state.as_str(), "accepted" | "acknowledged"),
+            "continuation steer persisted before hard restart must stay shown and never resend: {cont_row:?} shown={cont_shown}"
+        );
+        assert!(
+            !untaken_shown && untaken_row.state == "pending",
+            "steer without a taken/ or continuation/ receipt must revert to pending after restart so it is never lost: {untaken_row:?} shown={untaken_shown}"
+        );
+        // Receipt files are removed ONLY after MarkShown committed durably.
+        assert!(
+            crate::provider::read_taken_steer_prompt_ids(hook_dir.path()).is_empty(),
+            "reconciled taken/ and continuation/ receipt files should be cleaned up once MarkShown commits"
+        );
+        let sender_inbox = app2
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&home, &sender_id, 0)
+            .unwrap();
+        for seq in [taken_seq, cont_seq] {
+            let notices: Vec<_> = sender_inbox
+                .iter()
+                .filter(|e| {
+                    e.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                        && e.payload["message_sequence"] == seq
+                        && e.payload["delivery"] == "steered"
+                })
+                .collect();
+            assert_eq!(
+                notices.len(),
+                1,
+                "reconciled steer seq {seq} must notify sender once on MarkShown: {sender_inbox:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn row3369_same_machine_sender_hears_once_on_stop_archive_delete_and_room_delete() {
+    run_peer_test("row3369-same-machine-undelivered-notices", || async {
+        use crate::durable_state::agent_lifecycle::{
+            Operation, MESSAGE_DELIVERED, MESSAGE_WAITING,
+        };
+        // 1) Stopped, Archived, Deleted (in peer_room while sender lives in home room), and
+        // 2) RoomDeleted (peer_room deleted while sender survives in home room).
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let runtime = rooms.router.runtime_state.clone();
+        let now = crate::session::unix_epoch_ms();
+
+        // Helper to record a pending delayed urgent message from sender -> peer with waiting notice.
+        let stage_delayed = |target_room: &str, target_agent: &str, key: &str| {
+            let store = runtime.owned.durable_state_store.clone();
+            let mut msg = crate::durable_state::agent_lifecycle::occurrence(
+                target_room,
+                target_agent,
+                rooms.sender.id(),
+                key,
+                "message",
+                serde_json::json!({
+                    "message": "urgent check",
+                    "sender_agent_id": rooms.sender.id(),
+                    "sender_room_id": rooms.home,
+                }),
+            );
+            msg.urgent = true;
+            let crate::durable_state::agent_lifecycle::Outcome::Event(sent) =
+                store.agent_lifecycle(Operation::Occur(msg)).unwrap()
+            else {
+                unreachable!()
+            };
+            store
+                .agent_lifecycle(Operation::MarkDeliveryNotice {
+                    room: target_room.into(),
+                    agent: target_agent.into(),
+                    sequence: sent.sequence,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::NotifyMessageWaiting {
+                    room: target_room.into(),
+                    agent: target_agent.into(),
+                    sequence: sent.sequence,
+                    reason: "turn busy".into(),
+                    now,
+                })
+                .unwrap();
+            sent.sequence
+        };
+
+        // Case A: Stopped by owner -> sweep tells sender once with `stopped`.
+        let stopped_seq = stage_delayed(&rooms.peer_room, rooms.peer.id(), "case-stopped");
+        let stopped_task = {
+            let store = runtime.owned.durable_state_store.clone();
+            let crate::durable_state::agent_lifecycle::Outcome::Task(task) = store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: rooms.peer_room.clone(),
+                    agent: rooms.peer.id().to_string(),
+                    prompt: "peer-stopped-turn".into(),
+                    run: None,
+                    now,
+                })
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            store
+                .agent_lifecycle(Operation::CancelTask {
+                    task: task.task_id.clone(),
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    revision: task.revision,
+                })
+                .unwrap();
+            task.task_id
+        };
+        let _ = stopped_task;
+        runtime.sweep_agent_lifecycle().await.unwrap();
+        runtime.sweep_agent_lifecycle().await.unwrap();
+        let inbox_after_stop = runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let stopped_notices: Vec<_> = inbox_after_stop
+            .iter()
+            .filter(|e| {
+                e.kind == MESSAGE_DELIVERED
+                    && e.payload["message_sequence"] == stopped_seq
+                    && e.payload["undelivered_reason"] == "stopped"
+            })
+            .collect();
+        assert_eq!(stopped_notices.len(), 1, "{inbox_after_stop:?}");
+
+        // Case B: Archived agent -> sweep tells sender once and expires waiting notice.
+        let archived_seq = stage_delayed(&rooms.peer_room, rooms.peer.id(), "case-archived");
+        runtime.archive_agent_for_test(rooms.peer.id()).unwrap();
+        runtime.sweep_agent_lifecycle().await.unwrap();
+        runtime.sweep_agent_lifecycle().await.unwrap();
+
+        let inbox = runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let archived_notices: Vec<_> = inbox
+            .iter()
+            .filter(|e| {
+                e.kind == MESSAGE_DELIVERED
+                    && e.payload["message_sequence"] == archived_seq
+                    && e.payload["undelivered_reason"] == "archived"
+            })
+            .collect();
+        assert_eq!(archived_notices.len(), 1, "{inbox:?}");
+        assert!(inbox.iter().all(|e| {
+            !(e.kind == MESSAGE_WAITING && e.payload["message_sequence"] == archived_seq)
+                || e.state == "expired"
+        }));
+
+        // Case C: Deleted agent (`destroy_agent`) -> sender hears once with `deleted`.
+        let deleted_seq = stage_delayed(&rooms.peer_room, rooms.peer.id(), "case-deleted");
+        runtime
+            .destroy_agent(rooms.peer.id(), crate::session::DEFAULT_LOCAL_USER_ID)
+            .await
+            .expect("destroy peer agent");
+        let inbox_after_delete = runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let deleted_notices: Vec<_> = inbox_after_delete
+            .iter()
+            .filter(|e| {
+                e.kind == MESSAGE_DELIVERED
+                    && e.payload["message_sequence"] == deleted_seq
+                    && e.payload["undelivered_reason"] == "deleted"
+            })
+            .collect();
+        assert_eq!(deleted_notices.len(), 1, "{inbox_after_delete:?}");
+
+        // Case D: Room deleted while a live peer inside it holds an unread delayed urgent message
+        // from a sender in a surviving Room -> surviving sender hears once with `room_deleted`.
+        let rooms_d = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let runtime_d = rooms_d.router.runtime_state.clone();
+        let mut room_msg = crate::durable_state::agent_lifecycle::occurrence(
+            &rooms_d.peer_room,
+            rooms_d.peer.id(),
+            rooms_d.sender.id(),
+            "case-room-deleted",
+            "message",
+            serde_json::json!({
+                "message": "urgent before room delete",
+                "sender_agent_id": rooms_d.sender.id(),
+                "sender_room_id": rooms_d.home,
+            }),
+        );
+        room_msg.urgent = true;
+        let crate::durable_state::agent_lifecycle::Outcome::Event(room_sent) = runtime_d
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Occur(room_msg))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        runtime_d
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::MarkDeliveryNotice {
+                room: rooms_d.peer_room.clone(),
+                agent: rooms_d.peer.id().to_string(),
+                sequence: room_sent.sequence,
+            })
+            .unwrap();
+        runtime_d
+            .delete_session_id(&rooms_d.peer_room)
+            .await
+            .expect("delete peer room");
+        let inbox_after_room = runtime_d
+            .owned
+            .durable_state_store
+            .agent_inbox(&rooms_d.home, rooms_d.sender.id(), 0)
+            .unwrap();
+        let room_del_notices: Vec<_> = inbox_after_room
+            .iter()
+            .filter(|e| {
+                e.kind == MESSAGE_DELIVERED
+                    && e.payload["message_sequence"] == room_sent.sequence
+                    && e.payload["undelivered_reason"] == "room_deleted"
+            })
+            .collect();
+        assert_eq!(room_del_notices.len(), 1, "{inbox_after_room:?}");
+    });
+}
+
+#[test]
+fn row2987_antigravity_yielded_turn_settles_only_on_positive_stop_and_protects_silence_and_bg_work()
+{
+    run_peer_test("row2987-agy-positive-yield-stop", || async {
+        use crate::durable_state::agent_lifecycle::{AgentWake, ExecutionState, Operation};
+        use crate::runtime::state::agent_inbox_delivery::YieldedTurnSettle;
+
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let peer_id = rooms.peer.id().to_string();
+        let peer_room = rooms.peer_room.clone();
+        let hook_dir = crate::test_support::TestTempDir::new("row2987-agy-yield-stop");
+
+        let initial_run_id = {
+            let app = rooms.app.lock().await;
+            app.providers()
+                .get_run_for_agent(&peer_room, &peer_id)
+                .expect("peer run")
+                .id()
+                .to_string()
+        };
+        let _ = rooms
+            .router
+            .runtime_state
+            .pump_owned_provider_output(&peer_room, &initial_run_id, Vec::new(), false)
+            .await;
+
+        let now = crate::session::unix_epoch_ms();
+        // 5 full minutes of silent thinking after yield.
+        let five_min_ago = now.saturating_sub(300_000);
+        let (active_prompt_id, task_id) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let active = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .expect("peer has an open running turn");
+            let run = app
+                .providers()
+                .get_run_for_agent(&peer_room, &peer_id)
+                .expect("peer run");
+            let agy_run = run
+                .clone()
+                .with_provider_for_test("antigravity")
+                .with_process_env_for_test(
+                    crate::provider::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+                    hook_dir.path().to_string_lossy().into_owned(),
+                )
+                .with_last_output_at_ms_for_test(five_min_ago);
+            app.providers_mut().insert_run_for_test(agy_run.clone());
+            app.update_provider_run_projection(agy_run);
+
+            let store = app.durable_state_store();
+            let crate::durable_state::agent_lifecycle::Outcome::Task(task) = store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: peer_room.clone(),
+                    agent: peer_id.clone(),
+                    prompt: active.id().into(),
+                    run: Some(run.id().into()),
+                    now: five_min_ago,
+                })
+                .expect("begin yielded turn task")
+            else {
+                unreachable!()
+            };
+            let wake: AgentWake = serde_json::from_value(serde_json::json!({
+                "id": "timer-yield-agy",
+                "task_id": task.task_id,
+                "room_id": peer_room,
+                "agent_id": peer_id,
+                "registration_id": "completion-timer-yield-agy",
+                "kind": "timer",
+                "label": "check build",
+                "state": "scheduled",
+                "created_at_ms": five_min_ago,
+                "verified_at_ms": five_min_ago,
+                "next_due_ms": five_min_ago + 1_000,
+                "interval_ms": null,
+                "command": [],
+                "match_text": null,
+                "matched_at_ms": null,
+                "pid": null,
+                "exit_code": null,
+                "fire_count": 0,
+                "missed_fires": 0,
+                "last_fired_at_ms": null,
+                "last_sequence": null,
+                "last_delivery": null,
+                "last_delivered_at_ms": null,
+                "last_acknowledged_at_ms": null,
+                "alerted_sequence": null
+            }))
+            .unwrap();
+            store
+                .agent_lifecycle(Operation::CreateWake {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    wake,
+                })
+                .expect("create wake");
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    registrations: vec!["completion-timer-yield-agy".into()],
+                    cursor: 0,
+                    deadline: Some(now + 600_000),
+                    reason: "waiting on build".into(),
+                    now: five_min_ago,
+                })
+                .expect("yield open turn");
+            store
+                .agent_lifecycle(Operation::FireWakes { now })
+                .expect("fire due wake");
+            (active.id().to_string(), task.task_id)
+        };
+
+        let runtime = rooms.router.runtime_state.clone();
+
+        // 1. 5 minutes of silent thinking with NO Stop marker: stays undisturbed (no silence limit).
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "5 min silent thinking without a positive Stop marker must stay undisturbed"
+        );
+
+        // 2. Hook killed between PreInvocation and PostInvocation (model-in-flight present):
+        // stays undisturbed even if a stale yield-stop-ready exists.
+        std::fs::write(hook_dir.path().join("model-in-flight"), "1").unwrap();
+        std::fs::write(hook_dir.path().join("yield-stop-ready"), "1").unwrap();
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "model-in-flight left by a killed hook must keep the yielded turn undisturbed"
+        );
+        std::fs::remove_file(hook_dir.path().join("model-in-flight")).unwrap();
+        std::fs::remove_file(hook_dir.path().join("yield-stop-ready")).unwrap();
+
+        // 3a. `continuation-paused` (fullyIdle=false) AND bare `stop-allowed` (Stop missing
+        // terminationReason) must never settle an open yielded turn.
+        std::fs::write(hook_dir.path().join("continuation-paused"), "1").unwrap();
+        std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "continuation-paused or bare stop-allowed without yield-stop-ready must never settle"
+        );
+        std::fs::remove_file(hook_dir.path().join("continuation-paused")).unwrap();
+
+        // 3b. Background build or sub-agent in active_background_tools: stays undisturbed even
+        // when yield-stop-ready is on disk.
+        std::fs::write(hook_dir.path().join("yield-stop-ready"), "1").unwrap();
+        {
+            let mut activity = runtime.owned.prompt_activity.write();
+            let entry = activity.entry(initial_run_id.clone()).or_default();
+            entry.active_background_tools.insert(
+                "bg-build-1".into(),
+                chariox_kernel_base::app::prompt_activity::BackgroundToolActivity {
+                    name: "run_command".into(),
+                    started_at_ms: five_min_ago,
+                    ephemeral: false,
+                },
+            );
+        }
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "background build must keep the yielded turn undisturbed"
+        );
+        {
+            let mut activity = runtime.owned.prompt_activity.write();
+            let entry = activity.entry(initial_run_id.clone()).or_default();
+            entry.active_background_tools.clear();
+            entry.active_background_tools.insert(
+                "subagent-1".into(),
+                chariox_kernel_base::app::prompt_activity::BackgroundToolActivity {
+                    name: "invoke_subagent".into(),
+                    started_at_ms: five_min_ago,
+                    ephemeral: false,
+                },
+            );
+        }
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "running sub-agent must keep the yielded turn undisturbed"
+        );
+        {
+            let mut activity = runtime.owned.prompt_activity.write();
+            if let Some(entry) = activity.get_mut(&initial_run_id) {
+                entry.active_background_tools.clear();
+            }
+        }
+
+        // 3c. An in-flight (`submitting`) or `uncertain` urgent steer must block retirement so we
+        // never tear down the active Antigravity run out from under a staged/unconfirmed steer.
+        let submitting_seq = {
+            let store = runtime.owned.durable_state_store.clone();
+            let mut urgent = crate::durable_state::agent_lifecycle::occurrence(
+                &peer_room,
+                &peer_id,
+                rooms.sender.id(),
+                "row2987-submitting-urgent",
+                "message",
+                serde_json::json!({
+                    "message": "steer in flight",
+                    "sender_agent_id": rooms.sender.id(),
+                    "sender_room_id": rooms.home,
+                }),
+            );
+            urgent.urgent = true;
+            let crate::durable_state::agent_lifecycle::Outcome::Event(sent) =
+                store.agent_lifecycle(Operation::Occur(urgent)).unwrap()
+            else {
+                unreachable!()
+            };
+            store
+                .agent_lifecycle(Operation::Attempt {
+                    room: peer_room.clone(),
+                    agent: peer_id.clone(),
+                    sequence: sent.sequence,
+                    prompt: "steer-submitting-1".into(),
+                    target: Some(active_prompt_id.clone()),
+                    run: Some(initial_run_id.clone()),
+                    now,
+                    work: None,
+                    through: 0,
+                })
+                .unwrap();
+            sent.sequence
+        };
+        let tasks_now = runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&peer_room), Some(&peer_id))
+            .unwrap();
+        assert!(
+            !runtime
+                .agent_has_deliverable_inbox_work(&peer_room, &peer_id, &tasks_now)
+                .unwrap(),
+            "submitting urgent steer must not count as deliverable inbox work"
+        );
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "submitting urgent steer must block yielded-turn retirement"
+        );
+        // Move to `uncertain` via Receipt(state="uncertain") -> must STILL block retirement.
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Receipt {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                sequence: submitting_seq,
+                state: "uncertain".into(),
+                now,
+            })
+            .unwrap();
+        assert!(
+            !runtime
+                .agent_has_deliverable_inbox_work(&peer_room, &peer_id, &tasks_now)
+                .unwrap(),
+            "uncertain urgent steer must not count as deliverable inbox work"
+        );
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "uncertain urgent steer must block yielded-turn retirement"
+        );
+        // Clear the synthetic urgent row (`uncertain` -> `shown` -> `handled`) so subsequent steps
+        // test clean wake settlement.
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Receipt {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                sequence: submitting_seq,
+                state: "accepted".into(),
+                now,
+            })
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Ack {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                sequence: submitting_seq,
+                handled: true,
+                reader: None,
+                now,
+            })
+            .unwrap();
+
+        // 4. Single waiting timer per (room, agent) when the lane is contended: never a chain.
+        {
+            let _held_lane = runtime
+                .provider_runtime_lanes
+                .acquire(&initial_run_id)
+                .await;
+            let (first, second) = tokio::join!(
+                runtime.settle_open_yielded_turn_if_ready(&peer_room, &peer_id),
+                runtime.settle_open_yielded_turn_if_ready(&peer_room, &peer_id),
+            );
+            assert_eq!(first.unwrap(), YieldedTurnSettle::Deferred);
+            assert_eq!(second.unwrap(), YieldedTurnSettle::Deferred);
+            let timer_count = runtime
+                .owned
+                .yielded_turn_settle_timers
+                .lock()
+                .unwrap()
+                .len();
+            assert_eq!(
+                timer_count, 1,
+                "at most one waiting timer may exist per (room, agent)"
+            );
+        }
+
+        // 5. Positive Stop sign with zero tools, zero background tools, zero model-in-flight:
+        // deliver_agent_inbox settles the yielded turn cleanly and starts the next turn for the
+        // agent's own wake.
+        runtime
+            .deliver_agent_inbox(&peer_room, &peer_id)
+            .await
+            .expect("deliver own wake past positive-Stop yielded Antigravity turn");
+
+        let (current_prompt, task_after) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let current = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .map(|p| p.id().to_string());
+            let task = app
+                .durable_state_store()
+                .agent_tasks(Some(&peer_room), Some(&peer_id))
+                .unwrap()
+                .into_iter()
+                .find(|t| t.task_id == task_id)
+                .expect("yielded task preserved");
+            (current, task)
+        };
+        assert_ne!(
+            current_prompt.as_deref(),
+            Some(active_prompt_id.as_str()),
+            "positive Stop sign must settle the open yielded Antigravity turn"
+        );
+        assert!(
+            current_prompt.is_some(),
+            "own wake must start the next turn on the agent"
+        );
+        assert_ne!(
+            task_after.state,
+            ExecutionState::Cancelled,
+            "settling on positive Stop must never cancel the yielded task: {task_after:?}"
+        );
+    });
+}
+
+#[test]
+fn row2987_yielded_claude_turn_with_open_tool_steers_urgent_message_directly() {
+    run_peer_test("row2987-claude-yielded-open-tool", || async {
+        use crate::durable_state::agent_lifecycle::Operation;
+        use crate::runtime::state::agent_inbox_delivery::YieldedTurnSettle;
+
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let peer_id = rooms.peer.id().to_string();
+        let peer_room = rooms.peer_room.clone();
+        let hook_dir = crate::test_support::TestTempDir::new("row2987-claude-noop");
+        std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
+        std::fs::write(hook_dir.path().join("yield-stop-ready"), "1").unwrap();
+
+        let now = crate::session::unix_epoch_ms();
+        let old_ms = now.saturating_sub(300_000);
+        let (active_prompt_id, initial_run_id) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let active = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .expect("peer has an open running turn");
+            let run = app
+                .providers()
+                .get_run_for_agent(&peer_room, &peer_id)
+                .expect("peer run");
+            let claude_run = run
+                .clone()
+                .with_provider_for_test("claude")
+                .with_process_env_for_test(
+                    crate::provider::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+                    hook_dir.path().to_string_lossy().into_owned(),
+                )
+                .with_last_output_at_ms_for_test(old_ms);
+            app.providers_mut().insert_run_for_test(claude_run.clone());
+            app.update_provider_run_projection(claude_run);
+
+            let store = app.durable_state_store();
+            let crate::durable_state::agent_lifecycle::Outcome::Task(task) = store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: peer_room.clone(),
+                    agent: peer_id.clone(),
+                    prompt: active.id().into(),
+                    run: Some(run.id().into()),
+                    now: old_ms,
+                })
+                .expect("begin claude task")
+            else {
+                unreachable!()
+            };
+            let wake: crate::durable_state::agent_lifecycle::AgentWake =
+                serde_json::from_value(serde_json::json!({
+                    "id": "timer-claude-open",
+                    "task_id": task.task_id,
+                    "room_id": peer_room,
+                    "agent_id": peer_id,
+                    "registration_id": "completion-timer-claude-open",
+                    "kind": "timer",
+                    "label": "check claude work",
+                    "state": "scheduled",
+                    "created_at_ms": old_ms,
+                    "verified_at_ms": old_ms,
+                    "next_due_ms": now + 600_000,
+                    "interval_ms": null,
+                    "command": [],
+                    "match_text": null,
+                    "matched_at_ms": null,
+                    "pid": null,
+                    "exit_code": null,
+                    "fire_count": 0,
+                    "missed_fires": 0,
+                    "last_fired_at_ms": null,
+                    "last_sequence": null,
+                    "last_delivery": null,
+                    "last_delivered_at_ms": null,
+                    "last_acknowledged_at_ms": null,
+                    "alerted_sequence": null
+                }))
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::CreateWake {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    wake,
+                })
+                .expect("create claude wake");
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.task_id,
+                    prompt: active.id().into(),
+                    registrations: vec!["completion-timer-claude-open".into()],
+                    cursor: 0,
+                    deadline: Some(now + 600_000),
+                    reason: "waiting on tool".into(),
+                    now: old_ms,
+                })
+                .expect("yield claude turn");
+            (active.id().to_string(), run.id().to_string())
+        };
+
+        let runtime = rooms.router.runtime_state.clone();
+        // Open tool in Claude's active turn.
+        {
+            let mut activity = runtime.owned.prompt_activity.write();
+            let entry = activity.entry(initial_run_id.clone()).or_default();
+            entry.active_tools.insert(
+                "tool-1".into(),
+                crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("tool-1".into()),
+                    bytes: b"running".to_vec(),
+                },
+            );
+        }
+
+        // Settlement must NEVER touch Claude (behaves identically to main).
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "yielded Claude turn must never be settled by Antigravity yield-stop logic"
+        );
+
+        // Sending an urgent message steers straight into the running turn at once (not retired).
+        let _ = send_to(
+            &rooms,
+            &peer_id,
+            serde_json::json!({
+                "message": "urgent-for-claude",
+                "urgent": true,
+            }),
+        )
+        .await;
+        let current_prompt = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            app.prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .map(|p| p.id().to_string())
+        };
+        assert_eq!(
+            current_prompt.as_deref(),
+            Some(active_prompt_id.as_str()),
+            "Claude's yielded turn with an open tool must stay running and receive the urgent steer directly"
+        );
+    });
+}

@@ -849,6 +849,9 @@ pub struct KernelRuntimeOwnedState {
     pub idle_compaction_attempts: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     pub next_provider_process_gc_at_ms: Arc<AtomicU64>,
     pub next_agent_lifecycle_sweep_ms: Arc<AtomicU64>,
+    /// Deduplicates the single-shot yielded-turn settle timer per `(room_id, agent_id)` so at most
+    /// one waiting timer ever exists per agent (never a repeating chain).
+    pub yielded_turn_settle_timers: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
     pub task_settlement_revisions: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     pub agent_wakes: Arc<agent_wake_scheduler::AgentWakeMonitor>,
     pub vault_capture_claims: vault_command::CaptureClaims,
@@ -1994,6 +1997,7 @@ impl KernelRuntimeState {
                 idle_compaction_attempts: Default::default(),
                 next_provider_process_gc_at_ms: Arc::new(AtomicU64::new(0)),
                 next_agent_lifecycle_sweep_ms: Arc::new(AtomicU64::new(0)),
+                yielded_turn_settle_timers: Default::default(),
                 task_settlement_revisions: Arc::default(),
                 agent_wakes: Arc::new(agent_wake_scheduler::AgentWakeMonitor::new()),
                 vault_capture_claims: Default::default(),

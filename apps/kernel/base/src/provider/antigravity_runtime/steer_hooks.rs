@@ -1,12 +1,13 @@
 //! Per-run Antigravity hook directory for mid-turn steering (`PreInvocation`,
 //! `PostInvocation`, and `Stop` hooks loaded via `agy acp --add-dir`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -20,8 +21,12 @@ pub const ANTIGRAVITY_STEER_HOOK_PREFIX: &str = "chariox-antigravity-steer-";
 const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
+const TAKEN_DIR_NAME: &str = "taken";
+const CONTINUATION_DIR_NAME: &str = "continuation";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
+const MODEL_IN_FLIGHT_FILE_NAME: &str = "model-in-flight";
+const YIELD_STOP_READY_FILE_NAME: &str = "yield-stop-ready";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
 /// a fence that sits longer than the idle-settle grace while a steer arrives directly
 /// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
@@ -55,6 +60,7 @@ impl Drop for AntigravitySteerHookRoot {
 pub struct UnclaimedAntigravitySteer {
     pub user_message: String,
     pub system_message: Option<String>,
+    pub prompt_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -62,6 +68,9 @@ pub struct AntigravitySteerChannel {
     root: PathBuf,
     owned: bool,
     next_sequence: u64,
+    /// Fast-path gate: `false` when no steer has been staged or adopted, so output polling does
+    /// zero `readdir`/`read` syscalls on `taken/` in the common case.
+    has_staged_steers: AtomicBool,
 }
 
 impl AntigravitySteerChannel {
@@ -73,10 +82,13 @@ impl AntigravitySteerChannel {
             .filter(|value| !value.is_empty())?;
         let root = PathBuf::from(dir);
         let owned = is_managed_steer_hook_dir(&root);
+        let has_existing = !read_taken_steer_prompt_ids(&root).is_empty()
+            || !scan_receipt_dir(&root.join(PENDING_DIR_NAME)).is_empty();
         Some(Self {
             root,
             owned,
             next_sequence: 0,
+            has_staged_steers: AtomicBool::new(has_existing),
         })
     }
 
@@ -96,6 +108,7 @@ impl AntigravitySteerChannel {
             root,
             owned,
             next_sequence,
+            has_staged_steers: AtomicBool::new(true),
         }
     }
 
@@ -103,14 +116,23 @@ impl AntigravitySteerChannel {
         self.clear_pending();
         self.clear_stop_allowed();
         self.clear_continuation_paused();
+        self.clear_model_in_flight();
+        let has_unreconciled = !read_taken_steer_prompt_ids(&self.root).is_empty();
+        self.has_staged_steers
+            .store(has_unreconciled, Ordering::Release);
     }
 
     pub fn clear_stop_allowed(&self) {
         let _ = fs::remove_file(self.stop_allowed_path());
+        let _ = fs::remove_file(self.yield_stop_ready_path());
     }
 
     pub fn clear_continuation_paused(&self) {
         let _ = fs::remove_file(self.continuation_paused_path());
+    }
+
+    pub fn clear_model_in_flight(&self) {
+        let _ = fs::remove_file(self.model_in_flight_path());
     }
 
     pub fn stop_allowed_age(&self) -> Option<Duration> {
@@ -125,9 +147,56 @@ impl AntigravitySteerChannel {
         Some(modified.elapsed().unwrap_or(Duration::ZERO))
     }
 
+    /// Clears only staged `pending/` and `claimed/` scratch files. Never deletes `taken/` or
+    /// `continuation/` receipts — those are removed only after `MarkShown` commits via
+    /// `remove_taken_steer_receipts`, so stop/cancel/crash/idle-stop/restart never lose a claim.
     pub fn clear_pending(&self) {
         clear_directory_files(&self.pending_dir());
         clear_directory_files(&self.claimed_dir());
+    }
+
+    /// Persists continuation steer prompt IDs on disk beside `taken/` once real progress or clean
+    /// completion lands, so a cold restart before `MarkShown` commits does not resend them.
+    pub fn record_continuation_steers(&self, prompt_ids: &[String]) {
+        if prompt_ids.is_empty() {
+            return;
+        }
+        let dir = self.continuation_dir();
+        if !dir.is_dir()
+            && create_private_dir(&dir, "prepare antigravity continuation dir").is_err()
+        {
+            return;
+        }
+        for (idx, prompt_id) in prompt_ids.iter().enumerate() {
+            let trimmed = prompt_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let payload = json!({ "promptId": trimmed });
+            let Ok(serialized) = serde_json::to_vec(&payload) else {
+                continue;
+            };
+            let file_name = format!("{idx:04}-{:08x}.json", rand::random::<u32>());
+            let tmp = dir.join(format!(".tmp-{file_name}"));
+            let dst = dir.join(&file_name);
+            if write_private_file(&tmp, &serialized, "antigravity_continuation_write").is_ok()
+                && fs::rename(&tmp, &dst).is_err()
+            {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        self.has_staged_steers.store(true, Ordering::Release);
+    }
+
+    /// Returns prompt IDs of steers positively recorded in `taken/` or `continuation/` on disk.
+    /// Does zero filesystem work on turns where no steer was staged or adopted. Receipts stay on
+    /// disk — and are reported on every subsequent drain — until `MarkShown` commits durably and
+    /// `remove_taken_steer_receipts` unlinks them, so a failed save never silences a receipt.
+    pub fn drain_claimed_steer_prompt_ids(&self) -> Vec<String> {
+        if !self.has_staged_steers.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        read_taken_steer_prompt_ids(&self.root)
     }
 
     pub fn take_unclaimed_steers(&self) -> Vec<UnclaimedAntigravitySteer> {
@@ -167,9 +236,16 @@ impl AntigravitySteerChannel {
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .map(str::to_string);
+                    let prompt_id = parsed
+                        .get("promptId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string);
                     unclaimed.push(UnclaimedAntigravitySteer {
                         user_message,
                         system_message,
+                        prompt_id,
                     });
                 }
             }
@@ -209,9 +285,11 @@ impl AntigravitySteerChannel {
 
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
+        let file_name = format!("{seq:020}.json");
         let payload = json!({
             "userMessage": user_message,
             "systemMessage": system_message,
+            "promptId": envelope.steer_prompt_id,
         });
         let serialized = serde_json::to_vec(&payload).map_err(|error| {
             DaemonError::LocalTransport {
@@ -222,7 +300,7 @@ impl AntigravitySteerChannel {
         })?;
 
         let temp_path = pending_dir.join(format!(".tmp-{seq:020}-{:08x}", rand::random::<u32>()));
-        let final_path = pending_dir.join(format!("{seq:020}.json"));
+        let final_path = pending_dir.join(&file_name);
         write_private_file(&temp_path, &serialized, "antigravity_steer_write")
             .map_err(|error| error.steer_not_submitted(true))?;
         if let Err(error) = fs::rename(&temp_path, &final_path) {
@@ -256,6 +334,7 @@ impl AntigravitySteerChannel {
             }
         }
 
+        self.has_staged_steers.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -267,6 +346,10 @@ impl AntigravitySteerChannel {
         self.root.join(CLAIMED_DIR_NAME)
     }
 
+    fn continuation_dir(&self) -> PathBuf {
+        self.root.join(CONTINUATION_DIR_NAME)
+    }
+
     fn stop_allowed_path(&self) -> PathBuf {
         self.root.join(STOP_ALLOWED_FILE_NAME)
     }
@@ -274,11 +357,100 @@ impl AntigravitySteerChannel {
     fn continuation_paused_path(&self) -> PathBuf {
         self.root.join(CONTINUATION_PAUSED_FILE_NAME)
     }
+
+    fn model_in_flight_path(&self) -> PathBuf {
+        self.root.join(MODEL_IN_FLIGHT_FILE_NAME)
+    }
+
+    fn yield_stop_ready_path(&self) -> PathBuf {
+        self.root.join(YIELD_STOP_READY_FILE_NAME)
+    }
+}
+
+/// Positive-sign check for settling an open yielded Antigravity turn: returns `true` ONLY when
+/// a final idle `Stop` with an explicit `terminationReason` (`fullyIdle != false`,
+/// `continuationActive != true`) has positively written a readable `yield-stop-ready` marker AND
+/// no `model-in-flight` marker exists (fail-closed if unreadable or missing; `continuation-paused`
+/// and legacy `stop-allowed` without `terminationReason` never qualify).
+pub fn antigravity_positive_yield_stop_ready(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    match root.join(MODEL_IN_FLIGHT_FILE_NAME).try_exists() {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return false,
+    }
+    fs::read(root.join(YIELD_STOP_READY_FILE_NAME)).is_ok()
+}
+
+/// Reads all steer `promptId`s positively recorded in `taken/*.json` (by Antigravity's hook) or
+/// `continuation/*.json` (by `session/prompt` continuation dispatch). Used on both hot reload
+/// (`adopt`) and cold restart recovery before settling interrupted turns.
+pub fn read_taken_steer_prompt_ids(root: &Path) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for dir in [root.join(TAKEN_DIR_NAME), root.join(CONTINUATION_DIR_NAME)] {
+        for (_, prompt_id) in scan_receipt_dir(&dir) {
+            if seen.insert(prompt_id.clone()) {
+                ids.push(prompt_id);
+            }
+        }
+    }
+    ids
+}
+
+/// Removes `taken/*.json` and `continuation/*.json` receipt files for prompt IDs whose `MarkShown`
+/// transition has already committed durably.
+pub fn remove_taken_steer_receipts(root: &Path, prompt_ids: &[String]) {
+    if prompt_ids.is_empty() {
+        return;
+    }
+    let targets: BTreeSet<&str> = prompt_ids.iter().map(String::as_str).collect();
+    for dir in [root.join(TAKEN_DIR_NAME), root.join(CONTINUATION_DIR_NAME)] {
+        for (name, prompt_id) in scan_receipt_dir(&dir) {
+            if targets.contains(prompt_id.as_str()) {
+                let _ = fs::remove_file(dir.join(name));
+            }
+        }
+    }
+}
+
+fn scan_receipt_dir(dir: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+        .collect();
+    names.sort();
+    let mut taken = Vec::new();
+    for name in names {
+        let Ok(raw) = fs::read(dir.join(&name)) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(prompt_id) = parsed
+            .get("promptId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            taken.push((name, prompt_id.to_string()));
+        }
+    }
+    taken
 }
 
 impl Drop for AntigravitySteerChannel {
     fn drop(&mut self) {
-        if self.owned {
+        // Keep the hook dir on disk if unreconciled `taken/` or `continuation/` receipts remain
+        // when the kernel stops gracefully before `MarkShown` commits; post-restart reconciliation
+        // removes the receipts and cleans up the managed dir once `MarkShown` commits.
+        if self.owned && read_taken_steer_prompt_ids(&self.root).is_empty() {
             cleanup_antigravity_steer_hook_dir(&self.root);
         }
     }
@@ -316,6 +488,14 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
     create_private_dir(
         &root.path().join(CLAIMED_DIR_NAME),
         "prepare antigravity steer claimed dir",
+    )?;
+    create_private_dir(
+        &root.path().join(TAKEN_DIR_NAME),
+        "prepare antigravity steer taken dir",
+    )?;
+    create_private_dir(
+        &root.path().join(CONTINUATION_DIR_NAME),
+        "prepare antigravity steer continuation dir",
     )?;
 
     write_private_file(
@@ -365,6 +545,15 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
 
 pub fn cleanup_antigravity_steer_hook_dir(root: &Path) {
     if !is_managed_steer_hook_dir(root) {
+        return;
+    }
+    // Never delete the hook dir while unreconciled `taken/` or `continuation/` receipts remain
+    // (for example on normal run end or graceful stop after the last output poll). Clear only
+    // staged `pending/` and `claimed/` scratch files so post-stop/restart reconciliation can
+    // commit `MarkShown` first.
+    if !read_taken_steer_prompt_ids(root).is_empty() {
+        clear_directory_files(&root.join(PENDING_DIR_NAME));
+        clear_directory_files(&root.join(CLAIMED_DIR_NAME));
         return;
     }
     let _ = fs::remove_dir_all(root);

@@ -79,6 +79,9 @@ pub struct ProviderPromptSignalBatch {
     /// The provider's API call failed and it is retrying (Claude `system/api_retry`), with the detail for logs.
     /// Not output: nothing reached the model. An agent on a call hands the call over at once (row 1273).
     pub provider_api_retry: Option<String>,
+    /// Hook-staged steer prompt IDs whose pending steer files were actually claimed and delivered
+    /// to the model (e.g. by Antigravity's PreInvocation/PostInvocation/Stop hook or continuation).
+    pub claimed_steer_prompt_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

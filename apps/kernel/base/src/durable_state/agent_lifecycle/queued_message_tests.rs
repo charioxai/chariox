@@ -504,3 +504,290 @@ fn row2987_delayed_urgent_message_notifies_sender_when_delivered_or_read() {
     assert_eq!(race_notices.len(), 1, "{race_notices:?}");
     assert_eq!(race_notices[0].payload["delivery"], "read_in_inbox");
 }
+
+#[test]
+fn delayed_message_delivered_notice_reports_utc_read_timestamp() {
+    let f = Fixture::new();
+    f.begin("p");
+    let delayed = message(&f, "urgent-ts", true, false);
+    f.apply(Operation::Defer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        now: 1_798_814_400_000, // 2027-01-01T14:40:00Z
+    });
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+    });
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        prompt: "p-next-ts".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 1_798_814_405_000,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        state: "accepted".into(),
+        now: 1_798_814_410_000, // 2027-01-01T14:40:10Z
+    });
+    let notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED && event.payload["message_sequence"] == delayed.sequence
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].payload["delivered_at"].as_str(),
+        Some("14:40:10Z"),
+        "delivery notice must include concrete UTC delivered_at: {:?}",
+        notices[0].payload
+    );
+    assert_eq!(
+        notices[0].payload["delivered_at_ms"].as_u64(),
+        Some(1_798_814_410_000),
+        "delivery notice must include delivered_at_ms: {:?}",
+        notices[0].payload
+    );
+    assert!(
+        notices[0].payload["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("14:40:10Z")),
+        "delivery notice summary must tell the sender when it was read/delivered: {:?}",
+        notices[0].payload
+    );
+}
+
+#[test]
+fn notify_message_waiting_is_idempotent_and_preserves_final_delivered_notice() {
+    let f = Fixture::new();
+    f.begin("p");
+    let delayed = message(&f, "urgent-waiting-followup", true, false);
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+    });
+    f.apply(Operation::NotifyMessageWaiting {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        reason: "peer's turn is open since 14:40:00Z".into(),
+        now: 1_798_814_405_000,
+    });
+    // Repeat waiting notice stays idempotent.
+    f.apply(Operation::NotifyMessageWaiting {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        reason: "peer's turn is open since 14:40:00Z".into(),
+        now: 1_798_814_406_000,
+    });
+    let waiting: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_WAITING
+                && event.payload["message_sequence"] == delayed.sequence
+                && event.payload["delivery"] == "waiting"
+        })
+        .collect();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].quiet_notice());
+    assert_eq!(waiting[0].payload["waiting_at"].as_str(), Some("14:40:05Z"));
+    assert!(waiting[0].payload["summary"].as_str().is_some_and(|s| s
+        .contains("still waiting at 14:40:05Z")
+        && s.contains("open since 14:40:00Z")));
+    // Passive waiting notice must NEVER wake an idle sender on its own.
+    assert!(
+        f.store
+            .agent_work_delivery_front(ROOM, "parent", None)
+            .unwrap()
+            .is_none(),
+        "passive message_waiting row must not become a waking delivery front"
+    );
+
+    // Later delivery expires the pending waiting notice and sends the final read/delivered notice.
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        prompt: "p-later".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 1_798_814_420_000,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        state: "accepted".into(),
+        now: 1_798_814_425_000,
+    });
+    let parent_inbox = f.store.agent_inbox(ROOM, "parent", 0).unwrap();
+    assert!(
+        parent_inbox
+            .iter()
+            .all(|event| event.kind != MESSAGE_WAITING || event.state == "expired"),
+        "delivery must expire the pending message_waiting notice: {parent_inbox:?}"
+    );
+    let delivered: Vec<_> = parent_inbox
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED
+                && event.payload["message_sequence"] == delayed.sequence
+                && event.payload["delivery"] == "started_next_turn"
+        })
+        .collect();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        delivered[0].payload["delivered_at"].as_str(),
+        Some("14:40:25Z")
+    );
+}
+
+#[test]
+fn notify_undelivered_messages_reports_once_for_stopped_deleted_archived_and_room_deleted() {
+    let f = Fixture::new();
+    for (idx, (reason, expected_code, expected_word)) in [
+        (UndeliveredMessageReason::AgentStopped, "stopped", "stopped"),
+        (UndeliveredMessageReason::AgentDeleted, "deleted", "deleted"),
+        (
+            UndeliveredMessageReason::AgentArchived,
+            "archived",
+            "archived",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let agent = format!("agent-end-{idx}");
+        let mut msg = occurrence(
+            ROOM,
+            &agent,
+            "parent",
+            &format!("end-msg-{idx}"),
+            "message",
+            serde_json::json!({"message": "please act", "sender_agent_id": "parent", "sender_room_id": ROOM}),
+        );
+        msg.urgent = true;
+        let Outcome::Event(delayed) = f.apply(Operation::Occur(msg)) else {
+            unreachable!()
+        };
+        f.apply(Operation::MarkDeliveryNotice {
+            room: ROOM.into(),
+            agent: agent.clone(),
+            sequence: delayed.sequence,
+        });
+        f.apply(Operation::NotifyMessageWaiting {
+            room: ROOM.into(),
+            agent: agent.clone(),
+            sequence: delayed.sequence,
+            reason: "busy".into(),
+            now: 1_798_814_405_000,
+        });
+        let Outcome::Events(notified) = f.apply(Operation::NotifyUndeliveredMessages {
+            room: ROOM.into(),
+            agent: Some(agent.clone()),
+            recipient_name: Some(format!("worker-{idx}")),
+            reason,
+            now: 1_798_814_410_000,
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(notified.len(), 1);
+        // Repeat call is idempotent: sender hears once.
+        let Outcome::Events(repeat) = f.apply(Operation::NotifyUndeliveredMessages {
+            room: ROOM.into(),
+            agent: Some(agent.clone()),
+            recipient_name: Some(format!("worker-{idx}")),
+            reason,
+            now: 1_798_814_415_000,
+        }) else {
+            unreachable!()
+        };
+        assert!(repeat.is_empty());
+
+        let inbox = f.store.agent_inbox(ROOM, "parent", 0).unwrap();
+        assert!(
+            inbox.iter().all(|e| {
+                !(e.kind == MESSAGE_WAITING && e.payload["message_sequence"] == delayed.sequence)
+                    || e.state == "expired"
+            }),
+            "undelivered notice must expire pending waiting row: {inbox:?}"
+        );
+        let undelivered: Vec<_> = inbox
+            .iter()
+            .filter(|e| {
+                e.kind == MESSAGE_DELIVERED
+                    && e.payload["message_sequence"] == delayed.sequence
+                    && e.payload["delivery"] == "undelivered"
+            })
+            .collect();
+        assert_eq!(undelivered.len(), 1, "{inbox:?}");
+        assert_eq!(
+            undelivered[0].payload["undelivered_reason"].as_str(),
+            Some(expected_code)
+        );
+        assert!(undelivered[0].payload["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains(expected_word) && s.contains(&format!("worker-{idx}"))));
+    }
+
+    // RoomDeleted notifies a cross-room sender once and skips a same-room sender.
+    let mut cross_event = occurrence(
+        "other-room",
+        "target-in-deleted-room",
+        "parent",
+        "cross-room-del",
+        "message",
+        serde_json::json!({"message": "urgent cross-room", "sender_agent_id": "parent", "sender_room_id": ROOM}),
+    );
+    cross_event.urgent = true;
+    let Outcome::Event(cross_room_msg) = f.apply(Operation::Occur(cross_event)) else {
+        unreachable!()
+    };
+    f.apply(Operation::MarkDeliveryNotice {
+        room: "other-room".into(),
+        agent: "target-in-deleted-room".into(),
+        sequence: cross_room_msg.sequence,
+    });
+    let Outcome::Events(notified) = f.apply(Operation::NotifyUndeliveredMessages {
+        room: "other-room".into(),
+        agent: None,
+        recipient_name: None,
+        reason: UndeliveredMessageReason::RoomDeleted,
+        now: 1_798_814_420_000,
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(notified.len(), 1);
+    let cross_notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == MESSAGE_DELIVERED
+                && e.payload["message_sequence"] == cross_room_msg.sequence
+                && e.payload["undelivered_reason"] == "room_deleted"
+        })
+        .collect();
+    assert_eq!(cross_notices.len(), 1, "{cross_notices:?}");
+}

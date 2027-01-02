@@ -794,6 +794,17 @@ impl KernelRuntimeState {
                 }
             }
         }
+        // Persist positive Antigravity steer claims BEFORE saving resume state so a resume-state
+        // write error (`?`) never skips `MarkShown`.
+        if !poll_result.claimed_steer_prompt_ids.is_empty() {
+            if let Some(agent_id) = projected_provider_run.agent_instance_id() {
+                self.mark_claimed_steer_prompt_ids_shown(
+                    session_id,
+                    agent_id,
+                    &poll_result.claimed_steer_prompt_ids,
+                );
+            }
+        }
         if let Some(resume_state) = poll_result.resolved_resume_state.as_ref() {
             if let Some((agent_id, provider_session_id)) = projected_provider_run
                 .agent_instance_id()

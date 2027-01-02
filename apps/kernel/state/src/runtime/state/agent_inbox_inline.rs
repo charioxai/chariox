@@ -34,7 +34,10 @@ fn body(event: &InboxEvent) -> String {
             return message.to_owned();
         }
     }
-    if event.kind == ledger::MESSAGE_DELIVERED {
+    if matches!(
+        event.kind.as_str(),
+        ledger::MESSAGE_DELIVERED | ledger::MESSAGE_WAITING
+    ) {
         if let Some(summary) = event.payload["summary"].as_str() {
             return summary.to_owned();
         }
@@ -179,6 +182,73 @@ impl KernelRuntimeState {
 
     /// `after` is the sequence the agent's inbox read starts behind.
     pub fn inline_wake(
+        &self,
+        room: &str,
+        agent: &str,
+        lead: &InboxEvent,
+        batch: &[InboxEvent],
+        after: u64,
+    ) -> Result<InlineWake, DaemonError> {
+        let mut wake = self.render_wake(room, agent, lead, batch, after)?;
+        if self.owned.sudo_work_task(room, agent).is_none() {
+            self.include_quiet_notices(room, agent, &mut wake.text, &mut wake.shown)?;
+        }
+        Ok(wake)
+    }
+
+    /// Quotes unread quiet notices (such as `message_waiting`) onto the agent's next real turn,
+    /// matching row 3368's rule: they never start a turn alone, ride along on the next real turn,
+    /// and are marked shown once admission succeeds.
+    pub(super) fn include_quiet_notices(
+        &self,
+        room: &str,
+        agent: &str,
+        text: &mut String,
+        shown: &mut Vec<u64>,
+    ) -> Result<(), DaemonError> {
+        let mut by_sender = std::collections::BTreeMap::<String, (String, Vec<u64>)>::new();
+        for row in self
+            .owned
+            .durable_state_store
+            .agent_unread_quiet_notices(room, agent)?
+        {
+            if shown.contains(&row.sequence) {
+                continue;
+            }
+            let (latest, sequences) = by_sender.entry(row.source_id.clone()).or_default();
+            *latest = row.payload["wake_summary"]
+                .as_str()
+                .or_else(|| row.payload["summary"].as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}: message waiting", row.source_id));
+            sequences.push(row.sequence);
+        }
+        if by_sender.is_empty() {
+            return Ok(());
+        }
+        text.push_str(
+            "\n\nEarlier notices in your inbox (quoted). Read each original with chariox.events.inbox.",
+        );
+        let mut remaining = BEGINNINGS_LIMIT;
+        for (latest, sequences) in by_sender.into_values() {
+            let n = sequences.len();
+            let noun = if n == 1 { "notice" } else { "notices" };
+            let line = format!(
+                "\n> {latest} ({n} {noun}, latest event {})",
+                sequences[n - 1]
+            );
+            if line.len() > remaining {
+                text.push_str("\nMore notices remain in the inbox.");
+                break;
+            }
+            remaining -= line.len();
+            text.push_str(&line);
+            shown.extend(sequences);
+        }
+        Ok(())
+    }
+
+    fn render_wake(
         &self,
         room: &str,
         agent: &str,

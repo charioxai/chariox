@@ -736,6 +736,22 @@ impl RuntimeProviderRun {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_provider_for_test(mut self, provider: impl Into<String>) -> Self {
+        self.provider = provider.into();
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_process_env_for_test(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.pty_env.insert(key.into(), value.into());
+        self
+    }
+
     /// MP-08: Ephemeral utility clone only; never persist or mutate the ordinary run.
     pub fn set_metadata_only_discovery(&mut self, directory: PathBuf) {
         self.metadata_only_discovery = true;

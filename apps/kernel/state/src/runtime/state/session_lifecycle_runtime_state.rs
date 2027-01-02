@@ -1469,6 +1469,7 @@ impl KernelRuntimeState {
         // Row 2594 / Row 3025: after scrubbing any pending outbox words, notify cross-kernel
         // followers immediately that this Room's agents are gone (`source_lost`).
         self.notify_lost_peer_follows();
+        self.schedule_agent_lifecycle_sweep();
         if self.detach_session_slices(&session).await.is_err() {
             tracing::warn!(
                 "MP-08/MP-10/MP-11: Room deleted; slice detachment cleanup remains incomplete"

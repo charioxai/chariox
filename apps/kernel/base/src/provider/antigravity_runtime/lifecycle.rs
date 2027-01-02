@@ -204,6 +204,7 @@ fn initialize_antigravity_runtime_inner(
         stdout_closed: false,
         exit_reported: false,
         steer_channel,
+        pending_continuation_steer_prompt_ids: Vec::new(),
         native_approval_origin: None,
         tool_calls: std::collections::BTreeMap::new(),
         last_background_tool_id: None,
@@ -358,6 +359,7 @@ pub fn abort_antigravity_turn(
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
         channel.clear_continuation_paused();
+        channel.clear_model_in_flight();
     }
     let cancel_result = match state.session_id.clone() {
         Some(session_id) => {
@@ -477,6 +479,11 @@ pub fn drain_antigravity_events(
                 state.stdout_closed = true;
                 let was_cancelling = state.cancel_requested_at.take().is_some();
                 if state.active_prompt_request_id.is_some() {
+                    if let Some(channel) = state.steer_channel.as_ref() {
+                        batch
+                            .claimed_steer_prompt_ids
+                            .extend(channel.drain_claimed_steer_prompt_ids());
+                    }
                     clear_active_antigravity_turn(state);
                     state.result_number = state.result_number.saturating_add(1);
                     preserve_antigravity_resume_state(state, &mut batch);
@@ -586,6 +593,11 @@ pub fn drain_antigravity_events(
                 batch.prompt_completed = true;
             }
         } else if state.active_prompt_request_id.is_some() {
+            if let Some(channel) = state.steer_channel.as_ref() {
+                batch
+                    .claimed_steer_prompt_ids
+                    .extend(channel.drain_claimed_steer_prompt_ids());
+            }
             reconcile_antigravity_turn_lifecycle(run, state, &mut batch);
         }
     }
@@ -1150,6 +1162,11 @@ fn settle_idle_stopped_antigravity_turn(
     batch: &mut ProviderPromptSignalBatch,
     idle_age: Duration,
 ) {
+    if let Some(channel) = state.steer_channel.as_ref() {
+        batch
+            .claimed_steer_prompt_ids
+            .extend(channel.drain_claimed_steer_prompt_ids());
+    }
     let unclaimed = state
         .steer_channel
         .as_ref()
@@ -1171,6 +1188,14 @@ fn settle_idle_stopped_antigravity_turn(
         return;
     }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
+        if !state.pending_continuation_steer_prompt_ids.is_empty() {
+            if let Some(channel) = state.steer_channel.as_ref() {
+                channel.record_continuation_steers(&state.pending_continuation_steer_prompt_ids);
+            }
+            batch
+                .claimed_steer_prompt_ids
+                .append(&mut state.pending_continuation_steer_prompt_ids);
+        }
         let message_id = state
             .session_id
             .as_ref()
@@ -1268,6 +1293,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.pending_continuation_steer_prompt_ids.clear();
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
@@ -1299,6 +1325,7 @@ fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRun
         channel.clear_pending();
         channel.clear_stop_allowed();
         channel.clear_continuation_paused();
+        channel.clear_model_in_flight();
     }
     release_antigravity_resources_for_restart(run, state);
     let domain_run = state.domain_run.take();
@@ -1418,6 +1445,7 @@ fn restart_antigravity_child(
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.pending_continuation_steer_prompt_ids.clear();
     state.exit_reported = false;
     perform_initialize_handshake(run, state)
 }

@@ -20,7 +20,8 @@ pub use lifecycle::{
 };
 pub use state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
 pub use steer_hooks::{
-    attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
+    antigravity_positive_yield_stop_ready, attach_antigravity_steer_hooks,
+    cleanup_antigravity_steer_hook_dir, read_taken_steer_prompt_ids, remove_taken_steer_receipts,
     strip_antigravity_steer_hook_args, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
@@ -4048,6 +4049,7 @@ for line in sys.stdin:
             Default::default(),
         );
         urgent.steering = true;
+        urgent.steer_prompt_id = Some("steer-prompt-while-waiting".to_string());
         submit_antigravity_prompt(&run, &mut binding.state, &urgent)
             .expect("steer while continuation-paused must enqueue for the agent's next step");
         assert!(
@@ -4070,6 +4072,11 @@ for line in sys.stdin:
         assert!(
             !still_alive.prompt_completed && still_alive.terminal_failure.is_none(),
             "long-running background command with continuation-paused must never be killed by a silence timer"
+        );
+        assert!(
+            still_alive.claimed_steer_prompt_ids.is_empty(),
+            "row 3369: unread steer still sitting in pending/ must never report claimed before a hook reads it: {:?}",
+            still_alive.claimed_steer_prompt_ids
         );
         assert_eq!(binding.state.child_pid(), initial_pid);
 
@@ -4108,6 +4115,162 @@ for line in sys.stdin:
             !hook_root.join("continuation-paused").exists(),
             "PreInvocation must clear continuation-paused"
         );
+        let after_claim =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain after claim");
+        assert_eq!(
+            after_claim.claimed_steer_prompt_ids,
+            vec!["steer-prompt-while-waiting".to_string()],
+            "row 3369: once PreInvocation claims the steer file, drain must report its prompt_id as claimed"
+        );
+
+        // Hot-reload adoption and positive `taken/` receipts:
+        // 1) A file disappearing from `pending/` WITHOUT a `taken/` receipt (e.g. hook crash)
+        //    must NEVER be reported as claimed.
+        // 2) Once the real hook writes `taken/*.json` before emitting, an adopted channel (and a
+        //    cold-restart scan via `read_taken_steer_prompt_ids`) reports the prompt_id.
+        let mut crashed_steer = PromptEnvelope::new(
+            "URGENT_STEER_HOOK_CRASH",
+            "",
+            Vec::new(),
+            Default::default(),
+        );
+        crashed_steer.steering = true;
+        crashed_steer.steer_prompt_id = Some("steer-prompt-hook-crash".to_string());
+        submit_antigravity_prompt(&run, &mut binding.state, &crashed_steer)
+            .expect("enqueue steer before simulated hook crash");
+        for entry in fs::read_dir(hook_root.join("pending")).expect("read pending") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                fs::remove_file(path).expect("simulate hook crash before taken receipt");
+            }
+        }
+        assert!(
+            binding
+                .state
+                .steer_channel
+                .as_ref()
+                .expect("steer channel")
+                .drain_claimed_steer_prompt_ids()
+                .is_empty(),
+            "steer missing from pending/ without a positive taken/ receipt must never report claimed"
+        );
+        // Draining while pending/ and taken/ are momentarily empty (simulating the hook's
+        // pending -> claimed -> unlink -> taken window) must NOT disable future taken/ scans in
+        // the same turn.
+        fs::write(
+            hook_root.join("taken").join("00000000000000000099.json"),
+            serde_json::json!({"promptId": "steer-after-empty-window"}).to_string(),
+        )
+        .expect("write late taken receipt");
+        assert_eq!(
+            binding
+                .state
+                .steer_channel
+                .as_ref()
+                .expect("steer channel")
+                .drain_claimed_steer_prompt_ids(),
+            vec!["steer-after-empty-window".to_string()],
+            "drain after empty pending/taken window must still observe subsequent taken/ receipts"
+        );
+        super::remove_taken_steer_receipts(&hook_root, &["steer-after-empty-window".to_string()]);
+
+        let mut reload_steer = PromptEnvelope::new(
+            "URGENT_STEER_ACROSS_ADOPT",
+            "",
+            Vec::new(),
+            Default::default(),
+        );
+        reload_steer.steering = true;
+        reload_steer.steer_prompt_id = Some("steer-prompt-across-adopt".to_string());
+        submit_antigravity_prompt(&run, &mut binding.state, &reload_steer)
+            .expect("enqueue steer before adopt");
+        #[cfg(unix)]
+        {
+            let adopted = super::steer_hooks::AntigravitySteerChannel::adopt(
+                hook_root.clone(),
+                binding
+                    .state
+                    .steer_channel
+                    .as_ref()
+                    .expect("steer channel")
+                    .next_sequence(),
+            );
+            // Prior steer from earlier in this turn is still in taken/; drain it first.
+            let initial_taken = adopted.drain_claimed_steer_prompt_ids();
+            assert_eq!(
+                initial_taken,
+                vec!["steer-prompt-while-waiting".to_string()],
+                "adopted channel must still observe earlier taken/ receipts on disk"
+            );
+            // Run the real PreInvocation hook so it writes `taken/*.json` for reload_steer.
+            let mut post_adopt_hook = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(hook_root.join(".agents"))
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn post-adopt PreInvocation hook");
+            post_adopt_hook
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(br#"{"hookEventName":"PreInvocation","invocationNum":2}"#)
+                .unwrap();
+            let post_adopt_out = post_adopt_hook
+                .wait_with_output()
+                .expect("post-adopt hook output");
+            assert!(
+                post_adopt_out.status.success(),
+                "post-adopt hook failed: {:?}",
+                post_adopt_out.stderr
+            );
+            assert_eq!(
+                adopted.drain_claimed_steer_prompt_ids(),
+                vec!["steer-prompt-across-adopt".to_string()],
+                "adopted steer channel must report prompt_id once hook writes taken/ receipt"
+            );
+            assert!(
+                adopted.drain_claimed_steer_prompt_ids().is_empty(),
+                "same process must not re-report an already-drained taken/ receipt"
+            );
+            // Cold restart / second adopt before MarkShown still finds both taken receipts on disk.
+            let cold_taken = super::read_taken_steer_prompt_ids(&hook_root);
+            assert_eq!(
+                cold_taken,
+                vec![
+                    "steer-prompt-while-waiting".to_string(),
+                    "steer-prompt-across-adopt".to_string(),
+                ],
+                "cold restart scan must read all positive taken/ receipts from disk"
+            );
+            // clear_pending() must preserve taken/ receipts until remove_taken_steer_receipts
+            // runs after MarkShown commits.
+            adopted.clear_pending();
+            assert_eq!(
+                super::read_taken_steer_prompt_ids(&hook_root),
+                vec![
+                    "steer-prompt-while-waiting".to_string(),
+                    "steer-prompt-across-adopt".to_string(),
+                ],
+                "clear_pending must never delete taken/ receipts before MarkShown"
+            );
+            super::remove_taken_steer_receipts(
+                &hook_root,
+                &["steer-prompt-while-waiting".to_string()],
+            );
+            assert_eq!(
+                super::read_taken_steer_prompt_ids(&hook_root),
+                vec!["steer-prompt-across-adopt".to_string()],
+                "remove_taken_steer_receipts must remove only committed prompt IDs"
+            );
+            super::remove_taken_steer_receipts(
+                &hook_root,
+                &["steer-prompt-across-adopt".to_string()],
+            );
+            assert!(super::read_taken_steer_prompt_ids(&hook_root).is_empty());
+        }
 
         // Once the background command finishes, the turn completes cleanly on the same child.
         fs::write(&gate_file, "go").expect("release gate");
@@ -4134,6 +4297,368 @@ for line in sys.stdin:
         assert_eq!(binding.state.child_pid(), initial_pid);
         assert!(!hook_root.join("continuation-paused").exists());
         drop(binding);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3369_continuation_steer_only_claims_after_output_not_on_stdin_write_or_error() {
+        let temp = crate::test_support::TestTempDir::new("agy-continuation-claim");
+        let gate_file = temp.path().join("cont-gate");
+        let script = temp.path().join("fake-agy-cont.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time, os
+
+gate = {gate:?}
+prompt_num = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}}), flush=True)
+    elif method in ("session/new", "session/resume"):
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "cont-session", "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}}) , flush=True)
+    elif method == "session/set_config_option":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}}), flush=True)
+    elif method == "session/prompt":
+        prompt_num += 1
+        if prompt_num == 1:
+            while not os.path.exists(gate):
+                time.sleep(0.01)
+            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        elif prompt_num == 2:
+            # Fail the first continuation before emitting any output.
+            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "continuation failed"}}}}), flush=True)
+        elif prompt_num == 3:
+            while not os.path.exists(gate + ".2"):
+                time.sleep(0.01)
+            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        elif prompt_num == 4:
+            # Emit real assistant output before finishing the second continuation.
+            print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "cont-session", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "GOT_IT"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+"#,
+                gate = gate_file.to_string_lossy(),
+            ),
+        )
+        .expect("write fake agy script");
+        let mut perms = fs::metadata(&script).expect("stat").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "antigravity-cont-claim-test".to_string(),
+            pty_target: None,
+            pty_program: Some(script.to_string_lossy().into_owned()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(temp.path().to_path_buf()),
+            structured_endpoint: None,
+        };
+        let mut hook_root_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("steer hook root");
+        let hook_root = hook_root_guard.path().to_path_buf();
+        hook_root_guard.persist_for_launch();
+
+        let request = LaunchProviderRequest::new(
+            "session-cont-claim",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        );
+        let run = RuntimeProviderRun::new("run-cont-claim", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        // Case 1: continuation fails with JSON-RPC error -> steer must NEVER report claimed.
+        let p1 = PromptEnvelope::new("TURN_1", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &p1).expect("submit turn 1");
+        let mut s1 = PromptEnvelope::new("UNCLAIMED_ERR", "", Vec::new(), Default::default());
+        s1.steering = true;
+        s1.steer_prompt_id = Some("steer-cont-error".to_string());
+        submit_antigravity_prompt(&run, &mut binding.state, &s1).expect("stage steer 1");
+        fs::write(&gate_file, "1").expect("release turn 1");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut claimed_case1 = Vec::new();
+        let mut completed_case1 = false;
+        while Instant::now() < deadline && !completed_case1 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                super::read_taken_steer_prompt_ids(&hook_root).is_empty(),
+                "continuation steer must NOT write continuation/*.json on stdin write before real progress"
+            );
+            claimed_case1.extend(batch.claimed_steer_prompt_ids);
+            if batch.prompt_completed {
+                completed_case1 = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            completed_case1,
+            "case 1 should finish on continuation error"
+        );
+        assert!(
+            claimed_case1.is_empty(),
+            "errored continuation must NOT claim its steer prompt_id: {claimed_case1:?}"
+        );
+        assert!(
+            super::read_taken_steer_prompt_ids(&hook_root).is_empty(),
+            "errored continuation must leave zero continuation/*.json receipts on disk"
+        );
+
+        // Case 2: continuation emits real assistant output -> steer reports claimed once output lands.
+        let p2 = PromptEnvelope::new("TURN_2", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &p2).expect("submit turn 2");
+        let mut s2 = PromptEnvelope::new("UNCLAIMED_OK", "", Vec::new(), Default::default());
+        s2.steering = true;
+        s2.steer_prompt_id = Some("steer-cont-ok".to_string());
+        submit_antigravity_prompt(&run, &mut binding.state, &s2).expect("stage steer 2");
+        fs::write(format!("{}.2", gate_file.display()), "1").expect("release turn 2");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut claimed_case2 = Vec::new();
+        let mut completed_case2 = false;
+        while Instant::now() < deadline && !completed_case2 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            claimed_case2.extend(batch.claimed_steer_prompt_ids);
+            if batch.prompt_completed {
+                completed_case2 = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completed_case2, "case 2 should finish cleanly");
+        assert!(
+            !claimed_case2.is_empty()
+                && claimed_case2.iter().all(|id| id == "steer-cont-ok"),
+            "continuation that emitted real output must keep reporting its steer prompt_id until MarkShown removes the receipt: {claimed_case2:?}"
+        );
+        assert_eq!(
+            super::read_taken_steer_prompt_ids(&hook_root),
+            vec!["steer-cont-ok".to_string()],
+            "real continuation progress must persist continuation/*.json so a restart before MarkShown does not resend it"
+        );
+        super::remove_taken_steer_receipts(&hook_root, &["steer-cont-ok".to_string()]);
+        drop(binding);
+    }
+
+    /// Row 2987: positive yield-stop sign (`steer_hook.mjs` + `antigravity_positive_yield_stop_ready`)
+    /// is strictly fail-closed:
+    /// - `PreInvocation` writes `model-in-flight` -> never ready;
+    /// - hook killed between `PreInvocation` and `PostInvocation` leaves `model-in-flight` -> never ready;
+    /// - `PostInvocation` clears `model-in-flight` without writing a Stop marker -> never ready;
+    /// - `Stop` missing `terminationReason` still claims pending steers like `main` and never writes a
+    ///   positive stop marker -> never ready;
+    /// - `Stop(NO_TOOL_CALL)` with `fullyIdle: true` (`stop-allowed`) or `fullyIdle: false`
+    ///   (`continuation-paused`) clears `model-in-flight` and makes `antigravity_positive_yield_stop_ready`
+    ///   return `true`;
+    /// - unreadable marker (e.g. replaced with a directory) fails closed (`false`).
+    #[test]
+    fn row2987_positive_yield_stop_hook_and_fail_closed_cases() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "antigravity-yield-stop-hook-test".to_string(),
+            pty_target: None,
+            pty_program: Some("agy".to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+        let hook_root_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("steer hook root");
+        let hook_root = hook_root_guard.path().to_path_buf();
+        let hook_script = hook_root.join(".agents").join("chariox-steer-hook.mjs");
+
+        let invoke_hook = |payload: serde_json::Value| -> serde_json::Value {
+            let mut child = Command::new("node")
+                .arg(&hook_script)
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn steer_hook.mjs");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(payload.to_string().as_bytes())
+                .expect("write hook payload");
+            let output = child.wait_with_output().expect("wait hook");
+            assert!(
+                output.status.success(),
+                "steer_hook.mjs failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).expect("parse hook stdout")
+        };
+
+        // Initially no Stop marker -> false.
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // PreInvocation writes model-in-flight (and clears any prior stop markers).
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0
+            })),
+            serde_json::json!({})
+        );
+        assert!(hook_root.join("model-in-flight").is_file());
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Hook killed between PreInvocation and PostInvocation: model-in-flight remains on disk
+        // and blocks positive readiness even if a stale yield-stop-ready exists.
+        fs::write(hook_root.join("yield-stop-ready"), "1").expect("write stale yield-stop-ready");
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "model-in-flight must block readiness even if yield-stop-ready exists"
+        );
+        let _ = fs::remove_file(hook_root.join("yield-stop-ready"));
+
+        // Stop without terminationReason: exact main behaviour — claims NOTHING (pending steer
+        // stays pending), answers allow, STILL writes stop-allowed (so main's idle-settle still
+        // works), and does NOT clear model-in-flight or write yield-stop-ready.
+        let pending_path = hook_root.join("pending").join("00000000000000000001.json");
+        fs::write(
+            &pending_path,
+            serde_json::json!({"userMessage": "steer without term reason", "promptId": "p-no-tr"})
+                .to_string(),
+        )
+        .expect("stage pending steer");
+        let stop_no_reason = invoke_hook(serde_json::json!({
+            "hookEventName": "Stop"
+        }));
+        assert_eq!(
+            stop_no_reason,
+            serde_json::json!({ "decision": "allow" }),
+            "Stop missing terminationReason must match main: claim nothing and answer allow"
+        );
+        assert!(
+            pending_path.is_file(),
+            "Stop missing terminationReason must leave pending steers unclaimed like main"
+        );
+        assert!(
+            hook_root.join("stop-allowed").is_file(),
+            "Stop missing terminationReason must still write stop-allowed so main's idle-settle runs"
+        );
+        assert!(
+            !hook_root.join("yield-stop-ready").exists(),
+            "Stop missing terminationReason must NOT write yield-stop-ready"
+        );
+        assert!(
+            hook_root.join("model-in-flight").is_file(),
+            "Stop missing terminationReason must not clear model-in-flight"
+        );
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "Stop missing terminationReason must not publish a positive yield-stop sign"
+        );
+        let _ = fs::remove_file(&pending_path);
+
+        // PostInvocation clears model-in-flight, but without Stop it is still not ready.
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "PostInvocation",
+                "invocationNum": 0
+            })),
+            serde_json::json!({})
+        );
+        assert!(!hook_root.join("model-in-flight").exists());
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Stop(NO_TOOL_CALL, fullyIdle: false) -> writes continuation-paused (NOT idle) -> false.
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })),
+            serde_json::json!({ "decision": "allow" })
+        );
+        assert!(hook_root.join("continuation-paused").is_file());
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "continuation-paused means Antigravity is not idle and must never trigger settlement"
+        );
+
+        // Stop(NO_TOOL_CALL, fullyIdle: true) -> writes both stop-allowed and yield-stop-ready -> ready.
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })),
+            serde_json::json!({ "decision": "allow" })
+        );
+        assert!(hook_root.join("stop-allowed").is_file());
+        assert!(hook_root.join("yield-stop-ready").is_file());
+        assert!(super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Unreadable marker (directory in place of file so fs::read fails even as root) -> false.
+        let _ = fs::remove_file(hook_root.join("stop-allowed"));
+        let _ = fs::remove_file(hook_root.join("continuation-paused"));
+        let _ = fs::remove_file(hook_root.join("yield-stop-ready"));
+        fs::create_dir(hook_root.join("yield-stop-ready")).expect("create unreadable marker dir");
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "unreadable yield-stop-ready marker must fail closed"
+        );
+        let _ = fs::remove_dir(hook_root.join("yield-stop-ready"));
+
+        // Receipt retry + graceful-stop preservation: drain_claimed_steer_prompt_ids keeps
+        // reporting an uncommitted taken/ receipt on every poll (if MarkShown failed or was
+        // skipped), and cleanup_antigravity_steer_hook_dir (called on normal run end and graceful
+        // stop) preserves the folder and receipt until remove_taken_steer_receipts commits.
+        fs::write(
+            hook_root.join("taken").join("00000000000000000007.json"),
+            serde_json::json!({"promptId": "p-retry-after-fail"}).to_string(),
+        )
+        .expect("write taken receipt");
+        let channel = super::steer_hooks::AntigravitySteerChannel::from_env(&launch.pty_env)
+            .expect("channel from env");
+        assert_eq!(
+            channel.drain_claimed_steer_prompt_ids(),
+            vec!["p-retry-after-fail".to_string()]
+        );
+        assert_eq!(
+            channel.drain_claimed_steer_prompt_ids(),
+            vec!["p-retry-after-fail".to_string()],
+            "uncommitted receipt must be reported again on the next poll until MarkShown removes it"
+        );
+        super::cleanup_antigravity_steer_hook_dir(&hook_root);
+        assert!(
+            hook_root.is_dir(),
+            "cleanup_antigravity_steer_hook_dir on graceful stop must preserve dir with unreconciled receipts"
+        );
+        assert_eq!(
+            super::read_taken_steer_prompt_ids(&hook_root),
+            vec!["p-retry-after-fail".to_string()]
+        );
+        super::remove_taken_steer_receipts(&hook_root, &["p-retry-after-fail".to_string()]);
+        assert!(channel.drain_claimed_steer_prompt_ids().is_empty());
+        drop(channel);
+        assert!(
+            !hook_root.exists(),
+            "once all receipts are reconciled, dropping the channel cleans up the hook dir"
+        );
+        drop(hook_root_guard);
     }
 
     /// Row 2987: an urgent steer enqueued while Antigravity is paused on a background command

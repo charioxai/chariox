@@ -13,8 +13,11 @@ const hookRoot =
   dirname(dirname(fileURLToPath(import.meta.url)));
 const pendingDir = join(hookRoot, "pending");
 const claimedDir = join(hookRoot, "claimed");
+const takenDir = join(hookRoot, "taken");
 const stopAllowedPath = join(hookRoot, "stop-allowed");
 const continuationPausedPath = join(hookRoot, "continuation-paused");
+const modelInFlightPath = join(hookRoot, "model-in-flight");
+const yieldStopReadyPath = join(hookRoot, "yield-stop-ready");
 
 function readInput() {
   try {
@@ -50,7 +53,7 @@ function claimPendingSteers() {
     try {
       const parsed = JSON.parse(readFileSync(claimed, "utf8"));
       if (parsed && typeof parsed === "object") {
-        steers.push(parsed);
+        steers.push({ name, steer: parsed });
       }
     } catch {
       // Ignore malformed steer payload after claiming so the loop never stalls.
@@ -65,9 +68,34 @@ function claimPendingSteers() {
   return steers;
 }
 
-function buildInjectSteps(steers) {
+function recordTakenSteers(entries) {
+  for (const entry of entries) {
+    const promptId =
+      typeof entry.steer.promptId === "string" ? entry.steer.promptId.trim() : "";
+    if (!promptId) {
+      continue;
+    }
+    const temp = join(
+      takenDir,
+      `.tmp-${entry.name}.${process.pid}.${Math.random().toString(16).slice(2)}`,
+    );
+    const dest = join(takenDir, entry.name);
+    try {
+      writeFileSync(temp, JSON.stringify({ promptId }));
+      renameSync(temp, dest);
+    } catch {
+      try {
+        unlinkSync(temp);
+      } catch {
+        // Ignore cleanup failure during shutdown.
+      }
+    }
+  }
+}
+
+function buildInjectSteps(entries) {
   const steps = [];
-  for (const steer of steers) {
+  for (const { steer } of entries) {
     if (
       typeof steer.systemMessage === "string" &&
       steer.systemMessage.trim().length > 0
@@ -87,9 +115,9 @@ function buildInjectSteps(steers) {
   return steps;
 }
 
-function formatStopReason(steers) {
+function formatStopReason(entries) {
   const parts = [];
-  for (const steer of steers) {
+  for (const { steer } of entries) {
     const segments = [];
     if (
       typeof steer.systemMessage === "string" &&
@@ -129,25 +157,65 @@ function clearContinuationPaused() {
   }
 }
 
+function markModelInFlight() {
+  try {
+    writeFileSync(modelInFlightPath, "1");
+  } catch {
+    // Hook directory was removed during shutdown.
+  }
+}
+
+function clearModelInFlight() {
+  try {
+    unlinkSync(modelInFlightPath);
+  } catch {
+    // Marker file was not present or was already cleared.
+  }
+}
+
+function clearYieldStopReady() {
+  try {
+    unlinkSync(yieldStopReadyPath);
+  } catch {
+    // Marker file was not present or was already cleared.
+  }
+}
+
 const input = readInput();
 const eventName =
   typeof input.hookEventName === "string" ? input.hookEventName : "";
 
 if (eventName === "PreInvocation") {
+  markModelInFlight();
   clearStopAllowed();
   clearContinuationPaused();
-  const steps = buildInjectSteps(claimPendingSteers());
+  clearYieldStopReady();
+  const claimed = claimPendingSteers();
+  const steps = buildInjectSteps(claimed);
+  if (steps.length > 0) {
+    recordTakenSteers(claimed);
+  }
   emit(steps.length > 0 ? { injectSteps: steps } : {});
 } else if (eventName === "PostInvocation") {
+  clearModelInFlight();
   clearStopAllowed();
   clearContinuationPaused();
-  const steps = buildInjectSteps(claimPendingSteers());
+  clearYieldStopReady();
+  const claimed = claimPendingSteers();
+  const steps = buildInjectSteps(claimed);
+  if (steps.length > 0) {
+    recordTakenSteers(claimed);
+  }
   emit(
     steps.length > 0
       ? { injectSteps: steps, terminationBehavior: "force_continue" }
       : {},
   );
 } else if (eventName === "Stop") {
+  const hasTerminationReason = typeof input.terminationReason === "string";
+  if (hasTerminationReason) {
+    clearModelInFlight();
+  }
   const canContinue = input.terminationReason === "NO_TOOL_CALL";
   // Antigravity fires Stop with fullyIdle=false (or continuationActive=true)
   // when pausing mid-turn for background tasks/timers/subagents within the same
@@ -155,10 +223,13 @@ if (eventName === "PreInvocation") {
   const isFinalStop =
     input.fullyIdle !== false && input.continuationActive !== true;
   if (canContinue) {
-    const reason = formatStopReason(claimPendingSteers());
+    const claimed = claimPendingSteers();
+    const reason = formatStopReason(claimed);
     if (reason.length > 0) {
+      recordTakenSteers(claimed);
       clearStopAllowed();
       clearContinuationPaused();
+      clearYieldStopReady();
       emit({ decision: "continue", reason });
       process.exit(0);
     }
@@ -166,6 +237,7 @@ if (eventName === "PreInvocation") {
 
   if (!isFinalStop) {
     clearStopAllowed();
+    clearYieldStopReady();
     // Publish continuation-paused before a final pending re-check so the kernel
     // knows model generation ended and only an internal background task/timer
     // keeps session/prompt open.
@@ -175,8 +247,10 @@ if (eventName === "PreInvocation") {
       // Hook directory was removed during shutdown.
     }
     if (canContinue) {
-      const lateReason = formatStopReason(claimPendingSteers());
+      const lateClaimed = claimPendingSteers();
+      const lateReason = formatStopReason(lateClaimed);
       if (lateReason.length > 0) {
+        recordTakenSteers(lateClaimed);
         clearContinuationPaused();
         emit({ decision: "continue", reason: lateReason });
         process.exit(0);
@@ -196,11 +270,25 @@ if (eventName === "PreInvocation") {
   }
 
   if (canContinue) {
-    const lateReason = formatStopReason(claimPendingSteers());
+    const lateClaimed = claimPendingSteers();
+    const lateReason = formatStopReason(lateClaimed);
     if (lateReason.length > 0) {
+      recordTakenSteers(lateClaimed);
       clearStopAllowed();
+      clearYieldStopReady();
       emit({ decision: "continue", reason: lateReason });
       process.exit(0);
+    }
+  }
+
+  // Dedicated positive sign for yielded-turn settlement: written ONLY when
+  // terminationReason was explicitly present on a final idle Stop, leaving
+  // main's stop-allowed idle-settle behaviour intact when terminationReason is absent.
+  if (hasTerminationReason) {
+    try {
+      writeFileSync(yieldStopReadyPath, "1");
+    } catch {
+      // Hook directory was removed during shutdown.
     }
   }
 

@@ -538,7 +538,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     event.state = "accepted".into();
                     save_event(tx, &event)?;
                     super::wakes::record_delivery(tx, &event)?;
-                    notify_delayed_message_delivered(tx, &event, true)?;
+                    notify_delayed_message_delivered(
+                        tx,
+                        &event,
+                        true,
+                        crate::session::unix_epoch_ms(),
+                    )?;
                 }
             }
             Ok(Outcome::Saved)
@@ -561,8 +566,22 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 if let Some(event) = find_event(tx, &room, &agent, sequence)?
                     .filter(|event| event.state == "accepted")
                 {
+                    let now = crate::session::unix_epoch_ms();
                     super::wait_takeovers::end_got(tx, &event, None)?;
-                    notify_delayed_message_delivered(tx, &event, false)?;
+                    notify_delayed_message_delivered(tx, &event, false, now)?;
+                    if settles_on_receipt(tx, &event)? {
+                        let _ = apply_row(
+                            tx,
+                            Operation::Ack {
+                                room: room.clone(),
+                                agent: agent.clone(),
+                                sequence,
+                                handled: event.is_source_outcome(),
+                                now,
+                                reader: None,
+                            },
+                        )?;
+                    }
                 }
             }
             Ok(Outcome::Saved)
@@ -649,10 +668,48 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     || e.target_prompt_id.is_none()
                     || super::unread_steers::shown(tx, e.sequence)?
                 {
-                    notify_delayed_message_delivered(tx, &e, via_inbox_read)?;
+                    notify_delayed_message_delivered(
+                        tx,
+                        &e,
+                        via_inbox_read,
+                        crate::session::unix_epoch_ms(),
+                    )?;
                 }
             }
             Ok(Outcome::Event(e))
+        }
+        Operation::NotifyMessageWaiting {
+            room,
+            agent,
+            sequence,
+            reason,
+            now,
+        } => {
+            let Some(e) = find_event(tx, &room, &agent, sequence)? else {
+                return Ok(Outcome::Saved);
+            };
+            if notify_delayed_message_waiting(tx, &e, &reason, now)? {
+                Ok(Outcome::Event(e))
+            } else {
+                Ok(Outcome::Saved)
+            }
+        }
+        Operation::NotifyUndeliveredMessages {
+            room,
+            agent,
+            recipient_name,
+            reason,
+            now,
+        } => {
+            let notified = notify_undelivered_messages(
+                tx,
+                &room,
+                agent.as_deref(),
+                recipient_name.as_deref(),
+                reason,
+                now,
+            )?;
+            Ok(Outcome::Events(notified))
         }
         Operation::BindSubmission {
             room,
@@ -832,7 +889,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if e.state == "accepted"
                 && (e.target_prompt_id.is_none() || super::unread_steers::shown(tx, e.sequence)?)
             {
-                notify_delayed_message_delivered(tx, &e, false)?;
+                notify_delayed_message_delivered(tx, &e, false, now)?;
             }
             if e.state == "accepted" && settles_on_receipt(tx, &e)? {
                 if let Outcome::Event(acked) = apply_row(
@@ -1218,6 +1275,7 @@ fn prompt_events(
 pub fn batch_member(event: &InboxEvent, steer: bool, work: Option<&str>) -> bool {
     event.state == "pending"
         && !matches!(event.kind.as_str(), "work_cancelled" | "access_ended")
+        && !event.quiet_notice()
         && !(steer && (!event.urgent || event.attempted_at_ms.is_some()))
         && work.is_none_or(|work| super::work_correlated(event, work))
 }
@@ -1516,12 +1574,37 @@ fn admit(
     save(tx, &t)
 }
 
+fn format_utc_hms(ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
+        .map(|t| t.format("%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
+fn expire_message_waiting_notice(
+    tx: &Transaction<'_>,
+    sender_room: &str,
+    sender_id: &str,
+    recipient_id: &str,
+    sequence: u64,
+) -> Result<(), DaemonError> {
+    let waiting_occurrence = format!("message-waiting-{sequence}");
+    tx.execute(
+        "UPDATE agent_inbox SET payload = json_set(payload, '$.state', 'expired') \
+         WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4 \
+         AND json_valid(payload) AND json_extract(payload, '$.state')='pending'",
+        params![sender_room, sender_id, recipient_id, waiting_occurrence],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 /// Emits one idempotent `message_delivered` inbox row on the local sender when an urgent message
 /// that had to wait for its recipient finally arrives (accepted for a turn or read from inbox).
 fn notify_delayed_message_delivered(
     tx: &Transaction<'_>,
     e: &InboxEvent,
     via_inbox_read: bool,
+    at_ms: u64,
 ) -> Result<bool, DaemonError> {
     if e.kind != "message"
         || !e.urgent
@@ -1533,6 +1616,7 @@ fn notify_delayed_message_delivered(
         return Ok(false);
     }
     let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
+    expire_message_waiting_notice(tx, sender_room, &e.source_id, &e.agent_id, e.sequence)?;
     let occurrence_id = format!("message-delivered-{}", e.sequence);
     let told: bool = tx
         .query_row(
@@ -1551,18 +1635,19 @@ fn notify_delayed_message_delivered(
     } else {
         "started_next_turn"
     };
+    let delivered_at = format_utc_hms(at_ms);
     let summary = match delivery {
         "read_in_inbox" => format!(
-            "Your delayed urgent message (sequence {}) arrived: the recipient read it from its inbox.",
-            e.sequence
+            "Your delayed urgent message (sequence {}) arrived: read at {} from the recipient's inbox.",
+            e.sequence, delivered_at
         ),
         "steered" => format!(
-            "Your delayed urgent message (sequence {}) arrived in the recipient's running turn.",
-            e.sequence
+            "Your delayed urgent message (sequence {}) arrived: read at {} in the recipient's running turn.",
+            e.sequence, delivered_at
         ),
         _ => format!(
-            "Your delayed urgent message (sequence {}) arrived and started the recipient's next turn.",
-            e.sequence
+            "Your delayed urgent message (sequence {}) arrived at {} and started the recipient's next turn.",
+            e.sequence, delivered_at
         ),
     };
     event(
@@ -1578,6 +1663,8 @@ fn notify_delayed_message_delivered(
                 "room_id": e.room_id,
                 "message_sequence": e.sequence,
                 "delivery": delivery,
+                "delivered_at_ms": at_ms,
+                "delivered_at": delivered_at,
                 "prompt_id": e.prompt_id,
                 "target_prompt_id": e.target_prompt_id,
                 "summary": summary,
@@ -1585,4 +1672,195 @@ fn notify_delayed_message_delivered(
         ),
     )?;
     Ok(true)
+}
+
+/// Emits one idempotent passive `message_waiting` row on the local sender when an in-flight
+/// urgent message settles without delivering. It never wakes the sender on its own; it stays in
+/// the inbox and rides along on the sender's next real turn, and expires once the matter ends.
+fn notify_delayed_message_waiting(
+    tx: &Transaction<'_>,
+    e: &InboxEvent,
+    reason: &str,
+    at_ms: u64,
+) -> Result<bool, DaemonError> {
+    if e.kind != "message"
+        || !e.urgent
+        || e.payload[super::NOTIFY_SENDER_ON_DELIVERY] != true
+        || !e.payload["sender_kernel_id"].is_null()
+        || e.source_id.trim().is_empty()
+        || e.source_id == e.agent_id
+    {
+        return Ok(false);
+    }
+    let already_delivered = matches!(e.state.as_str(), "accepted" | "acknowledged" | "handled")
+        && (e.target_prompt_id.is_none() || super::unread_steers::shown(tx, e.sequence)?);
+    if already_delivered {
+        return Ok(false);
+    }
+    let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
+    let waiting_occurrence = format!("message-waiting-{}", e.sequence);
+    let delivered_occurrence = format!("message-delivered-{}", e.sequence);
+    let undelivered_occurrence = format!("message-undelivered-{}", e.sequence);
+    let told: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id IN (?4,?5,?6))",
+            params![
+                sender_room,
+                e.source_id,
+                e.agent_id,
+                waiting_occurrence,
+                delivered_occurrence,
+                undelivered_occurrence
+            ],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if told {
+        return Ok(false);
+    }
+    let waiting_at = format_utc_hms(at_ms);
+    let summary = format!(
+        "Your urgent message (sequence {}) is still waiting at {}: {}. You will get a notice when it arrives.",
+        e.sequence, waiting_at, reason
+    );
+    event(
+        tx,
+        occurrence(
+            sender_room,
+            &e.source_id,
+            &e.agent_id,
+            &waiting_occurrence,
+            super::MESSAGE_WAITING,
+            serde_json::json!({
+                "agent_id": e.agent_id,
+                "room_id": e.room_id,
+                "message_sequence": e.sequence,
+                "delivery": "waiting",
+                "quiet": true,
+                "reason": reason,
+                "waiting_at_ms": at_ms,
+                "waiting_at": waiting_at,
+                "wake_summary": summary,
+                "summary": summary,
+            }),
+        ),
+    )?;
+    Ok(true)
+}
+
+/// Emits one idempotent terminal `message_delivered` (`delivery: "undelivered"`) row on each
+/// local sender whose delayed urgent message was not yet taken when its recipient was stopped,
+/// deleted, archived, or its Room was deleted. Expires any still-pending waiting notice.
+fn notify_undelivered_messages(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: Option<&str>,
+    recipient_name: Option<&str>,
+    reason: super::UndeliveredMessageReason,
+    at_ms: u64,
+) -> Result<Vec<InboxEvent>, DaemonError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox i \
+             WHERE i.room_id=?1 AND (?2 IS NULL OR i.agent_id=?2) AND json_valid(i.payload) \
+             AND json_extract(i.payload,'$.kind')='message' \
+             AND COALESCE(json_extract(i.payload,'$.urgent'),0)=1 \
+             AND COALESCE(json_extract(i.payload,'$.payload.notify_sender_on_delivery'),0)=1 \
+             AND json_extract(i.payload,'$.payload.sender_kernel_id') IS NULL \
+             AND (json_extract(i.payload,'$.state') IN ('pending','submitting','uncertain','failed') \
+                  OR (json_extract(i.payload,'$.state')='accepted' \
+                      AND json_extract(i.payload,'$.target_prompt_id') IS NOT NULL \
+                      AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=i.sequence))) \
+             ORDER BY i.sequence",
+        )
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map(params![room, agent], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    drop(stmt);
+
+    let mut notified = Vec::new();
+    let ended_at = format_utc_hms(at_ms);
+    for (sequence, agent_id, source, occ, payload) in rows {
+        let e = decode_inbox(sequence, room, &agent_id, &source, &occ, &payload)?;
+        if e.source_id.trim().is_empty() || e.source_id == e.agent_id {
+            continue;
+        }
+        let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
+        if reason == super::UndeliveredMessageReason::RoomDeleted && sender_room == e.room_id {
+            continue;
+        }
+        expire_message_waiting_notice(tx, sender_room, &e.source_id, &e.agent_id, e.sequence)?;
+        let delivered_occurrence = format!("message-delivered-{}", e.sequence);
+        let undelivered_occurrence = format!("message-undelivered-{}", e.sequence);
+        let told: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id IN (?4,?5))",
+                params![
+                    sender_room,
+                    e.source_id,
+                    e.agent_id,
+                    delivered_occurrence,
+                    undelivered_occurrence
+                ],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if told {
+            continue;
+        }
+        let who = recipient_name
+            .filter(|name| !name.trim().is_empty() && agent == Some(e.agent_id.as_str()))
+            .unwrap_or(e.agent_id.as_str());
+        let summary = match reason {
+            super::UndeliveredMessageReason::AgentStopped => format!(
+                "Your urgent message (sequence {}) was not delivered at {} because {} was stopped. It stays pending until {} is prompted again.",
+                e.sequence, ended_at, who, who
+            ),
+            super::UndeliveredMessageReason::AgentDeleted => format!(
+                "Your urgent message (sequence {}) was not delivered at {} because {} was deleted.",
+                e.sequence, ended_at, who
+            ),
+            super::UndeliveredMessageReason::AgentArchived => format!(
+                "Your urgent message (sequence {}) was not delivered at {} because {} was archived.",
+                e.sequence, ended_at, who
+            ),
+            super::UndeliveredMessageReason::RoomDeleted => format!(
+                "Your urgent message (sequence {}) was not delivered at {} because {}'s Room was deleted.",
+                e.sequence, ended_at, who
+            ),
+        };
+        event(
+            tx,
+            occurrence(
+                sender_room,
+                &e.source_id,
+                &e.agent_id,
+                &undelivered_occurrence,
+                super::MESSAGE_DELIVERED,
+                serde_json::json!({
+                    "agent_id": e.agent_id,
+                    "room_id": e.room_id,
+                    "message_sequence": e.sequence,
+                    "delivery": "undelivered",
+                    "undelivered_reason": reason.as_str(),
+                    "ended_at_ms": at_ms,
+                    "ended_at": ended_at,
+                    "summary": summary,
+                }),
+            ),
+        )?;
+        notified.push(e);
+    }
+    Ok(notified)
 }
