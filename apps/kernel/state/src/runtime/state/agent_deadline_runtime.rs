@@ -369,7 +369,7 @@ impl KernelRuntimeState {
                 None,
             ))
             .await?;
-            owned.persist_deadline_prompt_state(&session, agent)?;
+            owned.commit_prompt_owner_agent_state(room, agent)?;
             return Err(refusal(
                 "agent_deadline_cleanup_pending",
                 &format!(
@@ -449,7 +449,7 @@ impl KernelRuntimeState {
                 Err(error) => return Err(error),
             }
         }
-        owned.persist_deadline_prompt_state(&session, agent)?;
+        owned.commit_prompt_owner_agent_state(room, agent)?;
         owned.await_owned_wakes_settled(room, agent).await
     }
 }
@@ -499,18 +499,6 @@ impl KernelRuntimeOwnedState {
             self.runtime_projection_changes.record_change();
             self.publish_outside_run_states(Some(room));
         }
-    }
-
-    fn persist_deadline_prompt_state(
-        &self,
-        session: &crate::session::RuntimeSession,
-        agent: &str,
-    ) -> Result<(), DaemonError> {
-        let (active, queued) = self.prompt_state_owner.state_parts(session, agent);
-        let mirrored =
-            self.session_store
-                .mirror_agent_prompt_state(session.id(), agent, active, queued)?;
-        self.persist_prompt_session_state(&mirrored, agent)
     }
 
     /// Wakes (timers, watched processes, terminals, driver sources) that have
