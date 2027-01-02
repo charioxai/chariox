@@ -472,6 +472,8 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
   )
 })
 
+import { isInBottomEdgeZone, isValidUnlockSwipe, resolveSwipeContainerBounds } from "../../lock-swipe-gesture.js"
+
 const AgentTranscript = memo(function AgentTranscript({ entry, openViewLink }: {
   readonly entry: ActiveAgentCallEntry
   readonly openViewLink: Navigator["openViewLink"] | undefined
@@ -480,8 +482,6 @@ const AgentTranscript = memo(function AgentTranscript({ entry, openViewLink }: {
   const lines = useCallTranscript(client, entry.call)
   return <CallTranscript lines={lines} />
 })
-
-const LOCKED_CALL_SWIPE_UP_PX = 48
 
 const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   entry,
@@ -528,13 +528,34 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   const client = useMachinePhoneClient(openViewLink, entry.kernel.id)
   // The kernel gives a locked phone no words of a call; they are read once it is unlocked.
   const lines = useCallTranscript(locked ? null : client, locked ? null : entry.call)
-  const swipeStartYRef = useRef<number | null>(null)
+  const swipeStartRef = useRef<{ readonly x: number; readonly y: number; readonly atMs: number } | null>(null)
   const startsOnCallControl = (target: EventTarget | null) =>
     Boolean(target && typeof (target as Element).closest === "function" && (target as Element).closest("button:not([data-action='lock-swipe-unlock']), input, textarea"))
-  const finishSwipe = (endY: number) => {
-    const startY = swipeStartYRef.current
-    swipeStartYRef.current = null
-    if (locked && onUnlockRequest && startY !== null && startY - endY >= LOCKED_CALL_SWIPE_UP_PX) {
+  const beginSwipe = (target: EventTarget | null, x: number, y: number, currentTarget: HTMLElement) => {
+    if (!locked || !onUnlockRequest || startsOnCallControl(target)) {
+      swipeStartRef.current = null
+      return
+    }
+    const bounds = resolveSwipeContainerBounds(currentTarget)
+    if (!isInBottomEdgeZone(y, bounds)) {
+      swipeStartRef.current = null
+      return
+    }
+    swipeStartRef.current = { x, y, atMs: Date.now() }
+  }
+  const finishSwipe = (endX: number, endY: number, currentTarget: HTMLElement) => {
+    const start = swipeStartRef.current
+    swipeStartRef.current = null
+    if (!locked || !onUnlockRequest || !start) return
+    const bounds = resolveSwipeContainerBounds(currentTarget)
+    if (isValidUnlockSwipe({
+      startX: start.x,
+      startY: start.y,
+      endX,
+      endY,
+      durationMs: Date.now() - start.atMs,
+      bounds,
+    })) {
       onUnlockRequest()
     }
   }
@@ -549,20 +570,25 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
       data-reconnecting={reconnecting ? "true" : undefined}
       data-has-transcript={lines.length > 0 ? "true" : undefined}
       onPointerDown={event => {
-        if (!locked || !onUnlockRequest || startsOnCallControl(event.target)) return
-        swipeStartYRef.current = event.clientY
+        if (event.pointerType === "touch") return
+        beginSwipe(event.target, event.clientX, event.clientY, event.currentTarget)
       }}
       onPointerUp={event => {
-        if (!locked || !onUnlockRequest) return
-        finishSwipe(event.clientY)
+        if (event.pointerType === "touch") return
+        finishSwipe(event.clientX, event.clientY, event.currentTarget)
       }}
       onTouchStart={event => {
-        if (!locked || !onUnlockRequest || event.touches.length !== 1 || startsOnCallControl(event.target)) return
-        swipeStartYRef.current = event.touches[0]!.clientY
+        if (event.touches.length !== 1) {
+          swipeStartRef.current = null
+          return
+        }
+        const touch = event.touches[0]!
+        beginSwipe(event.target, touch.clientX, touch.clientY, event.currentTarget)
       }}
       onTouchEnd={event => {
-        if (!locked || !onUnlockRequest || event.changedTouches.length === 0) return
-        finishSwipe(event.changedTouches[0]!.clientY)
+        if (event.changedTouches.length === 0) return
+        const touch = event.changedTouches[0]!
+        finishSwipe(touch.clientX, touch.clientY, event.currentTarget)
       }}
       onKeyDown={event => {
         if (!locked || !onUnlockRequest || event.metaKey || event.ctrlKey || event.altKey) return
