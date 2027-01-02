@@ -421,16 +421,21 @@ fn a_consented_app_bound_deployment_runs_as_an_independent_copy() {
     );
     assert!(installation(&set, "installed").inbox_routes[0].active);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while harness.runtime_state().fixture_session(&session_id).is_ok()
+    while harness
+        .runtime_state()
+        .fixture_session(&session_id)
+        .is_ok_and(|session| session.status() != crate::session::SessionStatus::Ended)
         && std::time::Instant::now() < deadline
     {
         harness.pump_transport_runtime();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(harness
+    let retired = harness
         .runtime_state()
         .fixture_session(&session_id)
-        .is_err());
+        .expect("stopped deployment copy stays recorded as Ended");
+    assert_eq!(retired.status(), crate::session::SessionStatus::Ended);
+    assert!(retired.is_hidden());
     // Starting again is durable before the copy is prepared, so a start that
     // waits for App approvals does not leave the source looking stopped (the
     // reconcile would remove the copies it installed). The start itself may
@@ -555,16 +560,21 @@ fn disabling_the_source_publication_removes_its_copy() {
     );
     assert!(installation(&set, "installed").inbox_routes[0].active);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while harness.runtime_state().fixture_session(&session_id).is_ok()
+    while harness
+        .runtime_state()
+        .fixture_session(&session_id)
+        .is_ok_and(|session| session.status() != crate::session::SessionStatus::Ended)
         && std::time::Instant::now() < deadline
     {
         harness.pump_transport_runtime();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(harness
+    let retired = harness
         .runtime_state()
         .fixture_session(&session_id)
-        .is_err());
+        .expect("stopped deployment copy stays recorded as Ended");
+    assert_eq!(retired.status(), crate::session::SessionStatus::Ended);
+    assert!(retired.is_hidden());
     drop(harness);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -885,7 +895,12 @@ fn binding_another_release_re_applies_its_plan_on_the_same_copy() {
         .unwrap()
         .unwrap();
     assert_ne!(first, second);
-    assert!(harness.runtime_state().fixture_session(&first).is_err());
+    let first_session = harness
+        .runtime_state()
+        .fixture_session(&first)
+        .expect("retired deployment copy stays recorded as Ended");
+    assert_eq!(first_session.status(), crate::session::SessionStatus::Ended);
+    assert!(first_session.is_hidden());
     let copy_publication = harness.runtime_state().fixture_session(&second).unwrap();
     assert_eq!(
         copy_publication.workflow_publications()[0]
@@ -903,7 +918,15 @@ fn binding_another_release_re_applies_its_plan_on_the_same_copy() {
         .has_extension_grant(crate::extension::ExtensionKind::App, "copy"));
     // Rolling back applies release 1 again.
     assert_ne!(ensure(&harness, &deployed).unwrap().unwrap(), second);
-    assert!(harness.runtime_state().fixture_session(&second).is_err());
+    let second_session = harness
+        .runtime_state()
+        .fixture_session(&second)
+        .expect("retired deployment copy stays recorded as Ended");
+    assert_eq!(
+        second_session.status(),
+        crate::session::SessionStatus::Ended
+    );
+    assert!(second_session.is_hidden());
     // The same copy served both releases: its data was never deleted.
     assert!(deleted_storage(&harness).is_empty());
     drop(harness);
@@ -954,10 +977,12 @@ fn a_release_without_apps_removes_the_copy_and_resumes_the_owner() {
         installation(&set, "installed").inbox_routes[0].active,
         "the owner's route resumes"
     );
-    assert!(harness
+    let retired = harness
         .runtime_state()
         .fixture_session(&copy_session)
-        .is_err());
+        .expect("retired deployment copy stays recorded as Ended");
+    assert_eq!(retired.status(), crate::session::SessionStatus::Ended);
+    assert!(retired.is_hidden());
     drop(harness);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1108,10 +1133,12 @@ fn a_rollback_to_a_release_without_apps_removes_the_copy() {
         "the copy's installations are gone: {set:?}"
     );
     assert!(installation(&set, "installed").inbox_routes[0].active);
-    assert!(harness
+    let retired = harness
         .runtime_state()
         .fixture_session(&copy_session)
-        .is_err());
+        .expect("retired deployment copy stays recorded as Ended");
+    assert_eq!(retired.status(), crate::session::SessionStatus::Ended);
+    assert!(retired.is_hidden());
     drop(harness);
     let _ = std::fs::remove_dir_all(root);
 }

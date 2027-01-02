@@ -312,6 +312,8 @@ impl KernelRuntimeState {
                 let op_id = request.op_id.clone();
                 let session_id = request.session_id.clone();
                 let op = request.op.clone();
+                let removes_workflow =
+                    matches!(op, crate::local::WorkflowDesignOp::WorkflowRemove { .. });
                 let wakes_queue = matches!(
                     op,
                     crate::local::WorkflowDesignOp::EndpointUpdate { .. }
@@ -321,18 +323,42 @@ impl KernelRuntimeState {
                             ..
                         }
                 );
+                let _copy_cleanup_guard = if removes_workflow {
+                    Some(self.owned.deployment_copy_cleanup_lock.lock().await)
+                } else {
+                    None
+                };
                 let event_store = owned.workflow_design_events.clone();
-                let result = owned
-                    .workflow_apply_design_op(
+                let mut removed_workflow_publications: Vec<(String, String)> = Vec::new();
+                let mut result = owned
+                    .workflow_apply_design_op_with_removed_publications(
                         request,
                         &caller_user_id,
                         caller_metaagent_id.as_deref(),
                     )
-                    .map(|session| {
+                    .map(|(session, removed_pubs)| {
+                        removed_workflow_publications = removed_pubs;
                         let event =
                             event_store.append(session_id.clone(), origin_client_id, op_id, op);
                         LocalDaemonResponse::WorkflowDesignOpAccepted { session, event }
                     });
+                if result.is_ok() && !removed_workflow_publications.is_empty() {
+                    if let Err(error) = Box::pin(
+                        super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications_locked(
+                            &self,
+                            &session_id,
+                            &removed_workflow_publications,
+                        ),
+                    )
+                    .await
+                    {
+                        self.owned
+                            .deleted_deployment_copy_purge_pending
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        result = Err(error);
+                    }
+                }
+                drop(_copy_cleanup_guard);
                 if result.is_ok() && wakes_queue {
                     self.spawn_workflow_prompt_dispatches(
                         owned.workflow_maybe_start_next_queued_prompt(&session_id),

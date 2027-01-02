@@ -2087,23 +2087,33 @@ pub async fn deployment_app_copy(
     ))
 }
 
-/// Copies of App-bound deployments whose source is gone or no longer bound to
-/// them are removed; not while an App-bound bind or recovery may be creating
-/// one.
+/// Copies of App-bound deployments whose source is no longer live are retired
+/// (keeping their words); copies whose source Room or workflow has a stored
+/// deletion mark are deleted with their words on startup or retry.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub async fn remove_orphaned_deployment_copies(runtime_state: &KernelRuntimeState) {
-    let sources = runtime_state
-        .owned
-        .session_store
-        .read()
-        .durable_session_refs()
-        .flat_map(|session| session.workflow_publications())
-        .filter(|publication| publication.apps().is_some() && !is_deployment_copy(publication))
-        .cloned()
-        .collect::<Vec<_>>();
+    let sources = {
+        let store = runtime_state.owned.session_store.read();
+        store
+            .durable_session_refs()
+            .flat_map(|session| {
+                session
+                    .workflow_publications()
+                    .iter()
+                    .filter(|publication| {
+                        publication.apps().is_some() && !is_deployment_copy(publication)
+                    })
+                    .map(|publication| {
+                        let workflow_exists = session.workflow(publication.workflow_id()).is_some();
+                        (publication.clone(), workflow_exists)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
     let mut live = std::collections::BTreeMap::new();
     let mut retired = Vec::new();
-    for publication in sources {
+    for (publication, workflow_exists) in sources {
         let process_key =
             publication_runtime_process_key(publication.session_id(), publication.id());
         if runtime_state
@@ -2115,7 +2125,7 @@ pub async fn remove_orphaned_deployment_copies(runtime_state: &KernelRuntimeStat
             return;
         }
         let stopped = stop_intended(&publication);
-        if publication.enabled() && !stopped {
+        if workflow_exists && publication.enabled() && !stopped {
             live.insert(
                 (
                     publication.created_by_user_id().to_owned(),
@@ -2127,7 +2137,7 @@ pub async fn remove_orphaned_deployment_copies(runtime_state: &KernelRuntimeStat
             retired.push((publication, process_key));
         }
     }
-    // A retired source stops serving its copy before the copy goes.
+    // A retired source stops serving its copy before the copy is retired.
     for (publication, process_key) in retired {
         if let Err(error) =
             stop_retired_publication_runtime(runtime_state, &publication, &process_key).await
@@ -2143,7 +2153,7 @@ pub async fn remove_orphaned_deployment_copies(runtime_state: &KernelRuntimeStat
             );
         }
     }
-    // A runtime whose source session was deleted serves nothing.
+    // A runtime whose source session is no longer active serves nothing.
     for process_key in runtime_state
         .owned
         .workflow_publication_runtimes
@@ -2163,7 +2173,7 @@ pub async fn remove_orphaned_deployment_copies(runtime_state: &KernelRuntimeStat
             if let Err(error) = stop_publication_runtime(runtime_state, &process_key).await {
                 crate::logging::warn_with_fields(
                     "daemon.publication_runtime",
-                    "failed to stop the runtime of a deleted session",
+                    "failed to stop the runtime of a non-active session",
                     serde_json::json!({
                         "session_id": session_id,
                         "error": error.to_string(),
@@ -2211,6 +2221,30 @@ pub async fn stop_retired_publication_runtime(
 
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub async fn remove_orphaned_deployment_copies(_runtime_state: &KernelRuntimeState) {}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub async fn delete_deployment_copies_for_publications_locked(
+    runtime_state: &KernelRuntimeState,
+    source_session_id: &str,
+    publications: &[(String, String)],
+) -> Result<(), DaemonError> {
+    for (_, publication_id) in publications {
+        let process_key = publication_runtime_process_key(source_session_id, publication_id);
+        let _ = stop_publication_runtime(runtime_state, &process_key).await;
+    }
+    runtime_state
+        .delete_deployment_copies_for_publications_locked(publications)
+        .await
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+pub async fn delete_deployment_copies_for_publications_locked(
+    _runtime_state: &KernelRuntimeState,
+    _source_session_id: &str,
+    _publications: &[(String, String)],
+) -> Result<(), DaemonError> {
+    Ok(())
+}
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub async fn remove_deployment_app_copy(

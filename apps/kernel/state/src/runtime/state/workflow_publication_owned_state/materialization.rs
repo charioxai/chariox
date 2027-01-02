@@ -27,7 +27,9 @@ impl KernelRuntimeOwnedState {
             .list_all_sessions()
             .into_iter()
             .filter_map(|session| {
-                if session.owner_user_id() != owner_user_id {
+                if session.owner_user_id() != owner_user_id
+                    || session.status() == crate::session::SessionStatus::Ended
+                {
                     return None;
                 }
                 session

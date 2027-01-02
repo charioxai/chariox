@@ -36,6 +36,20 @@ impl KernelRuntimeOwnedState {
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.workflow_apply_design_op_with_removed_publications(
+            request,
+            caller_user_id,
+            caller_metaagent_id,
+        )
+        .map(|(session, _)| session)
+    }
+
+    pub fn workflow_apply_design_op_with_removed_publications(
+        &self,
+        request: crate::local::ApplyWorkflowDesignOpRequest,
+        caller_user_id: &str,
+        caller_metaagent_id: Option<&str>,
+    ) -> Result<(crate::session::RuntimeSession, Vec<(String, String)>), DaemonError> {
         let reconciles_runtime_instances =
             workflow_design_op_reconciles_runtime_instances(&request.op);
         let removes_pending_work = matches!(
@@ -50,26 +64,58 @@ impl KernelRuntimeOwnedState {
         )?;
         let activity_mutation =
             removes_pending_work.then(|| self.begin_managed_activity_mutation());
-        self.session_store
-            .write()
-            .apply_workflow_design_op_with_authority(
+        let removed_publications = {
+            let mut store = self.session_store.write();
+            let removed = match &request.op {
+                crate::local::WorkflowDesignOp::WorkflowRemove { workflow_id } => store
+                    .resolve_workflow_ref(&request.session_id, workflow_id)
+                    .ok()
+                    .and_then(|workflow| {
+                        let resolved_id = workflow.id().to_owned();
+                        store.get_session(&request.session_id).ok().map(|session| {
+                            session
+                                .workflow_publications()
+                                .iter()
+                                .filter(|publication| {
+                                    publication.workflow_id() == resolved_id
+                                        && !super::workflow_publication_runtime_lifecycle::is_deployment_copy(publication)
+                                })
+                                .map(|publication| {
+                                    (
+                                        publication.created_by_user_id().to_owned(),
+                                        publication.id().to_owned(),
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            store.apply_workflow_design_op_with_authority(
                 &request.session_id,
                 request.op,
                 caller_user_id.to_string(),
                 node_owner_user_id,
                 caller_metaagent_id.map(str::to_string),
             )?;
+            removed
+        };
         if let Some(activity_mutation) = activity_mutation {
-            self.persist_workflow_runtime_session_with_activity_mutation(
+            self.persist_workflow_runtime_session_with_deleted_publications(
                 &request.session_id,
                 "workflow_removed",
+                &removed_publications,
                 activity_mutation,
             )?;
         }
         if reconciles_runtime_instances {
             self.workflow_cleanup_runtime_instances_exclusive(&request.session_id)?;
         }
-        self.workflow_session(&request.session_id)
+        Ok((
+            self.workflow_session(&request.session_id)?,
+            removed_publications,
+        ))
     }
 
     fn ensure_workflow_design_op_authorized(

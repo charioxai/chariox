@@ -1097,6 +1097,39 @@ impl SessionHistoryStore {
         }
         Ok(removed)
     }
+
+    /// Returns true if any legacy `.jsonl` transcript file (or unreadable/non-UTF-8 blocking entry)
+    /// for `session_id` still exists in the legacy history directory.
+    pub fn has_session_files(&self, session_id: &str) -> Result<bool, DaemonError> {
+        if !self.root.exists() {
+            return Ok(false);
+        }
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory",
+                message: error.to_string(),
+            })?;
+        let prefix = format!("{session_id}-");
+        let exact = format!("{session_id}.jsonl");
+        for entry in entries {
+            let entry = entry.map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory entry",
+                message: error.to_string(),
+            })?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                // Fail closed: an unparseable filename cannot be proven not to belong to this session.
+                return Ok(true);
+            };
+            if name_str == exact || (name_str.starts_with(&prefix) && name_str.ends_with(".jsonl"))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn history_file_name(session: &RuntimeSession) -> String {
