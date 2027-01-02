@@ -95,6 +95,20 @@ test("the list has every contact of every page once, and reads again when its ma
   assert.ok(names(host).includes("Added elsewhere") && !names(host).includes("Person 00"))
 })
 
+test("Contacts list wrapper marks data-has-index-rail only when sections render", async t => {
+  const emptyClient = new FakeContacts([])
+  const emptyView = await mountContacts(t, emptyClient)
+  const emptyWrap = emptyView.find<HTMLElement>(".contacts-list-wrap")
+  assert.equal(emptyWrap.getAttribute("data-has-index-rail"), null, "empty list must not reserve right-edge index rail padding")
+  assert.equal(emptyView.host.querySelector("[data-contacts-index-rail]"), null)
+
+  const populatedClient = new FakeContacts([madeUpContact("c-1", "Ada Lovelace")])
+  const populatedView = await mountContacts(t, populatedClient)
+  const populatedWrap = populatedView.find<HTMLElement>(".contacts-list-wrap")
+  assert.equal(populatedWrap.getAttribute("data-has-index-rail"), "true", "populated list reserves right-edge index rail padding")
+  assert.ok(populatedView.host.querySelector("[data-contacts-index-rail]"))
+})
+
 test("a change told while the list is read is read right after it", async t => {
   const client = new FakeContacts([madeUpContact("c-1", "Ana")])
   const { host, tell } = await mountContacts(t, client)
