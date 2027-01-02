@@ -1850,10 +1850,16 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
         .await
         .expect("defer finishes")
         .expect("defer joins")
-        .expect("defer succeeds");
+        .expect("defer succeeds")
+        .expect("defer must settle newly committed pending_profile directly when turn ends during disk wait");
+    assert_eq!(
+        defer_res.model(),
+        Some("postponed-model-row2841"),
+        "settled profile must apply postponed model immediately when turn ends during disk wait"
+    );
     assert!(
-        defer_res.is_none(),
-        "defer returns None when turn ended during disk wait"
+        defer_res.pending_profile().is_none(),
+        "pending_profile must not be left stranded on an idle agent after turn ends during disk wait"
     );
     let live_after_postpone = router
         .runtime_state()
@@ -1861,23 +1867,14 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
         .agent_store
         .get_agent(&agent_id)
         .expect("agent exists");
-    assert_eq!(
-        live_after_postpone
-            .pending_profile()
-            .and_then(|pending| pending.model.as_deref()),
-        Some("postponed-model-row2841"),
-        "memory must match committed disk pending_profile even when turn ended during disk wait"
-    );
+    assert_eq!(live_after_postpone.model(), Some("postponed-model-row2841"));
+    assert!(live_after_postpone.pending_profile().is_none());
 
     // 3. Turn ends during disk wait in `defer_active_agent_profile_update` (cancelled):
-    //    apply the previous pending profile so prompt admission opens, start a new active turn,
+    //    because Part 2 settled `pending_profile` directly, prompt admission is already open
+    //    without any manual `apply_agent_profile_after_turn` call. Start a new active turn,
     //    stage another pending profile, then cancel it while the turn ends during the disk wait;
     //    memory must follow the committed disk write (`pending_profile = None`).
-    assert!(router
-        .runtime_state()
-        .owned
-        .apply_agent_profile_after_turn(&session, &agent_id)
-        .expect("apply previous pending profile"));
     let _ = router
         .runtime_state()
         .owned
@@ -1995,8 +1992,9 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
         .await
         .expect("cancel defer finishes")
         .expect("cancel defer joins")
-        .expect("cancel defer succeeds");
-    assert!(cancel_res.is_none());
+        .expect("cancel defer succeeds")
+        .expect("cancel defer returns committed agent with pending_profile cleared");
+    assert!(cancel_res.pending_profile().is_none());
     let live_after_cancel = router
         .runtime_state()
         .owned

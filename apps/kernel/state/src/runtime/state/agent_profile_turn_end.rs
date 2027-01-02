@@ -137,6 +137,11 @@ impl KernelRuntimeState {
             effort,
             service_tier,
         };
+        enum StagedOutcome {
+            Active(AgentInstance, AgentInstance),
+            TurnEndedWithPending(AgentInstance),
+            TurnEndedNoPending(AgentInstance),
+        }
         let staged = {
             let _durable_guard = owned.agent_store.lock_durable_profile_write();
             let candidate =
@@ -175,17 +180,64 @@ impl KernelRuntimeState {
                         agent_id,
                         |active| Ok(active.is_some()),
                     )?;
-                    if !still_active {
-                        None
+                    if still_active {
+                        Some(StagedOutcome::Active(current, committed))
+                    } else if committed.pending_profile().is_some() {
+                        Some(StagedOutcome::TurnEndedWithPending(current))
                     } else {
-                        Some((current, committed))
+                        Some(StagedOutcome::TurnEndedNoPending(committed))
                     }
                 }
-                Some((current, updated, _)) => Some((current, updated)),
+                Some((current, updated, _)) => Some(StagedOutcome::Active(current, updated)),
             }
         };
-        let Some((current, updated)) = staged else {
+        let Some(staged) = staged else {
             return Ok(None);
+        };
+
+        let (current, updated) = match staged {
+            StagedOutcome::Active(current, updated) => (current, updated),
+            StagedOutcome::TurnEndedNoPending(committed) => return Ok(Some(committed)),
+            StagedOutcome::TurnEndedWithPending(current) => {
+                // The turn finished while `pending_profile` was being written to disk.
+                // Settle it directly so `pending_profile` is never left stranded on an idle
+                // agent blocking prompt admission if an immediate fallthrough would fail.
+                let owned_settle = owned.clone();
+                let session_settle = session.clone();
+                let settle_agent_id = agent_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    owned_settle.apply_agent_profile_after_turn(&session_settle, &settle_agent_id)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "apply pending agent profile after turn",
+                    message: format!("pending profile settlement task failed: {error}"),
+                })??;
+                self.resume_idle_agent_trigger_queues(std::collections::BTreeSet::from([(
+                    session.id().to_string(),
+                    agent_id.to_string(),
+                )]));
+                let settled = owned.agent_store.get_agent(agent_id)?;
+                let changes = owned
+                    .agent_settings_view(&current)?
+                    .changes_to(&owned.agent_settings_view(&settled)?);
+                owned.record_settings_change(
+                    agent_id,
+                    &changes,
+                    &context.origin,
+                    context.reason.as_deref(),
+                    SettingsApplies::Now,
+                );
+                owned.announce_settings_change(
+                    session.id(),
+                    agent_id,
+                    &changes,
+                    &context.origin,
+                    false,
+                    false,
+                );
+                return Ok(Some(settled));
+            }
         };
 
         let Some(pending) = updated.pending_profile() else {
