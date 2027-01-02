@@ -180,7 +180,45 @@ impl KernelRuntimeOwnedState {
                         &run_context,
                         &checks,
                     );
-                    if !evaluation.passed {
+                    if evaluation.passed {
+                        let mut sessions_write = self.session_store.write();
+                        if let Ok(session) = sessions_write.get_session(&context.session_id) {
+                            if let Some(node_run) =
+                                session.workflow_run(&workflow_run_id).and_then(|run| {
+                                    run.node_runs()
+                                        .iter()
+                                        .find(|node| node.id() == context.workflow_node_run_id)
+                                })
+                            {
+                                let prev_state = node_run.proof_check_state().cloned();
+                                let active_prompt_id = self
+                                    .prompt_state_owner
+                                    .active_prompt_for_agent(&session, node_run.agent_id())
+                                    .map(|prompt| prompt.id().to_string());
+                                let next_state = crate::session::WorkflowNodeProofCheckState {
+                                    passed: true,
+                                    outcomes: evaluation.outcomes,
+                                    best_failed_count: 0,
+                                    stalled_rounds: prev_state
+                                        .as_ref()
+                                        .map_or(0, |s| s.stalled_rounds),
+                                    reminder_count: prev_state
+                                        .as_ref()
+                                        .map_or(0, |s| s.reminder_count),
+                                    last_counted_prompt_id: active_prompt_id.or_else(|| {
+                                        prev_state.and_then(|s| s.last_counted_prompt_id)
+                                    }),
+                                    evaluated_at_ms: evaluation.evaluated_at_ms,
+                                };
+                                let _ = sessions_write.set_workflow_node_run_proof_check_state(
+                                    &context.session_id,
+                                    &workflow_run_id,
+                                    &context.workflow_node_run_id,
+                                    Some(next_state),
+                                );
+                            }
+                        }
+                    } else {
                         warning = Some(evaluation.failure_summary());
                     }
                 }

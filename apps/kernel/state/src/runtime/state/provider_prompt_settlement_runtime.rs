@@ -680,6 +680,7 @@ impl KernelRuntimeState {
             }
         }
         let mut proof_check_failure: Option<String> = None;
+        let mut skip_workflow_completion = false;
         if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
             active_prompt.workflow_run_id(),
             active_prompt.workflow_node_run_id(),
@@ -778,8 +779,11 @@ impl KernelRuntimeState {
                             &active_prompt,
                         )?;
                     match proof_outcome {
-                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed
-                        | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {
+                            drop(activity);
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
+                            skip_workflow_completion = true;
                             drop(activity);
                         }
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
@@ -1037,6 +1041,7 @@ impl KernelRuntimeState {
                         provider_run_id: Some(provider_run_id),
                         output_follow_up_exhausted,
                         proof_check_failure,
+                        skip_workflow_completion,
                     },
                     Some(&agent_id),
                     activity_mutation,

@@ -87,6 +87,44 @@ pub fn on_workflow_prompt_completed(
     else {
         return Ok(());
     };
+    let inactive_step = app
+        .sessions()
+        .get_session(session_id)
+        .ok()
+        .and_then(|session| {
+            let run = session.workflow_run(workflow_run_id)?;
+            if matches!(
+                run.status(),
+                WorkflowRunStatus::Paused
+                    | WorkflowRunStatus::Stopped
+                    | WorkflowRunStatus::Completed
+                    | WorkflowRunStatus::Failed
+            ) {
+                return Some(true);
+            }
+            let node_inactive = run
+                .node_runs()
+                .iter()
+                .find(|node| node.id() == workflow_node_run_id)
+                .map(|node| {
+                    matches!(
+                        node.status(),
+                        WorkflowNodeRunStatus::Stopped
+                            | WorkflowNodeRunStatus::Completed
+                            | WorkflowNodeRunStatus::Failed
+                    )
+                })?;
+            Some(node_inactive)
+        })
+        .unwrap_or(false);
+    if inactive_step {
+        if release_settled_workflow_claims(app, session_id, prompt, provider_run_id) {
+            let _ = retry_blocked_workflow_claims(app);
+        }
+        maybe_start_next_queued_workflow_prompt(app, session_id);
+        persist_workflow_session_state(app, session_id, "workflow_inactive_prompt_settled")?;
+        return Ok(());
+    }
     if let Some(task) = crate::app::workflow_output_follow_up::supervised_task(
         &app.durable_state_store(),
         session_id,

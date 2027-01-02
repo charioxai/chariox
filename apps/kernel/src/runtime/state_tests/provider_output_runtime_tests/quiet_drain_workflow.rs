@@ -3029,6 +3029,33 @@ async fn workflow_stopped_run_settles_prompt_and_accepts_next_message_with_and_w
             active_after.is_none(),
             "[{label}] active prompt must settle so agent returns to Idle, still had: {active_after:?}"
         );
+        let settled_run = snap
+            .workflow_run(workflow_run.id())
+            .cloned()
+            .or_else(|| {
+                runtime
+                    .owned
+                    .durable_state_store
+                    .resolve_workflow_run(snap.host_daemon_id(), session.id(), workflow_run.id())
+                    .ok()
+                    .flatten()
+            })
+            .expect("stopped workflow run should still be present live or archived");
+        assert_eq!(
+            settled_run.status(),
+            crate::session::WorkflowRunStatus::Stopped,
+            "[{label}] stopped workflow run must stay Stopped, never overwritten to Completed or Failed"
+        );
+        let settled_node = settled_run
+            .node_runs()
+            .iter()
+            .find(|node| node.id() == node_run_a)
+            .expect("node run A should still be present");
+        assert_eq!(
+            settled_node.status(),
+            crate::session::WorkflowNodeRunStatus::Stopped,
+            "[{label}] stopped node run must stay Stopped, never overwritten to Completed or Failed"
+        );
 
         // Agent must immediately accept its next message (Started, not stuck behind a zombie prompt).
         let next_prompt = crate::session::PromptQueueItem::new(
@@ -3046,6 +3073,300 @@ async fn workflow_stopped_run_settles_prompt_and_accepts_next_message_with_and_w
         assert!(
             matches!(outcome, crate::session::PromptSubmissionOutcome::Started { .. }),
             "[{label}] agent should immediately accept next message after stopped run settles, got {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_3019_paused_stopped_or_unproved_step_never_completes_without_proof() {
+    for paused in [true, false] {
+        let label = if paused { "paused" } else { "stopped" };
+        let worktree =
+            crate::test_support::TestWorktree::new(&format!("workflow-no-proof-bypass-{label}"));
+        let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("daemon bootstrap should succeed");
+        let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                format!("cli-bypass-{label}"),
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        let provider_run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_a.id()),
+            )
+            .expect("provider run should launch");
+        app.update_provider_run_projection(provider_run.clone());
+
+        let workflow = app
+            .sessions_mut()
+            .create_workflow(session.id(), Some(format!("bypass-{label}")))
+            .expect("workflow should be created");
+        let node_a = app
+            .sessions_mut()
+            .add_workflow_node(session.id(), workflow.id(), agent_a.id())
+            .expect("node A should be added");
+        app.sessions_mut()
+            .apply_workflow_design_op(
+                session.id(),
+                crate::local::WorkflowDesignOp::NodeUpdate {
+                    workflow_id: workflow.id().to_string(),
+                    node_id: node_a.id().to_string(),
+                    patch: crate::local::WorkflowDesignNodePatch {
+                        label: Some("Checked step".to_string()),
+                        instructions: None,
+                        can_complete_workflow_run: None,
+                        can_emit_intermediate_run_output: None,
+                        wait_for_all_inputs: None,
+                        intermediate_output_schema_ref: None,
+                        max_turns: None,
+                        proof_checks: Some(vec![crate::session::WorkflowProofCheck {
+                            label: Some("Missing artifact".to_string()),
+                            check: crate::session::WorkflowProofCheckKind::FileExists {
+                                path: "never-created.txt".to_string(),
+                                require_fresh: false,
+                                referenced_extensions: Vec::new(),
+                            },
+                        }]),
+                    },
+                },
+                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+            )
+            .expect("proof check should be saved");
+        let endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(
+                session.id(),
+                workflow.id(),
+                node_a.id(),
+                Some("entry".to_string()),
+            )
+            .expect("endpoint should be created");
+        let workflow_run = app
+            .sessions_mut()
+            .invoke_workflow_endpoint(
+                session.id(),
+                workflow.id(),
+                endpoint.id(),
+                Some("run with output".to_string()),
+            )
+            .expect("workflow run should start");
+        let node_run_a = workflow_run.node_runs()[0].id().to_string();
+        app.sessions_mut()
+            .prepare_workflow_turn(
+                session.id(),
+                workflow_run.id(),
+                &node_run_a,
+                format!("workflow-ack:{node_run_a}"),
+                "do work".to_string(),
+                None,
+                None,
+            )
+            .expect("turn should prepare");
+        app.sessions_mut()
+            .start_workflow_node_run(session.id(), workflow_run.id(), &node_run_a)
+            .expect("node run A should start");
+
+        // Record a pending final output so normal completion would mark the step Completed.
+        app.sessions_mut()
+            .submit_workflow_run_final_output(
+                session.id(),
+                workflow_run.id(),
+                &node_run_a,
+                crate::session::WorkflowOutputPayload::new("{\"message\":\"ok\"}", Vec::new()),
+                true,
+                None,
+            )
+            .expect("pending final output should record");
+
+        let prompt1 = crate::session::PromptQueueItem::new(
+            format!("bypass-p1-{label}"),
+            crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run.id()),
+            agent_a.id(),
+            "do work",
+            crate::session::PromptStatus::Running,
+        )
+        .with_workflow_context(workflow_run.id(), &node_run_a);
+        submit_delivered_prompt_fixture(
+            &mut app,
+            session.id(),
+            agent_a.id(),
+            &provider_run,
+            prompt1,
+        );
+
+        if paused {
+            app.sessions_mut()
+                .pause_workflow_run(session.id(), workflow_run.id())
+                .expect("workflow run should pause");
+        } else {
+            app.sessions_mut()
+                .stop_workflow_run_with_final_output(
+                    session.id(),
+                    workflow_run.id(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("workflow run should stop");
+        }
+
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let ended = runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(session.id(), provider_run.id())
+            .expect("provider run should end")
+            .into_run();
+        app.lock().await.update_provider_run_projection(ended);
+
+        runtime
+            .settle_owned_provider_prompt(session.id(), provider_run.id(), false, false, true)
+            .await
+            .unwrap_or_else(|err| panic!("[{label}] settlement should succeed: {err}"));
+
+        let snap = runtime
+            .owned
+            .session_snapshot(session.id())
+            .expect("snapshot should exist");
+        assert!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&snap, agent_a.id())
+                .is_none(),
+            "[{label}] active prompt must settle"
+        );
+        let expected_run = if paused {
+            crate::session::WorkflowRunStatus::Paused
+        } else {
+            crate::session::WorkflowRunStatus::Stopped
+        };
+        let expected_node = crate::session::WorkflowNodeRunStatus::Stopped;
+        let settled_run = if paused {
+            snap.workflow_run(workflow_run.id())
+                .cloned()
+                .expect("paused workflow run should still be live")
+        } else {
+            snap.workflow_run(workflow_run.id())
+                .cloned()
+                .or_else(|| {
+                    runtime
+                        .owned
+                        .durable_state_store
+                        .resolve_workflow_run(
+                            snap.host_daemon_id(),
+                            session.id(),
+                            workflow_run.id(),
+                        )
+                        .ok()
+                        .flatten()
+                })
+                .expect("stopped workflow run should still exist live or archived")
+        };
+        assert_eq!(
+            settled_run.status(),
+            expected_run,
+            "[{label}] run with output must not complete without proof"
+        );
+        let settled_node = settled_run
+            .node_runs()
+            .iter()
+            .find(|node| node.id() == node_run_a)
+            .expect("node run A should exist");
+        assert_eq!(
+            settled_node.status(),
+            expected_node,
+            "[{label}] node with output must not complete without proof"
+        );
+
+        // Even if the run is resumed and restarted, direct completion without passing proof_check_state must be refused.
+        if paused {
+            app.lock()
+                .await
+                .sessions_mut()
+                .resume_workflow_run(session.id(), workflow_run.id())
+                .expect("paused workflow run should resume");
+            app.lock()
+                .await
+                .sessions_mut()
+                .start_workflow_node_run(session.id(), workflow_run.id(), &node_run_a)
+                .expect("resumed node run should start");
+            let snapshot = crate::session::WorkflowCompletionSnapshot::new(
+                "finished",
+                Some(crate::session::WorkflowOutputPayload::new(
+                    "{\"message\":\"ok\"}",
+                    Vec::new(),
+                )),
+            );
+            let direct = app
+                .lock()
+                .await
+                .sessions_mut()
+                .complete_workflow_node_run_after_provider_turn(
+                    session.id(),
+                    workflow_run.id(),
+                    &node_run_a,
+                    Some(snapshot),
+                    None,
+                    None,
+                );
+            assert!(
+                direct.is_err(),
+                "completing a step with unpassed proof checks must be rejected"
+            );
+            let after_refusal = app
+                .lock()
+                .await
+                .sessions()
+                .get_session(session.id())
+                .expect("session should exist");
+            let node_after = after_refusal
+                .workflow_run(workflow_run.id())
+                .unwrap()
+                .node_runs()
+                .iter()
+                .find(|node| node.id() == node_run_a)
+                .unwrap();
+            assert_ne!(
+                node_after.status(),
+                crate::session::WorkflowNodeRunStatus::Completed,
+                "unproved node must never transition to Completed"
+            );
+        }
+
+        // Agent still accepts its next prompt cleanly.
+        let next_prompt = crate::session::PromptQueueItem::new(
+            format!("bypass-next-{label}"),
+            attachment.id(),
+            agent_a.id(),
+            "next message",
+            crate::session::PromptStatus::Running,
+        );
+        let outcome = app
+            .lock()
+            .await
+            .prompt_owner_submit_prepared_prompt(session.id(), next_prompt, false)
+            .expect("next prompt submission should succeed");
+        assert!(
+            matches!(
+                outcome,
+                crate::session::PromptSubmissionOutcome::Started { .. }
+            ),
+            "[{label}] agent should accept next prompt"
         );
     }
 }

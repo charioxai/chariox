@@ -38,6 +38,7 @@ pub struct EndedProviderTurn<'a> {
     pub provider_run_id: Option<&'a str>,
     pub output_follow_up_exhausted: bool,
     pub proof_check_failure: Option<String>,
+    pub skip_workflow_completion: bool,
 }
 
 impl KernelRuntimeOwnedState {
@@ -298,6 +299,7 @@ impl KernelRuntimeOwnedState {
                 provider_run_id,
             )?,
             proof_check_failure: None,
+            skip_workflow_completion: false,
         };
         let activity_mutation = self.begin_managed_activity_mutation();
         self.workflow_complete_prompt_with_activity_mutation_and_rollback(
@@ -345,6 +347,7 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             output_follow_up_exhausted,
             proof_check_failure,
+            skip_workflow_completion,
         } = turn;
         let mut rollback_prompt = Some(rollback_prompt);
         let (Some(workflow_run_id), Some(workflow_node_run_id)) =
@@ -431,6 +434,46 @@ impl KernelRuntimeOwnedState {
                     return Err(error);
                 }
             };
+        let run_inactive = matches!(
+            workflow_run_before.status(),
+            crate::session::WorkflowRunStatus::Paused
+                | crate::session::WorkflowRunStatus::Stopped
+                | crate::session::WorkflowRunStatus::Completed
+                | crate::session::WorkflowRunStatus::Failed
+        );
+        let node_inactive = workflow_run_before
+            .node_runs()
+            .iter()
+            .find(|node| node.id() == workflow_node_run_id)
+            .is_some_and(|node| {
+                matches!(
+                    node.status(),
+                    crate::session::WorkflowNodeRunStatus::Stopped
+                        | crate::session::WorkflowNodeRunStatus::Completed
+                        | crate::session::WorkflowNodeRunStatus::Failed
+                )
+            });
+        if skip_workflow_completion || run_inactive || node_inactive {
+            // Do not mutate or complete a paused/stopped/terminal workflow run or a turn whose
+            // proof check was skipped; settle only the agent prompt and release workspace claims.
+            self.persist_workflow_runtime_session_with_prompt_and_rollback(
+                session_id,
+                "workflow_inactive_prompt_settled",
+                prompt_agent_id,
+                activity_mutation,
+                rollback_prompt.take().expect("prompt rollback"),
+            )?;
+            let mut dispatches = WorkflowPromptDispatches::default();
+            if self.release_workflow_node_workspace_claim(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+            ) {
+                dispatches.extend(self.workflow_retry_blocked_claims());
+            }
+            self.workflow_maybe_start_next_queued_prompt(session_id);
+            return Ok(dispatches);
+        }
         let completion_snapshot = self.workflow_completion_snapshot(
             session_id,
             workflow_run_id,

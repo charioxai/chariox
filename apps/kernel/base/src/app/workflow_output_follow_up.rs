@@ -150,7 +150,44 @@ pub fn evaluate_proof_checks_read_only(
     let (workspace_root, run_context, checks) = snapshot;
     let evaluation =
         crate::session::evaluate_node_proof_checks(&workspace_root, &run_context, &checks);
-    Ok((!evaluation.passed).then(|| evaluation.failure_summary()))
+    if evaluation.passed {
+        let mut sessions_write = sessions.write();
+        if let Ok(session) = sessions_write.get_session(session_id) {
+            if let Some(run) = session.workflow_run(run_id).filter(|run| {
+                matches!(
+                    run.status(),
+                    WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+                )
+            }) {
+                if let Some(node_run) = run.node_runs().iter().find(|node| {
+                    node.id() == node_run_id
+                        && matches!(
+                            node.status(),
+                            WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
+                        )
+                }) {
+                    let prev_state = node_run.proof_check_state().cloned();
+                    let next_state = crate::session::WorkflowNodeProofCheckState {
+                        passed: true,
+                        outcomes: evaluation.outcomes,
+                        best_failed_count: 0,
+                        stalled_rounds: prev_state.as_ref().map_or(0, |s| s.stalled_rounds),
+                        reminder_count: prev_state.as_ref().map_or(0, |s| s.reminder_count),
+                        last_counted_prompt_id: Some(prompt.id().to_string()),
+                        evaluated_at_ms: evaluation.evaluated_at_ms,
+                    };
+                    let _ = sessions_write.set_workflow_node_run_proof_check_state(
+                        session_id,
+                        run_id,
+                        node_run_id,
+                        Some(next_state),
+                    );
+                }
+            }
+        }
+        return Ok(None);
+    }
+    Ok(Some(evaluation.failure_summary()))
 }
 
 /// Evaluates proof checks outside any `sessions` or `prompt_state_owner` lock, then applies the
