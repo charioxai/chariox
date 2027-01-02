@@ -57,6 +57,7 @@ import { AppViewAgentPane } from "./app-view-agent-pane-view.js"
 import { createAppChromeBridge, type AppChromeBridge, type AppDictationAction } from "./app-view-chrome-bridge.js"
 import { checkAppViewContainment } from "./app-view-containment.js"
 import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "./app-view-footer.js"
+import type { AppProjectState } from "./app-project-controls.js"
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
@@ -132,6 +133,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   focused,
   deskActive = true,
   developer = false,
+  project,
   shell,
   inbox,
   storage,
@@ -162,6 +164,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   readonly focused: boolean
   readonly deskActive?: boolean
   readonly developer?: boolean
+  readonly project?: AppProjectState
   readonly shell?: ShellState
   readonly inbox?: readonly InboxEntry[]
   readonly storage?: ClientStorage | null
@@ -1436,6 +1439,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       ) : (
         <AppViewFooter
           footer={footer}
+          project={project}
           agentPane={agentPane}
           onAction={handleFooterAction}
           onToggleAgentPane={handleToggleAgentPane}
