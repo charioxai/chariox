@@ -97,6 +97,16 @@ impl KernelRuntimeState {
             "agent fork",
         )?;
         self.ensure_action_agent_owner(&source_agent, &caller_user_id, "agent fork")?;
+        if self
+            .owned
+            .prompt_state_owner
+            .is_fenced_for_deletion(source_agent.id())
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "agent fork",
+                message: "The source agent is being deleted".into(),
+            });
+        }
         source_agent.refuse_copy_of_visitors_agent("agent fork")?;
         if source_agent.is_metaagent() {
             return Err(DaemonError::LocalTransport {

@@ -506,6 +506,13 @@ fn session_command_lane_id(request: &LocalDaemonRequest, session_id: &str) -> St
         // waits, without blocking notices, input or interaction responses.
         return format!("{session_id}::agent-config:{agent_id}");
     }
+    // A local parent can acquire a borrowed child before the command runs.
+    // Keep overlapping deletions in order without making the Room wait for a worker.
+    if matches!(request, LocalDaemonRequest::DestroyAgent(_))
+        || matches!(request, LocalDaemonRequest::DeleteFinishedAgents(cleanup) if !cleanup.dry_run)
+    {
+        return format!("{session_id}::agent-deletion");
+    }
     if let Some(machines) = borrowed_machines(request) {
         // Keep repeat requests in order without holding ordinary Room commands behind Cloud.
         return format!("{session_id}{PLACEMENT_LANE}{machines}");
@@ -653,6 +660,23 @@ mod tests {
             "session-1::room-interrupt"
         );
         assert_eq!(session_command_lane_id(&query, "session-1"), "session-1");
+    }
+
+    #[test]
+    fn overlapping_deletions_stay_in_order_while_a_preview_can_go_ahead() {
+        let lane =
+            |request| session_command_lane_id(&serde_json::from_value(request).unwrap(), "room");
+        let child = lane(serde_json::json!({"DestroyAgent": {
+            "session_id": "room", "agent_id": "child"
+        }}));
+        let cleanup = |dry_run: bool| {
+            lane(serde_json::json!({"DeleteFinishedAgents": {
+                "session_id": "room", "agent_id": "parent", "dry_run": dry_run
+            }}))
+        };
+        assert_ne!(child, "room");
+        assert_eq!(cleanup(false), child);
+        assert_eq!(cleanup(true), "room");
     }
 
     /// Row 2774.

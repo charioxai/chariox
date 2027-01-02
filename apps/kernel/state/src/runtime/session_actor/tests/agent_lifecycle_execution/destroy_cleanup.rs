@@ -252,3 +252,100 @@ async fn local_destroy_agent_repairs_canonical_stale_focus() {
         "destroying the canonical focused agent should focus the first remaining agent"
     );
 }
+
+#[tokio::test]
+async fn row2793_a_late_deletion_does_not_restore_an_old_choice() {
+    late_deletion(false).await;
+}
+
+#[tokio::test]
+async fn row2793_a_late_deletion_does_not_restore_a_deleted_room() {
+    late_deletion(true).await;
+}
+
+async fn late_deletion(remove: bool) {
+    use crate::runtime::session_actor::{
+        command_executor::SessionRuntimeCommandExecutor, store::SessionRuntimeStore,
+    };
+    let worktree = crate::test_support::TestWorktree::new("deletion-publication");
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+    ));
+    let (room, lead, other, target, stream) = {
+        let mut locked = app.lock().await;
+        let (room, lead) = crate::app::KernelSessionService::new(&mut locked)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let mut add = |name: &str| {
+            crate::app::KernelSessionService::new(&mut locked)
+                .spawn_agent(
+                    CreateAgentRequest::new(room.id(), "dev-stub")
+                        .with_alias(name)
+                        .with_worktree("worktree"),
+                )
+                .unwrap()
+        };
+        let other = add("other");
+        let target = add("target");
+        locked.focus_agent(room.id(), lead.id()).unwrap();
+        (room, lead, other, target, locked.terminal_stream_store())
+    };
+    let state = owned_runtime_state(&app).await;
+    let store = SessionRuntimeStore::new(state.clone());
+    let focus = FocusedAgentProjection::default();
+    let rooms = SessionStateProjectionStore::default();
+    let agents = AgentRuntimeProjectionStore::default();
+    let executor = SessionRuntimeCommandExecutor::new(
+        store.clone(),
+        focus.clone(),
+        rooms.clone(),
+        agents.clone(),
+        stream,
+        room.id().to_owned(),
+    );
+    let (result, action) = store
+        .destroy_agent(
+            DestroyAgentRequest {
+                session_id: room.id().to_owned(),
+                agent_id: target.id().to_owned(),
+            },
+            room.owner_user_id().to_owned(),
+            false,
+        )
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    let late = state.session_snapshot(room.id()).await.unwrap();
+    assert_eq!(late.focused_agent_id(), Some(lead.id()));
+    rooms.update(late.clone());
+    if remove {
+        state.owned.session_store.delete_session(room.id()).unwrap();
+        rooms.remove_then(room.id(), || agents.remove_session(room.id()));
+    } else {
+        app.lock().await.focus_agent(room.id(), other.id()).unwrap();
+        state
+            .destroy_agent(lead.id(), room.owner_user_id())
+            .await
+            .unwrap();
+        rooms.update(state.session_snapshot(room.id()).await.unwrap());
+        focus.update(room.id(), Some(other.id())).await;
+    }
+    executor.publish_result(result, action).await.unwrap();
+    if remove {
+        assert!(rooms.get(room.id()).is_none());
+        assert!(agents.get(lead.id()).is_none());
+        assert!(focus.focused_agent_id(room.id()).await.is_none());
+    } else {
+        assert!(
+            agents.get(lead.id()).is_none(),
+            "late publication restored a deleted agent"
+        );
+        assert_eq!(
+            rooms.get(room.id()).unwrap().focused_agent_id(),
+            Some(other.id())
+        );
+        assert_eq!(
+            focus.focused_agent_id(room.id()).await.as_deref(),
+            Some(other.id())
+        );
+    }
+}

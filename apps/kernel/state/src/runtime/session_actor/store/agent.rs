@@ -1219,18 +1219,12 @@ impl SessionRuntimeStore {
                         )
                         .await;
                 }
-                match self.reconcile_room_environment_actors_if_started(&session_id) {
-                    Ok(()) => self
-                        .state
-                        .session_snapshot(&session_id)
-                        .await
-                        .map(|_| LocalDaemonResponse::AgentDestroyed { agent }),
-                    Err(error) => Err(error),
-                }
+                self.reconcile_room_environment_actors_if_started(&session_id)
+                    .map(|_| LocalDaemonResponse::AgentDestroyed { agent })
             }
             Err(error) => Err(error),
         };
-        self.with_session_projection_action_result(result).await
+        (result, None)
     }
 
     pub async fn delete_finished_agents(
@@ -1268,10 +1262,6 @@ impl SessionRuntimeStore {
                             refresh_error = Some(error);
                             break;
                         }
-                        if let Err(error) = self.state.session_snapshot(&room_id).await {
-                            refresh_error = Some(error);
-                            break;
-                        }
                     }
                     match refresh_error {
                         Some(error) => Err(error),
@@ -1291,7 +1281,49 @@ impl SessionRuntimeStore {
             }
             Err(error) => Err(error),
         };
-        self.with_session_projection_action_result(result).await
+        (result, None)
+    }
+
+    /// Build outside the Room lock, then check membership and the person's choice
+    /// under the same read guard through publication. A removed Room stays absent.
+    pub(in crate::runtime::session_actor) fn refresh_after_deletion(
+        &self,
+        id: &str,
+        rooms: &crate::runtime::projection::SessionStateProjectionStore,
+        agents: &crate::runtime::projection::AgentRuntimeProjectionStore,
+    ) -> Result<(), DaemonError> {
+        use crate::runtime::projection::publish_session_runtime_projection;
+        let owned = &self.state.owned;
+        let mut snapshot = match owned.session_snapshot_without_projection_update(id) {
+            Ok(session) => session,
+            Err(DaemonError::SessionNotFound { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let changed = owned.session_store.with_live_session(id, |live| {
+            if live.status() == crate::session::SessionStatus::Ended {
+                return false;
+            }
+            // Room copies do not own membership. Another deletion can have
+            // finished since the snapshot read the agent store.
+            let mut members = owned.agent_store.get_session_agents(id);
+            owned.clear_focus_on_stopped_deadline_agents(id, &mut members);
+            snapshot.set_agents(members);
+            if snapshot.focused_agent_id() != live.focused_agent_id() {
+                snapshot.set_focused_agent(live.focused_agent_id().map(str::to_owned));
+            }
+            let changed = publish_session_runtime_projection(
+                &owned.session_projection,
+                &owned.agent_runtime_projection,
+                &snapshot,
+            );
+            publish_session_runtime_projection(rooms, agents, &snapshot);
+            changed
+        });
+        if changed == Some(true) {
+            owned.publish_outside_run_states(Some(id));
+            owned.runtime_projection_changes.record_change();
+        }
+        Ok(())
     }
 }
 

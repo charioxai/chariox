@@ -357,3 +357,55 @@ async fn a_due_wake_fires_beside_a_held_registry(process_wait: bool) {
         "the process-wait event must still be delivered once the registry clears"
     );
 }
+
+#[tokio::test]
+async fn row2793_restart_before_and_after_the_parent_record_keeps_the_words() {
+    for after_parent in [false, true] {
+        let tree = tree("subtree-history").await;
+        for name in ["c1", "g"] {
+            tree.runtime.owned.append_history_entry(
+                &tree.room,
+                crate::history::SessionHistoryEntry::external_provider_observed(
+                    &tree.room,
+                    None,
+                    &tree.ids[name],
+                    crate::history::SessionHistoryEntryKind::ProviderOutput,
+                    "keep these words",
+                    "codex",
+                    "conversation",
+                    Some(format!("turn-{name}")),
+                    Some(1234),
+                ),
+            );
+        }
+        if after_parent {
+            tree.runtime
+                .mark_subtree_deleting(&tree.ids["c1"], USER)
+                .unwrap();
+            tree.runtime
+                .destroy_one_agent(&tree.ids["c1"], USER, false)
+                .await
+                .unwrap();
+        }
+        let tree = restart(tree).await;
+        tree.runtime.end_orphaned_sub_agents().await;
+        for name in ["c1", "g"] {
+            assert_eq!(alive(&tree, name), !after_parent);
+            let events = tree
+                .runtime
+                .owned
+                .operational_history_store
+                .load_session_events(&tree.room, Some(&tree.ids[name]))
+                .unwrap();
+            assert!(events
+                .iter()
+                .any(
+                    |event| event.to_session_history_entry().is_some_and(|entry| {
+                        serde_json::to_string(&entry)
+                            .unwrap()
+                            .contains("keep these words")
+                    })
+                ));
+        }
+    }
+}

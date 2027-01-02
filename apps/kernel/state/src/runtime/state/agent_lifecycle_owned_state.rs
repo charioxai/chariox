@@ -234,6 +234,29 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// Like `ensure_agent_owner`, using a `session_store.read()` guard the caller already holds
+    /// so we never re-enter the `RwLock` (which deadlocks if a writer queues between the two reads).
+    pub fn ensure_agent_owner_with_sessions(
+        &self,
+        sessions: &crate::session::SessionService,
+        agent_id: &str,
+        user_id: &str,
+        operation: &'static str,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        let agent = self.agent_store.get_agent(agent_id)?;
+        let allowed = match sessions.get_session(agent.session_id()).ok() {
+            Some(session) => {
+                self.acts_for_owner_in(session.owner_user_id(), user_id, agent.owner_user_id())
+            }
+            None => user_id == agent.owner_user_id(),
+        };
+        if allowed {
+            Ok(agent)
+        } else {
+            Err(agent_owner_denied(&agent, user_id, operation))
+        }
+    }
+
     /// The room's trace rule for the agent: who may view its trace may read what it does.
     pub fn ensure_agent_trace_access(
         &self,

@@ -693,3 +693,5 @@ fn row2774_a_batch_selects_its_last_member_unless_the_person_chose() {
         connected.stop().await;
     });
 }
+
+mod borrowed_deletion;
