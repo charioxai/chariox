@@ -20,7 +20,8 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-resize-handle:focus-visible { outline: calc(2 * var(--px)) solid var(--accent); outline-offset: var(--px); }
 .terminal-os .prompt-bar .prompt-box > .prompt-files { height: auto; padding-bottom: var(--size-2); }
 .terminal-os .prompt-bar .prompt-box > .skill-chips { padding: 0 0 var(--size-2); }
-.terminal-os .prompt-bar .prompt-box > .prompt-bar-note { margin: 0; padding: 0; }
+.terminal-os .prompt-bar .prompt-box > .prompt-bar-note { margin: 0; padding: 0; overflow-wrap: anywhere; }
+.terminal-os .prompt-bar .prompt-bar-note.prompt-bar-error { color: var(--danger); font-weight: 500; }
 .terminal-os .prompt-bar .prompt-box > .prompt-composer { grid-column: auto; grid-row: auto; align-self: stretch; width: 100%; min-width: 0; min-height: 0; }
 .terminal-os .prompt-bar .prompt-controls { display: flex; align-items: center; gap: var(--size-4); min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-plus { grid-column: auto; grid-row: auto; flex: 0 0 auto; margin-left: -3px; }
@@ -111,6 +112,8 @@ export const promptBarStyles = `
 .terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls-settings { display: none; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
+.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box:has(> .prompt-bar-note) { flex-wrap: wrap; border-radius: var(--size-16); padding: var(--size-8) var(--size-8) calc(4 * var(--px)); }
+.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box > .prompt-bar-note { order: -2; flex: 0 0 100%; width: 100%; padding: 0 var(--size-4) var(--size-4); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-8); padding: var(--size-10) var(--size-8) var(--size-7) var(--size-12); border-radius: calc(var(--px) * 16); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-6); padding: var(--size-8) var(--size-8) var(--size-6) var(--size-10); border-radius: var(--size-16); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: var(--size-4); width: 100%; }

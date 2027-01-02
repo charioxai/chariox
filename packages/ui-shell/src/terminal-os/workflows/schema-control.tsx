@@ -3,6 +3,8 @@
 import { ActionControl } from "../action-control.js"
 import { DetailsMenu } from "../details-menu.js"
 import { reportUiError } from "../ui-error.js"
+import { formatRollbackReason } from "../data/use-action.js"
+import { workflowRefusal } from "../data/workflow-refusals.js"
 // Port of workflow-schema-ui.js: the prototype's Existing / New / Import controls.
 import { memo, useMemo, useState } from "react"
 import type { RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
@@ -22,7 +24,7 @@ const schemaTemplate = `{
 }`
 
 export const SchemaControl = memo(function SchemaControl({ workflow, label, assigned, controller, assign, notify }: {
-  readonly workflow: RuntimeWorkflowSummary; readonly label: string; readonly assigned: string | null | undefined; readonly controller: WorkflowSession; readonly assign: (id: string | null) => Promise<void>; readonly notify: (notice: string | null) => void
+  readonly workflow: RuntimeWorkflowSummary; readonly label: string; readonly assigned: string | null | undefined; readonly controller: WorkflowSession; readonly assign: (id: string | null) => Promise<void>; readonly notify: (notice: string | null, error?: boolean) => void
 }) {
   const [mode, setMode] = useState("existing")
   const [editing, setEditing] = useState(false)
@@ -54,7 +56,7 @@ export const SchemaControl = memo(function SchemaControl({ workflow, label, assi
   const act = async (action: () => Promise<unknown>) => {
     if (busy) return
     setBusy(true); notify(null)
-    try { await action() } catch (error) { reportUiError("workflow.schema", error) }
+    try { await action() } catch (error) { reportUiError("workflow.schema", error); notify(formatRollbackReason("Couldn’t update this schema", workflowRefusal(error)), true) }
     finally { setBusy(false) }
   }
   // One check serves the Save buttons (disabled while it fails) and Save itself, so a draft that cannot be saved never needs a sentence.
@@ -105,7 +107,7 @@ export const SchemaControl = memo(function SchemaControl({ workflow, label, assi
     {selected || mode === "new" || loaded ? <div className="workflow-node-schema-test"><span>Test payload</span><ActionControl action="workflow.schema"><button type="button" className="button-secondary button-compact" aria-label="Validate test payload" onClick={() => {
       const parsed = mode !== "existing" || editing ? parseWorkflowSchemaJsonc(source) : { ok: true as const, value: selected?.schema }
       notify(null)
-      if (!parsed.ok) { reportUiError("workflow.schema", parsed.message); return }
+      if (!parsed.ok) { reportUiError("workflow.schema", parsed.message); setTestResult(parsed.message); return }
       const result = validateWorkflowPayloadDraft7(parsed.value, sampleValue(parsed.value))
       setTestResult(result.ok ? "Sample matches schema" : result.message)
     }}><Icon name="play" /></button></ActionControl></div> : null}

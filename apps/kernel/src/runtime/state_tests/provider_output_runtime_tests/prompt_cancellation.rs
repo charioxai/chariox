@@ -2999,6 +2999,18 @@ async fn completed_prompt_abort_reports_slow_cleanup_once_across_concurrent_fini
 
     assert_eq!(count_session_notices(&runtime, &session_id, SLOW), 1);
     assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 0);
+    let slow_entries = runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&session_id, Some(&agent_id))
+        .unwrap();
+    assert!(
+        slow_entries.iter().any(|entry| {
+            entry.text.contains(SLOW)
+                && entry.notice_kind == Some(crate::history::RuntimeNoticeKind::Error)
+        }),
+        "slow stop cleanup notice must be visible as Error: {slow_entries:?}"
+    );
 }
 
 #[tokio::test]

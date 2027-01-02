@@ -547,7 +547,7 @@ impl KernelRuntimeState {
                     started.previous_active_run_id.as_deref(),
                 ) {
                     Ok(Some(resumed_run)) => {
-                        owned.record_internal_notice(
+                        owned.record_error_notice(
                             run.session_id(),
                             Some(resumed_run.id()),
                             recipients,

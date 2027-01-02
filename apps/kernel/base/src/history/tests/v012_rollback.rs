@@ -107,10 +107,12 @@ mod v012 {
     }
 }
 
-const REASONS: [SessionHistoryNoticeReason; 3] = [
+const REASONS: [SessionHistoryNoticeReason; 5] = [
     SessionHistoryNoticeReason::AgentDeadlineReached,
     SessionHistoryNoticeReason::SteerUnconfirmed,
     SessionHistoryNoticeReason::PromptUnconfirmed,
+    SessionHistoryNoticeReason::InboxDeferred,
+    SessionHistoryNoticeReason::SudoInboxDeferred,
 ];
 
 fn room() -> (DaemonConfig, RuntimeSession, SessionHistoryStore) {
@@ -200,7 +202,9 @@ fn every_value(session: &RuntimeSession) -> Vec<SessionHistoryEntry> {
         match reason {
             SessionHistoryNoticeReason::AgentDeadlineReached
             | SessionHistoryNoticeReason::SteerUnconfirmed
-            | SessionHistoryNoticeReason::PromptUnconfirmed => {}
+            | SessionHistoryNoticeReason::PromptUnconfirmed
+            | SessionHistoryNoticeReason::InboxDeferred
+            | SessionHistoryNoticeReason::SudoInboxDeferred => {}
         }
         entries.push(notice(session, "every notice reason").with_notice_reason(reason));
     }

@@ -15,7 +15,7 @@ export type SessionHistoryPageEntry = {
 
 export type RuntimeNoticeKind = "status" | "error" | "internal"
 
-export type SessionHistoryNoticeReason = "agent_deadline_reached" | "steer_unconfirmed" | "prompt_unconfirmed"
+export type SessionHistoryNoticeReason = "agent_deadline_reached" | "steer_unconfirmed" | "prompt_unconfirmed" | "inbox_deferred" | "sudo_inbox_deferred"
 
 export type SessionHistoryEntry = {
   agent_id?: string | null

@@ -54,7 +54,7 @@ impl KernelRuntimeState {
             .unwrap_or_default();
         let Some(mut index) = self.owned.next_untried_substitute_index(&agent, &tried)? else {
             if failed_run.turn_substitute().is_some() {
-                self.record_turn_substitute_notice(
+                self.record_turn_substitute_error_notice(
                     session_id,
                     failed_run.id(),
                     no_substitute_left_notice(&failed_label, &reason),
@@ -182,7 +182,7 @@ impl KernelRuntimeState {
             match self.owned.next_untried_substitute_index(&agent, &tried)? {
                 Some(next) => index = next,
                 None => {
-                    self.record_turn_substitute_notice(
+                    self.record_turn_substitute_error_notice(
                         session_id,
                         failed_run.id(),
                         no_substitute_left_notice(&failed_label, &reason),
@@ -227,6 +227,22 @@ impl KernelRuntimeState {
         notice: String,
     ) {
         self.owned.record_internal_notice(
+            session_id,
+            Some(provider_run_id),
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(session_id),
+            notice,
+        );
+    }
+
+    fn record_turn_substitute_error_notice(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+        notice: String,
+    ) {
+        self.owned.record_error_notice(
             session_id,
             Some(provider_run_id),
             self.owned

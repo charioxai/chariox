@@ -88,7 +88,7 @@ export type TerminalOutputEntry = {
   readonly key: string
   readonly role: TerminalOutputRole
   readonly noticeKind?: "status" | "error" | "internal"
-  readonly noticeReason?: "agent_deadline_reached" | "steer_unconfirmed" | "prompt_unconfirmed"
+  readonly noticeReason?: "agent_deadline_reached" | "steer_unconfirmed" | "prompt_unconfirmed" | "inbox_deferred" | "sudo_inbox_deferred"
   readonly agentId: string | null
   turnId?: string
   turnTracking?: "none"

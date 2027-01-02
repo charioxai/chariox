@@ -15,7 +15,11 @@ export { parseRuntimeNoticeKind }
 export type { TerminalRuntimeNoticeEffect }
 
 export function parseRuntimeNoticeReason(value: unknown): SessionHistoryNoticeReason | undefined {
-  return value === "agent_deadline_reached" || value === "steer_unconfirmed" || value === "prompt_unconfirmed"
+  return value === "agent_deadline_reached"
+    || value === "steer_unconfirmed"
+    || value === "prompt_unconfirmed"
+    || value === "inbox_deferred"
+    || value === "sudo_inbox_deferred"
     ? value
     : undefined
 }

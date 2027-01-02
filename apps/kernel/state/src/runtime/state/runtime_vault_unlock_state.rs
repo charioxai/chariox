@@ -428,7 +428,7 @@ impl KernelRuntimeState {
         if card_open {
             return;
         }
-        self.owned.record_internal_notice_for_agent(
+        self.owned.record_error_notice_for_agent(
             session_id,
             None,
             Some(agent_id),

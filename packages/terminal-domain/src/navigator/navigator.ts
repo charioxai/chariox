@@ -1549,7 +1549,8 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     publishAgents()
     publishAssistants()
   })
-  const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, assistants, kernels, schedule, ends: stopEnds })
+  // Read visibleAgents / visibleAssistants so a freshly accepted prompt held working in the UI never looks idle to Stop settlement.
+  const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents: visibleAgents, assistants: visibleAssistants, kernels, schedule, ends: stopEnds })
 
   const requestKernel: Navigator["requestKernel"] = async (kernelId, request, options) => {
     const connection = connections.get(kernelId)
