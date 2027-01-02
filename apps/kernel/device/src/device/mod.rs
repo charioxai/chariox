@@ -851,10 +851,13 @@ impl DeviceServices {
     pub fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
         let prev = self.lock.talk();
         let prev_phase = prev.as_ref().map(|t| lock_talk_phase(Some(t)));
+        let talk_present = talk.is_some();
         let (listening, active) = lock_talk_phase(talk.as_ref());
         if self.lock.set_talk(talk) {
-            // Only rewrite chariox-kiosk-talk-state on phase transitions (never on VU-meter level frames).
-            if prev_phase != Some((listening, active)) {
+            // Rewrite chariox-kiosk-talk-state on phase transitions or when clearing Talk to None
+            // (so dismissing non-listening notices via Close/Stop always publishes talk_pressed_ms: None),
+            // while skipping unchanged VU-meter level frames.
+            if prev_phase != Some((listening, active)) || !talk_present {
                 crate::device_interface::KioskScreenFile::write_talk_state(
                     self.environment.runtime_dir.as_deref(),
                     listening,
