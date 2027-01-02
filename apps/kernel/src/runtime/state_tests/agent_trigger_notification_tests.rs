@@ -4848,3 +4848,115 @@ async fn row_1215_pairing_adopts_notification_sources_and_subscriptions_and_keep
         "pre-pairing owner-action subscription must deliver after pairing: {queued:?}"
     );
 }
+
+#[tokio::test]
+async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
+    use crate::session::{RuntimeProject, RuntimeProjectKind};
+    let rig = rig().await;
+    let owned = &rig.runtime.owned;
+    let directory = crate::test_support::TestTempDir::new("garden");
+    std::fs::write(
+        directory.join("package.json"),
+        r#"{"dependencies":{"pine-kit":"2.4.0"}}"#,
+    )
+    .unwrap();
+    let project = RuntimeProject::new(
+        "garden",
+        "local",
+        directory.to_str().unwrap(),
+        "Garden",
+        RuntimeProjectKind::Named,
+    );
+    owned.session_store.restore_projects(vec![project]);
+    assert!(owned.software_updates_source("guest", "garden").is_err());
+    let source = owned.software_updates_source("local", "garden").unwrap();
+    rig.trigger_on(&source.source_id).await;
+    let release = |name: &str| serde_json::json!({"kind":"release","ecosystem":"npm","package":name,"versions":["2.4.1"]});
+    owned
+        .apply_software_updates("local", &[release("other")])
+        .unwrap();
+    rig.pass().await;
+    assert!(rig.notification_inbox().is_empty());
+    assert!(rig.queued_prompts().is_empty());
+    let warning = serde_json::json!({"kind":"advisory","id":"DEMO-1","modified":"2027-01-01T10:00:00Z",
+        "affected":[{"package":{"ecosystem":"npm","name":"pine-kit"},"range":"< 2.4.1"}]});
+    for (count, fact) in [release("pine-kit"), warning].into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        owned
+            .apply_software_updates("local", std::slice::from_ref(&fact))
+            .unwrap();
+        rig.pass().await;
+        eprintln!(
+            "{} local receipt to queued wake {:?}",
+            fact["kind"],
+            start.elapsed()
+        );
+        assert_eq!(rig.notification_inbox().len(), count + 1);
+        assert_eq!(rig.queued_prompts().len(), 1);
+        owned.apply_software_updates("local", &[fact]).unwrap();
+        rig.pass().await;
+        assert_eq!(rig.notification_inbox().len(), count + 1);
+    }
+}
+
+async fn software_updates_with_missing_first_project(deleted: bool) {
+    use crate::session::{RuntimeProject, RuntimeProjectKind};
+    let rig = rig().await;
+    let owned = &rig.runtime.owned;
+    let dir = crate::test_support::TestTempDir::new("two-projects");
+    let mut order = Vec::new();
+    for id in ["garden", "pond"] {
+        let path = dir.join(id);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(
+            path.join("package.json"),
+            r#"{"dependencies":{"pine-kit":"2.4.0"}}"#,
+        )
+        .unwrap();
+        owned
+            .session_store
+            .restore_projects(vec![RuntimeProject::new(
+                id,
+                "local",
+                path.to_str().unwrap(),
+                id,
+                RuntimeProjectKind::Named,
+            )]);
+        let source = owned.software_updates_source("local", id).unwrap();
+        rig.trigger_on(&source.source_id).await;
+        order.push((source.source_id, id));
+    }
+    // The writer reads sources in source_id order. Fail the first one.
+    order.sort();
+    let first = order[0].1;
+    let disconnected = dir.join("disconnected");
+    if deleted {
+        owned
+            .session_store
+            .delete_project_record(first, "local")
+            .unwrap();
+    } else {
+        std::fs::rename(dir.join(first), &disconnected).unwrap();
+    }
+    let release = serde_json::json!({"kind":"release","ecosystem":"npm","package":"pine-kit","versions":["2.4.1"]});
+    let publish = || owned.apply_software_updates("local", std::slice::from_ref(&release));
+    assert_eq!(publish().is_ok(), deleted);
+    rig.pass().await;
+    assert_eq!(rig.notification_inbox().len(), 1);
+    if !deleted {
+        std::fs::rename(disconnected, dir.join(first)).unwrap();
+    }
+    publish().unwrap();
+    rig.pass().await;
+    assert_eq!(rig.notification_inbox().len(), if deleted { 1 } else { 2 });
+}
+
+#[tokio::test]
+async fn software_updates_skip_a_deleted_project() {
+    software_updates_with_missing_first_project(true).await;
+}
+
+#[tokio::test]
+async fn software_updates_retry_failed_scans_without_starving_other_projects() {
+    software_updates_with_missing_first_project(false).await;
+}

@@ -183,6 +183,11 @@ fn publish_sql(
                     "notification prompt limit" => Some("workflow_notification_prompt_limit"),
                     _ => None,
                 };
+                // An archive can retry the whole batch. Roll back the feed receipt
+                // with its outbox writes instead of losing a warning on a full queue.
+                if source.kind == crate::local::NotificationSourceKind::Feed {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e)));
+                }
                 if let Some(code) = diagnostic {
                     tx.execute("UPDATE workflow_notification_occurrences SET diagnostic=?3 WHERE source_id=?1 AND occurrence_id=?2",params![source.source_id,occurrence_id,code])?;
                     continue;
