@@ -757,11 +757,11 @@ ${contactAvatarStyles}
     height: var(--touch-target);
   }
   .terminal-os .contacts-pill-btn,
-  .terminal-os .contacts-search-field,
   .terminal-os .contacts-favorite-chip {
     min-height: var(--touch-target);
   }
   .terminal-os .contacts-search-field {
+    min-height: calc(var(--touch-target) + var(--px) * 2);
     padding-right: 0;
   }
   .terminal-os .contacts-row {
