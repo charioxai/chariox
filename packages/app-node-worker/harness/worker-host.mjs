@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -1651,6 +1653,10 @@ const tcp = Object.freeze({
       serverName: serverName == null ? null : String(serverName),
     });
   },
+  async connectAccount(input) {
+    requireContract12('tcp');
+    return brokerCall('tcp.connect_account', input);
+  },
   async connectCalendar(input) {
     requireContract12('tcp');
     return brokerCall('tcp.connect_calendar', input);
@@ -1665,9 +1671,9 @@ const tcp = Object.freeze({
     requireContract12('tcp');
     return brokerCallDetached('tcp.sign_in_result', { flowId }).promise;
   },
-  async disconnectCalendar(account, expected) {
+  async revokeAccount(account, expected) {
     requireContract12('tcp');
-    return brokerCall('tcp.disconnect_calendar', { account, expected });
+    return brokerCall('tcp.revoke_account', { account, expected });
   },
   async calendarAccounts() {
     requireContract12('tcp');
@@ -2076,7 +2082,7 @@ const VIRTUAL_MODULES_1_2 = {
   'chariox:app/tcp@1.2.0': {
     prop: 'tcp',
     exports: [
-      'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount', 'calendarAccounts', 'connectCalendar', 'disconnectCalendar',
+      'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount', 'calendarAccounts', 'connectAccount', 'connectCalendar', 'revokeAccount',
       'startSignIn', 'signInResult',
       'write', 'read', 'close', 'createConnection', 'connectTls',
     ],

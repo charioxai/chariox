@@ -281,18 +281,22 @@ export class MailActions {
     // During manual setup Mail registers the new account with this binding next.
     if (current) {
       this.db.updateCalendarBinding(account, current.vaultBindingId, grant.bindingId);
-      this.sync.stopIdle(account);
-      this.sync.startIdle(account);
+      this.sync?.stopIdle?.(account);
+      this.sync?.startIdle?.(account);
       this.recordChange('account_registered', { accountId: account });
     }
     return grant;
   }
 
   mailAccountRegisterPreview(input) {
+    const vaultLabel = String(input?.vaultAccountLabel || '').trim();
+    const vaultEntry = String(input?.vaultCredentialId || '').trim();
     return {
       rows: [
         { label: 'Action', value: this.db.getAccount(input?.id) ? 'Change a mail account' : 'Add a mail account' },
         { label: 'Email', value: clip(String(input?.email || ''), 380) },
+        ...(vaultLabel ? [{ label: 'Name in Vault', value: clip(vaultLabel, 380) }] : []),
+        ...(vaultEntry ? [{ label: 'Vault entry', value: clip(vaultEntry, 380) }] : []),
         { label: 'Incoming server', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
         { label: 'Outgoing server', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
       ],
@@ -418,6 +422,7 @@ export class MailActions {
           provider: a.providerId,
           authKind: a.authKind,
           vaultAccountLabel: a.vaultAccountLabel,
+          vaultBindingId: a.vaultBindingId || '',
           status: a.status,
           lastErrorCode: a.lastErrorCode,
           ...mailServers(a),
@@ -433,12 +438,50 @@ export class MailActions {
   async mailAccountRegister(input) {
     assertSupportedPort(input.imap?.port, 'IMAP');
     assertSupportedPort(input.smtp?.port, 'SMTP');
+    const normalizedEmail = String(input.email).trim().toLowerCase();
     const prev = this.db.getAccount(input.id);
-    // The Vault label is the account's name in Mail: a second mailbox under it would take the place of the first.
-    if (prev && prev.email.toLowerCase() !== String(input.email).trim().toLowerCase()) {
-      throw Object.assign(new Error(`"${prev.vaultAccountLabel}" is already the Vault label of ${prev.email}. Choose another label for ${input.email}.`), { code: 'LABEL_IN_USE' });
+    // The Vault label is the account's name in Mail: no living row with another id may hold it
+    // (whatever its email), and the same id may not be taken over by a different mailbox email.
+    const existingOwner = this.db.listAccounts().find(
+      (a) =>
+        (a.id !== input.id &&
+          (a.id === input.vaultAccountLabel || a.vaultAccountLabel === input.vaultAccountLabel)) ||
+        (a.id === input.id &&
+          String(a.email || '').trim().toLowerCase() !== normalizedEmail),
+    );
+    if (existingOwner) {
+      throw Object.assign(
+        new Error(
+          `"${existingOwner.vaultAccountLabel || input.vaultAccountLabel}" is already the Vault label of ${existingOwner.email}. Choose another label for ${input.email}.`,
+        ),
+        { code: 'LABEL_IN_USE' },
+      );
     }
-    if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
+    const authKind = input.authKind || 'app_password';
+    let vaultBindingId = input.vaultBindingId || '';
+    let calendarDisconnected = false;
+    let disconnectedCalendarHost = '';
+    if (authKind === 'app_password' && !vaultBindingId && typeof this.tcp?.connectAccount === 'function') {
+      const sameOwnerLabel = prev && prev.vaultAccountLabel === input.vaultAccountLabel;
+      const expectedBindingId = sameOwnerLabel
+        ? prev.vaultBindingId || undefined
+        : undefined;
+      const grant = await this.tcp.connectAccount({
+        account: input.vaultAccountLabel,
+        ...(input.vaultCredentialId ? { credential: String(input.vaultCredentialId).trim() } : {}),
+        ...(expectedBindingId !== undefined ? { expectedBindingId } : {}),
+        endpoints: [
+          { host: input.imap.host, port: Number(input.imap.port), starttls: Boolean(input.imap.starttls) },
+          { host: input.smtp.host, port: Number(input.smtp.port), starttls: Boolean(input.smtp.starttls) },
+        ],
+      });
+      vaultBindingId = String(grant?.bindingId || '');
+      if (grant?.calendarDisconnected) {
+        calendarDisconnected = true;
+        disconnectedCalendarHost = String(grant.disconnectedCalendarHost || '');
+      }
+    }
+    if (prev && prev.vaultBindingId && vaultBindingId && prev.vaultBindingId !== vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
     const senderName = sanitizeSenderDisplayName(input.displayName, input.email);
@@ -447,9 +490,9 @@ export class MailActions {
       email: input.email,
       displayName: senderName,
       color: input.color || '#2563eb',
-      authKind: input.authKind || 'app_password',
+      authKind,
       vaultAccountLabel: input.vaultAccountLabel,
-      vaultBindingId: input.vaultBindingId || '',
+      vaultBindingId,
       providerId: input.providerId || 'generic',
       imap: input.imap,
       smtp: input.smtp,
@@ -462,6 +505,12 @@ export class MailActions {
     }
     this.sync?.startIdle?.(account.id);
     this.sync?.startPeriodicPoll?.();
+    const extra = calendarDisconnected
+      ? {
+          calendarDisconnected: true,
+          ...(disconnectedCalendarHost ? { disconnectedCalendarHost } : {}),
+        }
+      : {};
     if (typeof this.sync?.syncAccount === 'function') {
       queueMicrotask(() => {
         syncWhole(this.sync, account.id).catch((err) => {
@@ -472,10 +521,10 @@ export class MailActions {
           );
         });
       });
-      return { account: this.db.getAccount(account.id) ?? account };
+      return { account: this.db.getAccount(account.id) ?? account, ...extra };
     }
     this.recordChange('account_registered', { accountId: account.id });
-    return { account };
+    return { account, ...extra };
   }
 
   mailAccountRemove({ accountId }) {

@@ -177,7 +177,7 @@ impl AppTcpBroker {
             })
     }
 
-    pub async fn disconnect_calendar(&self, params: Value) -> Result<Value, RemoteError> {
+    pub async fn revoke_account(&self, params: Value) -> Result<Value, RemoteError> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -189,28 +189,18 @@ impl AppTcpBroker {
         tokio::task::spawn_blocking(move || {
             this.require_builtin(crate::local::BUILTIN_MAIL_APP_ID)?;
             let inner = &this.inner;
-            let grant = inner
+            inner
                 .store
-                .app_account(&inner.owner, &inner.installation, &account)
+                .app_account_command(
+                    crate::durable_state::app_accounts::AccountCommand::RevokeChecked {
+                        owner: inner.owner.clone(),
+                        installation: inner.installation.clone(),
+                        account: account.clone(),
+                        expected_binding_id: expected,
+                    },
+                )
                 .map_err(|_| unavailable())?;
-            if let Some(binding) =
-                grant.filter(|b| b.credential == "mail-calendar" && b.vault_binding_id == expected)
-            {
-                inner
-                    .store
-                    .app_account_command(
-                        crate::durable_state::app_accounts::AccountCommand::Calendar {
-                            owner: inner.owner.clone(),
-                            installation: inner.installation.clone(),
-                            account: account.clone(),
-                            expected: binding.vault_binding_id,
-                            host: None,
-                            revision: format!("vb-{:016x}", rand::random::<u64>()),
-                        },
-                    )
-                    .map_err(|_| unavailable())?;
-                super::fence_account_streams(&inner.owner, &inner.installation, &account);
-            }
+            super::fence_account_streams(&inner.owner, &inner.installation, &account);
             Ok(json!({}))
         })
         .await

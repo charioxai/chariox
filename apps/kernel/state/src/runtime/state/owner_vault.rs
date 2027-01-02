@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11: owner controls on the canonical Vault registry.
 use super::vault_command::{
     append_extra_target_permissions, entry_with_added_use, entry_with_removed_use, service_host,
@@ -21,7 +23,7 @@ fn failure(message: &str) -> DaemonError {
 
 /// The value to store: a payment card canonically, with its summary in the entry;
 /// every other kind as typed.
-fn owner_value(
+pub(super) fn owner_value(
     entry: &mut UserCredentialConfig,
     value: &str,
 ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
@@ -185,7 +187,7 @@ pub fn owner_credential(
 
 /// The entry with a new Kind and Use, same id and value. Fails with the reason the saved
 /// value cannot serve them.
-fn rekinded_credential(
+pub(super) fn rekinded_credential(
     previous: &UserCredentialConfig,
     label: &str,
     use_binding: VaultUseBinding,
@@ -507,7 +509,7 @@ impl KernelRuntimeState {
     }
 }
 
-fn registered_entry(
+pub(super) fn registered_entry(
     registry: &crate::credential::CharioxCredentialRegistry,
     id: &str,
 ) -> Result<UserCredentialConfig, DaemonError> {
@@ -515,7 +517,7 @@ fn registered_entry(
         .get(id)?
         .ok_or_else(|| failure("This entry is no longer in the Vault."))
 }
-fn vault_key(entry: &UserCredentialConfig) -> Result<&str, DaemonError> {
+pub(super) fn vault_key(entry: &UserCredentialConfig) -> Result<&str, DaemonError> {
     match &entry.source {
         UserCredentialSourceConfig::Vault { key } => Ok(key),
         _ => Err(failure("This entry does not store its value in the Vault.")),

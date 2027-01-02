@@ -59,6 +59,8 @@ export interface AppChromeBridgeCallbacks {
   readonly onClipboardWrite?: (input: unknown) => Promise<unknown>
   /** A file the person saves on click from an App view; unsolicited calls fail with an error and no card. */
   readonly onSaveFile?: (input: unknown) => unknown
+  /** Opens the normal Vault unlock prompt when a trusted App needs an unlocked Vault. */
+  readonly onOpenVault?: () => void
   /** Lets the person choose one of their agents, or asks about the one the App knows; null when they closed it. */
   readonly onPickAgent?: (known?: AppKnownAgent) => Promise<AppPickedAgent | null>
   readonly onPrepareReady?: (input: unknown) => void | Promise<void>
@@ -210,6 +212,10 @@ export function createAppChromeBridge(callbacks: AppChromeBridgeCallbacks): AppC
     if (method === "host.open_link" && callbacks.onOpenLink) return callbacks.onOpenLink(input)
     if (method === "host.clipboard_write" && callbacks.onClipboardWrite) return callbacks.onClipboardWrite(input)
     if (method === "host.save_file" && callbacks.onSaveFile) return callbacks.onSaveFile(input)
+    if (method === "host.open_vault" && callbacks.onOpenVault) {
+      callbacks.onOpenVault()
+      return { ok: true }
+    }
     if (method === "chariox.ui.pickAgent") {
       if (!callbacks.onPickAgent) {
         throw Object.assign(new Error("Only an App from Chariox can ask for one of the person's agents"), { code: "AGENT_PICK_NOT_ALLOWED" })

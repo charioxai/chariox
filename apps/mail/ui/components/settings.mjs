@@ -212,6 +212,16 @@ export function createSettingsController({
     authNote.className = 'setup-manual-note';
 
     const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
+    const appPassword = mkField('App password', 'password', '', 'App password');
+    appPassword.inp.autocomplete = 'off';
+    const vaultEntryField = document.createElement('label');
+    vaultEntryField.className = 'field';
+    vaultEntryField.hidden = true;
+    const vaultEntrySpan = document.createElement('span');
+    vaultEntrySpan.textContent = 'Or use a saved password in Vault';
+    const vaultEntrySel = document.createElement('select');
+    vaultEntrySel.innerHTML = '<option value="">Save the app password above</option>';
+    vaultEntryField.append(vaultEntrySpan, vaultEntrySel);
     const vaultLabel = mkField('Name in Vault', 'text', '', 'my-mail');
 
     const dav = mkField('Calendar server (optional)', 'text', '', 'caldav.icloud.com');
@@ -244,8 +254,10 @@ export function createSettingsController({
     formWrap.append(
       authNote,
       displayName.wrap,
-      vaultLabel.wrap,
       authField,
+      appPassword.wrap,
+      vaultEntryField,
+      vaultLabel.wrap,
       dav.wrap,
       imapRow,
       smtpRow,
@@ -255,6 +267,43 @@ export function createSettingsController({
     let activeCfg = GOOGLE_DEFAULT_CONFIG;
     let activeProviderId = 'google';
     let activeProviderLabel = 'Google';
+    let vaultEntriesLoaded = false;
+    let vaultEntriesCount = 0;
+
+    const loadVaultEntries = async () => {
+      if (vaultEntriesLoaded) return;
+      vaultEntriesLoaded = true;
+      try {
+        const res = await callBackend('chariox.account.vault_entries', {});
+        const entries = Array.isArray(res?.entries) ? res.entries : [];
+        vaultEntriesCount = 0;
+        vaultEntrySel.innerHTML = '<option value="">Save the app password above</option>';
+        for (const entry of entries) {
+          if (!entry?.id) continue;
+          const opt = document.createElement('option');
+          opt.value = String(entry.id);
+          const hostText = Array.isArray(entry.hosts) && entry.hosts.length
+            ? ` (${entry.hosts.map((h) => String(h).replace(/^https?:\/\//i, '')).join(', ')})`
+            : '';
+          opt.textContent = `${entry.name || entry.id}${hostText}`;
+          vaultEntrySel.append(opt);
+          vaultEntriesCount += 1;
+        }
+        vaultEntryField.hidden = authSel.value !== 'app_password' || vaultEntriesCount === 0;
+      } catch {
+        vaultEntriesCount = 0;
+        vaultEntryField.hidden = true;
+      }
+    };
+
+    const syncPasswordMode = () => {
+      const isAppPassword = authSel.value === 'app_password';
+      const usingExisting = Boolean(vaultEntrySel.value);
+      appPassword.wrap.hidden = !isAppPassword || usingExisting;
+      if (usingExisting) appPassword.inp.value = '';
+      vaultEntryField.hidden = !isAppPassword || vaultEntriesCount === 0;
+    };
+    vaultEntrySel.addEventListener('change', syncPasswordMode);
 
     const syncAuthButtons = () => {
       const supportsHostOAuth =
@@ -266,7 +315,11 @@ export function createSettingsController({
       saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
       authNote.textContent = supportsHostOAuth
         ? `Sign in with ${activeProviderLabel} in Browser. Your credentials stay in Chariox Vault.`
-        : 'Use an app password stored in Chariox Vault to connect this account.';
+        : 'Enter your app password below, or use an app password stored in Chariox Vault.';
+      syncPasswordMode();
+      if (authSel.value === 'app_password') {
+        void loadVaultEntries();
+      }
     };
 
     const existingAccountFor = (email) => {
@@ -290,10 +343,16 @@ export function createSettingsController({
       return collision && normalizedEmail ? normalizeAccountSlug(normalizedEmail) : candidate;
     };
 
-    /** Says so when the label belongs to another mailbox, before a sign-in could take that one's place. */
-    const labelIsFree = (email) => {
-      const label = normalizeAccountLabel(vaultLabel.inp.value, 'mail-acct');
-      const owner = (state?.accounts ?? []).find((a) => a.id === label && String(a.email).toLowerCase() !== email.toLowerCase());
+    /** Says so when the label belongs to another mailbox, before a sign-in or password save could take that one's place. */
+    const labelIsFree = (email, candidateLabel = null) => {
+      const label = normalizeAccountLabel(candidateLabel ?? vaultLabel.inp.value, 'mail-acct');
+      const existing = existingAccountFor(email);
+      const targetId = existing?.id || label;
+      const owner = (state?.accounts ?? []).find(
+        (a) =>
+          (a.id !== targetId && (a.id === label || a.vaultAccountLabel === label)) ||
+          (a.id === targetId && String(a.email).toLowerCase() !== email.toLowerCase()),
+      );
       if (!owner) return true;
       errBox.textContent = `"${label}" is already the Vault label of ${owner.email}. Choose another label for ${email}.`;
       manualDetails.open = true;
@@ -385,13 +444,75 @@ export function createSettingsController({
         accountLabelOverride ||
         (rawLabel && rawLabel !== 'mail-acct' ? rawLabel : defaultVaultLabelFor(email));
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
-      // Renew an existing account in place (preserving legacy acc-* IDs, drafts, identities, and grants).
       const id = existing?.id || vaultAccountLabel;
-      if (authSel.value === 'app_password' && dav.inp.value.trim()) {
-        const grant = await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
-        vaultBindingIdOverride = grant.bindingId;
+      const labelConflict = (state?.accounts ?? []).find(
+        (a) =>
+          (a.id !== id && (a.id === vaultAccountLabel || a.vaultAccountLabel === vaultAccountLabel)) ||
+          (a.id === id && String(a.email || '').trim().toLowerCase() !== email.toLowerCase()),
+      );
+      if (labelConflict) {
+        throw Object.assign(
+          new Error(`"${vaultAccountLabel}" is already the Vault label of ${labelConflict.email}. Choose another label for ${email}.`),
+          { code: 'LABEL_IN_USE' },
+        );
       }
-      await callBackend('mail_account_register', {
+      const davHost = authSel.value === 'app_password' ? dav.inp.value.trim() : '';
+      if (davHost && !/^[a-z0-9.-]{1,253}$/i.test(davHost)) {
+        throw Object.assign(new Error('Enter a CalDAV server name without a path.'), { code: 'INVALID_INPUT' });
+      }
+      // Renew an existing account in place (preserving legacy acc-* IDs, drafts, identities, and grants).
+      const imap = {
+        host: imapHost.inp.value.trim(),
+        port: checkImap.port,
+        tls: checkImap.port === 993,
+        starttls: checkImap.port === 143,
+        username: email,
+      };
+      const smtp = {
+        host: smtpHost.inp.value.trim(),
+        port: checkSmtp.port,
+        tls: checkSmtp.port === 465,
+        starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
+        username: email,
+      };
+      let disconnectedCalendarHost = '';
+      if (authSel.value === 'app_password' && !vaultBindingIdOverride) {
+        const typedPassword = appPassword.inp.value;
+        const chosenVaultId = vaultEntrySel.value;
+        if (typedPassword || chosenVaultId) {
+          const sameOwnerLabel = existing && existing.vaultAccountLabel === vaultAccountLabel;
+          const expectedBindingId = sameOwnerLabel
+            ? existing.vaultBindingId || undefined
+            : undefined;
+          try {
+            const saved = await callBackend('chariox.account.save_password', {
+              account: vaultAccountLabel,
+              ...(typedPassword ? { password: typedPassword } : { vaultCredentialId: chosenVaultId }),
+              ...(davHost ? { calendarHost: davHost } : {}),
+              ...(expectedBindingId !== undefined ? { expectedBindingId } : {}),
+              endpoints: [
+                { host: imap.host, port: imap.port, starttls: imap.starttls },
+                { host: smtp.host, port: smtp.port, starttls: smtp.starttls },
+              ],
+            });
+            vaultBindingIdOverride = String(saved?.bindingId || '');
+            if (saved?.calendarDisconnected) {
+              disconnectedCalendarHost = String(saved.disconnectedCalendarHost || '');
+            }
+            appPassword.inp.value = '';
+            vaultEntriesLoaded = false;
+          } catch (err) {
+            if (err?.code === 'vault_locked') {
+              await callBackend('host.open_vault', {}).catch(() => undefined);
+              throw Object.assign(new Error('Vault is locked. Unlock Vault, then press Save account again.'), {
+                code: 'vault_locked',
+              });
+            }
+            throw err;
+          }
+        }
+      }
+      const registered = await callBackend('mail_account_register', {
         id,
         email,
         displayName: displayName.inp.value.trim() || existing?.displayName || '',
@@ -400,23 +521,29 @@ export function createSettingsController({
         vaultAccountLabel,
         vaultBindingId: vaultBindingIdOverride || '',
         // Another server typed in by hand is another provider.
-        providerId: activeCfg.imap?.host === imapHost.inp.value.trim() ? activeCfg.providerId || 'generic' : 'generic',
-        imap: {
-          host: imapHost.inp.value.trim(),
-          port: checkImap.port,
-          tls: checkImap.port === 993,
-          starttls: checkImap.port === 143,
-          username: email,
-        },
-        smtp: {
-          host: smtpHost.inp.value.trim(),
-          port: checkSmtp.port,
-          tls: checkSmtp.port === 465,
-          starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-          username: email,
-        },
+        providerId: activeCfg.imap?.host === imap.host ? activeCfg.providerId || 'generic' : 'generic',
+        imap,
+        smtp,
       });
-      return id;
+      if (!disconnectedCalendarHost && registered?.calendarDisconnected) {
+        disconnectedCalendarHost = String(registered.disconnectedCalendarHost || '');
+      }
+      if (davHost) {
+        try {
+          await callBackend('mail_connect_caldav', { account: id, host: davHost });
+        } catch (calErr) {
+          // Make sure Mail's UI shows the saved account and tells the person clearly what succeeded vs failed.
+          callbacks.onAccountsChanged?.({ added: true, accountId: id });
+          const reason = calErr?.message || 'Could not connect Calendar.';
+          throw Object.assign(
+            new Error(
+              `Mail account ${email} was saved, but Calendar (${davHost}) was not connected: ${reason} Fix the Calendar server or allow it in Vault, then press Save account again.`,
+            ),
+            { code: calErr?.code || 'CALENDAR_CONNECT_FAILED', accountSaved: true, accountId: id },
+          );
+        }
+      }
+      return { accountId: id, disconnectedCalendarHost };
     };
 
     cancelOAuthBtn.addEventListener('click', async () => {
@@ -513,13 +640,18 @@ export function createSettingsController({
               } else if (flow.binding_status === 'bound') {
                 stopOAuthPoll();
                 try {
-                  const accountId = await registerAccount(
+                  const { accountId, disconnectedCalendarHost } = await registerAccount(
                     flow.bound_account?.account || payload.account,
                     flow.bound_account?.vault_binding_id || '',
                   );
                   latestDiscovery = null;
                   waitForServer(accountId, email);
-                  callbacks.onAccountsChanged?.({ added: true, accountId });
+                  callbacks.onAccountsChanged?.({
+                    added: true,
+                    accountId,
+                    email,
+                    ...(disconnectedCalendarHost ? { disconnectedCalendarHost } : {}),
+                  });
                 } catch (regErr) {
                   statusMsg.textContent = '';
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
@@ -562,10 +694,15 @@ export function createSettingsController({
       }
       if (!labelIsFree(email)) return;
       try {
-        const accountId = await registerAccount();
+        const { accountId, disconnectedCalendarHost } = await registerAccount();
         latestDiscovery = null;
         waitForServer(accountId, email);
-        callbacks.onAccountsChanged?.({ added: true, accountId });
+        callbacks.onAccountsChanged?.({
+          added: true,
+          accountId,
+          email,
+          ...(disconnectedCalendarHost ? { disconnectedCalendarHost } : {}),
+        });
       } catch (err) {
         errBox.textContent = err?.message || 'Could not save account.';
       }

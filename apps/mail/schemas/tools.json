@@ -133,6 +133,7 @@
           "color": { "type": "string", "maxLength": 32 },
           "authKind": { "type": "string", "enum": ["app_password", "oauth2"] },
           "vaultAccountLabel": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "vaultCredentialId": { "type": "string", "maxLength": 128 },
           "vaultBindingId": { "type": "string", "maxLength": 64 },
           "providerId": { "type": "string", "maxLength": 64 },
           "imap": {
@@ -270,6 +271,7 @@
           "color": { "type": "string", "maxLength": 32 },
           "authKind": { "type": "string", "enum": ["app_password", "oauth2"] },
           "vaultAccountLabel": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "vaultCredentialId": { "type": "string", "maxLength": 128 },
           "vaultBindingId": { "type": "string", "maxLength": 64 },
           "providerId": { "type": "string", "maxLength": 64 },
           "imap": {
