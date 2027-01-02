@@ -23,16 +23,16 @@ const kernel: OutlineKernel = {
   rooms: [],
 } as unknown as OutlineKernel
 
-test("row 1817: Notification Center cards have uniform height, internal scroll, clear room/machine labels, and plain text without Notice", async t => {
+test("row 1817: Notification Center cards cap height with internal scroll, clear room/machine labels, and plain text without Notice", async t => {
   assert.match(
     notificationCenterStyles,
-    /\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*height:\s*calc\(var\(--ui-text\)\s*\*\s*16\.5\)/,
-    "desktop cards must have a uniform fixed height",
+    /\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*max-height:\s*calc\(var\(--ui-text\)\s*\*\s*16\.5\)/,
+    "desktop cards must cap height at 16.5em",
   )
   assert.match(
     notificationCenterStyles,
-    /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*height:\s*calc\(var\(--ui-text\)\s*\*\s*17\.5\)/,
-    "phone cards must have a uniform fixed height",
+    /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*max-height:\s*calc\(var\(--ui-text\)\s*\*\s*17\.5\)/,
+    "phone cards must cap height at 17.5em",
   )
   assert.match(
     notificationCenterStyles,
@@ -728,4 +728,100 @@ test("a command card leaves out what its command block already says, and keeps w
   const whole = host.querySelector<HTMLElement>('[data-interaction-id="int-odd"]')!
   assert.equal(whole.querySelector(".center-card-message")?.textContent, odd, "a text that is not taken apart is shown as it came")
   assert.equal(whole.dataset.commandApprovalCard, "true", "and its card gets the room of a command card")
+})
+
+test("row 3088: short notice cards hug their content without a forced empty strip while long cards remain capped and scrollable", async t => {
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-grid\s*\{[^}]*align-items:\s*start;/,
+    "card grid must align cards to start so short cards beside taller ones do not stretch with an empty strip",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*height:\s*auto;[^}]*min-height:\s*0;[^}]*max-height:\s*calc\(var\(--ui-text\)\s*\*\s*16\.5\);/,
+    "desktop cards must hug short content while capping tall cards at 16.5em",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;/,
+    "phone flex-column card grid must stretch cards horizontally to full width",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*height:\s*auto;[^}]*min-height:\s*0;[^}]*max-height:\s*calc\(var\(--ui-text\)\s*\*\s*17\.5\);/,
+    "phone cards must hug short content while capping tall cards at 17.5em",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*>\s*\.center-card\s*>\s*\.center-card-message\s*\{[^}]*flex:\s*0\s+1\s+auto;/,
+    "phone card message track must not flex-grow into an empty gap on short notices",
+  )
+
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <div className="center-card-grid">
+        <NoticeRow
+          cardId="n-cal-short"
+          notice={{
+            cardType: "notify_person_notice_origin_agent",
+            agentId: null,
+            agentName: null,
+            title: "Standup Sync",
+            body: "Today 22:07 · Room 4B",
+            link: null,
+            priority: "normal",
+            origin: "app",
+            createdAtMs: Date.now() - 60_000,
+            read: false,
+            seenAtMs: null,
+            folded: 0,
+            action: { kind: "open_app", label: "Open in Calendar", appId: "calendar", installationId: "cal-1" },
+          } as never}
+          origin="Calendar"
+          held={false}
+          onAction={() => {}}
+          onDismiss={() => {}}
+          onOpenLink={() => {}}
+        />
+        <NoticeRow
+          cardId="n-cal-bodyless"
+          notice={{
+            cardType: "notify_person_notice_origin_agent",
+            agentId: null,
+            agentName: null,
+            title: "Standup Sync",
+            body: null,
+            link: null,
+            priority: "normal",
+            origin: "app",
+            createdAtMs: Date.now() - 60_000,
+            read: false,
+            seenAtMs: null,
+            folded: 0,
+            action: { kind: "open_app", label: "Open in Calendar", appId: "calendar", installationId: "cal-1" },
+          } as never}
+          origin="Calendar"
+          held={false}
+          onAction={() => {}}
+          onDismiss={() => {}}
+          onOpenLink={() => {}}
+        />
+      </div>,
+    )
+  })
+
+  const shortCard = host.querySelector<HTMLElement>('[data-card-id="n-cal-short"]')!
+  assert.equal(shortCard.dataset.bodyEmpty, undefined)
+  assert.equal(shortCard.querySelector(".center-card-message")?.textContent, "Today 22:07 · Room 4B")
+
+  const bodylessCard = host.querySelector<HTMLElement>('[data-card-id="n-cal-bodyless"]')!
+  assert.equal(bodylessCard.dataset.bodyEmpty, "true", "tap-action notice without a body must mark data-body-empty so no phantom grid row renders")
+  assert.equal(bodylessCard.querySelector(".center-card-message"), null, "tap-action notice without a body must not render an empty .center-card-message track")
 })
