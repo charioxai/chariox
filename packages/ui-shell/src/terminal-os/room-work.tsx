@@ -4,6 +4,10 @@
 // and the other work the kernel holds for it. A queued prompt can be edited or
 // cancelled; the kernel owns the rest, so those stripes only show it.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { TextAreaField } from "../design-system/TextAreaField.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { reportUiError } from "./ui-error.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { formatRollbackReason, useAction } from "./data/use-action.js"
@@ -239,21 +243,21 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           {banner.outcome ? <span className="work-countdown">{banner.outcome}</span> : null}
           {banner.untilMs !== undefined ? <span className="work-countdown">until {formatSentAt(banner.untilMs, now)}</span> : null}
           {deadline !== undefined ? <span className="work-countdown" title={`${banner.expiresAtMs !== undefined ? "Grant ends" : "Next run"} at ${formatLocaleTime(deadline)}`}>{Math.floor(Math.max(0, deadline - now) / 60000)}:{String(Math.floor(Math.max(0, deadline - now) / 1000) % 60).padStart(2, "0")}</span> : null}
-          {!readOnly && canControlGoal && activeGoal && (activeGoal.state === "blocked" || activeGoal.paused) ? <button type="button" className="button-ghost button-compact" data-action="resume-goal" aria-label={`Resume ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) void goalAction.run("resume", () => navigator.prompts.resumeGoal(agent, activeGoal)) }}>Resume</button> : null}
-          {!readOnly && canControlGoal && activeGoal && !activeGoal.paused && activeGoal.state !== "blocked" ? <button type="button" className="button-ghost button-compact" data-action="pause-goal" aria-label={`Pause ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) void goalAction.run("pause", () => navigator.prompts.pauseGoal(agent, activeGoal)) }}>Pause</button> : null}
-          {!readOnly && canControlGoal && activeGoal ? <><button type="button" className="button-ghost button-compact" data-action="edit-goal" aria-label={`Edit ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) setEditingGoal(banner) }}>Edit</button><button type="button" className="button-ghost button-compact" data-action="cancel-goal" aria-label={`Cancel ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) void goalAction.run("cancel", () => navigator.prompts.cancelGoal(agent, activeGoal)) }}>Cancel</button></> : null}
-          {!readOnly && queued && banner.canSteer ? <ActionControl action="agent.queue"><button type="button" className="button-ghost button-compact" data-action="send-queued-prompt" aria-label={`Steer ${banner.label}`} disabled={disabled} onClick={() => { void steerQueued(queued) }}>Steer</button></ActionControl> : null}
-          {!readOnly && queued && banner.canCancel !== false ? <ActionControl action="agent.queue"><button type="button" className="work-icon-action work-delete" data-action="cancel-queued-prompt" aria-label={`Remove ${banner.label} from the queue`} data-tooltip="Remove from queue" disabled={disabled} onClick={() => { void run(() => navigator.prompts.cancelQueued(agent, queued)) }}><Icon name="close" /></button></ActionControl> : null}
+          {!readOnly && canControlGoal && activeGoal && (activeGoal.state === "blocked" || activeGoal.paused) ? <ActionButton kind="ghost" compact data-action="resume-goal" aria-label={`Resume ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) void goalAction.run("resume", () => navigator.prompts.resumeGoal(agent, activeGoal)) }}>Resume</ActionButton> : null}
+          {!readOnly && canControlGoal && activeGoal && !activeGoal.paused && activeGoal.state !== "blocked" ? <ActionButton kind="ghost" compact data-action="pause-goal" aria-label={`Pause ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) void goalAction.run("pause", () => navigator.prompts.pauseGoal(agent, activeGoal)) }}>Pause</ActionButton> : null}
+          {!readOnly && canControlGoal && activeGoal ? <><ActionButton kind="ghost" compact data-action="edit-goal" aria-label={`Edit ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) setEditingGoal(banner) }}>Edit</ActionButton><ActionButton kind="ghost" compact data-action="cancel-goal" aria-label={`Cancel ${banner.label}`} disabled={disabled || goalAction.busy} onClick={() => { if (!disabled) void goalAction.run("cancel", () => navigator.prompts.cancelGoal(agent, activeGoal)) }}>Cancel</ActionButton></> : null}
+          {!readOnly && queued && banner.canSteer ? <ActionControl action="agent.queue"><ActionButton kind="ghost" compact data-action="send-queued-prompt" aria-label={`Steer ${banner.label}`} disabled={disabled} onClick={() => { void steerQueued(queued) }}>Steer</ActionButton></ActionControl> : null}
+          {!readOnly && queued && banner.canCancel !== false ? <ActionControl action="agent.queue"><ToolbarButton className="work-icon-action work-delete" data-action="cancel-queued-prompt" label={`Remove ${banner.label} from the queue`} data-tooltip="Remove from queue" disabled={disabled} onClick={() => { void run(() => navigator.prompts.cancelQueued(agent, queued)) }}><Icon name="close" /></ToolbarButton></ActionControl> : null}
           {banner.counts ? <span className="work-countdown">{banner.counts}</span> : null}
           {banner.address ? <PhoneLocalButton data-phone-local="copy-trigger-address" type="button" className="button-ghost button-compact" data-action="copy-trigger-address" aria-label={`Copy the address of ${banner.label} ${banner.text}`} data-tooltip="Whoever has the address can use it" onClick={() => { void copyAddress(banner.address!) }}>Copy address</PhoneLocalButton> : null}
-          {!readOnly && banner.address ? <ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="new-trigger-key" aria-label={`New key for ${banner.label} ${banner.text}`} data-tooltip="Make a new address; the old one stops working" onClick={() => { void triggers.newKey(banner.triggerId!) }}>New key</button></ActionControl> : null}
+          {!readOnly && banner.address ? <ActionControl action="agent.trigger"><ActionButton kind="ghost" compact data-action="new-trigger-key" aria-label={`New key for ${banner.label} ${banner.text}`} data-tooltip="Make a new address; the old one stops working" onClick={() => { void triggers.newKey(banner.triggerId!) }}>New key</ActionButton></ActionControl> : null}
           {banner.triggerId ? <span className="work-state" data-trigger-state>{banner.triggerEnabled ? "On" : "Off"}</span> : null}
-          {!readOnly && !phone && banner.visitorAccess ? <ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="address-visitors" aria-haspopup="dialog" aria-expanded={address?.id === banner.id} aria-label={`Visitors of ${banner.text}`} onClick={event => { const anchor = event.currentTarget; setVisitorsOf(open => open?.triggerId === banner.triggerId ? null : { triggerId: banner.triggerId!, anchor }) }}>Visitors</button></ActionControl> : null}
-          {!readOnly && banner.triggerId ? <><ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="toggle-trigger" aria-label={`${banner.triggerEnabled ? "Turn off" : "Turn on"} ${banner.label} ${banner.text}`} disabled={disabled} onClick={() => { if (!disabled) void triggers.toggle(banner.triggerId!, !banner.triggerEnabled) }}>{banner.triggerEnabled ? "Turn off" : "Turn on"}</button></ActionControl><ActionControl action="agent.trigger"><button type="button" className="work-icon-action work-delete" data-action="delete-trigger" aria-label={`Delete ${banner.label} ${banner.text}`} disabled={disabled} onClick={() => { if (!disabled) void triggers.remove(banner.triggerId!) }}><Icon name="trash" /></button></ActionControl></> : null}
-          {banner.processId && banner.waitingSinceMs !== undefined && openMachinesRow && now - banner.waitingSinceMs >= LONG_WAIT_MS ? <><span className="work-countdown">{Math.floor((now - banner.waitingSinceMs) / 60000)} min</span><ActionControl action="room.job"><button type="button" className="work-icon-action" data-action="open-machines-row" aria-label={`Waiting ${Math.floor((now - banner.waitingSinceMs) / 60000)} min: show in Machines`} title="Show in Machines" onClick={() => openMachinesRow(banner.processId!)}><Icon name="desktop" /></button></ActionControl></> : null}
-          {!readOnly && banner.processId && banner.remoteAvailable && processes.available ? <ActionControl action="machine.acquire"><button type="button" className="work-icon-action" data-action="run-queued-job-remotely" aria-label={`Run on a VM now: ${banner.text}`} title="Run it on a VM" disabled={disabled || processes.remote.busy} onClick={() => { if (!disabled) void processes.remote.run(banner.processId!) }}><Icon name="cloud" /></button></ActionControl> : null}
-          {!readOnly && banner.processId ? <ActionControl action="room.job"><button type="button" className="work-icon-action work-delete" data-action="stop-queued-job" aria-label={`Stop ${banner.text}`} title="Stop" disabled={disabled} onClick={() => { if (!disabled) void processes.stop.run(banner.processId!) }}><Icon name="trash" /></button></ActionControl> : null}
-          {!readOnly && banner.revokeId && revokeSudo ? <ActionControl action="room.sudo"><button type="button" className="work-icon-action work-delete" aria-label="Revoke task machine access" title="Delete revokes machine access" disabled={disabled} onClick={() => { void run(() => revokeSudo(banner.revokeId!)) }}><Icon name="trash" /></button></ActionControl> : null}
+          {!readOnly && !phone && banner.visitorAccess ? <ActionControl action="agent.trigger"><ActionButton kind="ghost" compact data-action="address-visitors" aria-haspopup="dialog" aria-expanded={address?.id === banner.id} aria-label={`Visitors of ${banner.text}`} onClick={event => { const anchor = event.currentTarget; setVisitorsOf(open => open?.triggerId === banner.triggerId ? null : { triggerId: banner.triggerId!, anchor }) }}>Visitors</ActionButton></ActionControl> : null}
+          {!readOnly && banner.triggerId ? <><ActionControl action="agent.trigger"><ActionButton kind="ghost" compact data-action="toggle-trigger" aria-label={`${banner.triggerEnabled ? "Turn off" : "Turn on"} ${banner.label} ${banner.text}`} disabled={disabled} onClick={() => { if (!disabled) void triggers.toggle(banner.triggerId!, !banner.triggerEnabled) }}>{banner.triggerEnabled ? "Turn off" : "Turn on"}</ActionButton></ActionControl><ActionControl action="agent.trigger"><ToolbarButton className="work-icon-action work-delete" data-action="delete-trigger" label={`Delete ${banner.label} ${banner.text}`} disabled={disabled} onClick={() => { if (!disabled) void triggers.remove(banner.triggerId!) }}><Icon name="trash" /></ToolbarButton></ActionControl></> : null}
+          {banner.processId && banner.waitingSinceMs !== undefined && openMachinesRow && now - banner.waitingSinceMs >= LONG_WAIT_MS ? <><span className="work-countdown">{Math.floor((now - banner.waitingSinceMs) / 60000)} min</span><ActionControl action="room.job"><ToolbarButton className="work-icon-action" data-action="open-machines-row" label={`Waiting ${Math.floor((now - banner.waitingSinceMs) / 60000)} min: show in Machines`} title="Show in Machines" onClick={() => openMachinesRow(banner.processId!)}><Icon name="desktop" /></ToolbarButton></ActionControl></> : null}
+          {!readOnly && banner.processId && banner.remoteAvailable && processes.available ? <ActionControl action="machine.acquire"><ToolbarButton className="work-icon-action" data-action="run-queued-job-remotely" label={`Run on a VM now: ${banner.text}`} title="Run it on a VM" disabled={disabled || processes.remote.busy} onClick={() => { if (!disabled) void processes.remote.run(banner.processId!) }}><Icon name="cloud" /></ToolbarButton></ActionControl> : null}
+          {!readOnly && banner.processId ? <ActionControl action="room.job"><ToolbarButton className="work-icon-action work-delete" data-action="stop-queued-job" label={`Stop ${banner.text}`} title="Stop" disabled={disabled} onClick={() => { if (!disabled) void processes.stop.run(banner.processId!) }}><Icon name="trash" /></ToolbarButton></ActionControl> : null}
+          {!readOnly && banner.revokeId && revokeSudo ? <ActionControl action="room.sudo"><ToolbarButton className="work-icon-action work-delete" label="Revoke task machine access" title="Delete revokes machine access" disabled={disabled} onClick={() => { void run(() => revokeSudo(banner.revokeId!)) }}><Icon name="trash" /></ToolbarButton></ActionControl> : null}
         </span>
     )
   }
@@ -262,7 +266,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
     const queued = banner.queuedPromptId
     const sending = banner.outcome === "Sending…"
     const refusalNote = !sending && queued ? steerRefusals[queued] : undefined
-    const inspectProps = { type: "button" as const, className: "work-copy", "data-action": "inspect-work", "aria-haspopup": "dialog" as const, "aria-label": `${banner.label}: ${banner.text}`, onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.currentTarget.focus(); inspect(banner.id) } }
+    const inspectProps = { className: "work-copy", "data-action": "inspect-work", "aria-haspopup": "dialog" as const, "aria-label": `${banner.label}: ${banner.text}`, onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.currentTarget.focus(); inspect(banner.id) } }
     return (
       <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id} data-trigger-row={banner.triggerId ? "true" : undefined} data-sending={sending ? "true" : undefined} data-steer-refused={refusalNote ? "true" : undefined}>
         {sending || refusalNote ? null : <span className="work-kind" data-tooltip={kind !== banner.label ? banner.label : undefined}>{kind}</span>}
@@ -273,22 +277,22 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           </div>
         ) : phone ? (
           sending ? <span className="work-copy"><span>{banner.text}</span></span>
-            : queued || inQueue(banner) ? <ActionControl action="agent.queue"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
-            : banner.triggerId ? <ActionControl action="agent.trigger"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
-            : banner.processId ? <ActionControl action="room.job"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
-            : banner.revokeId ? <ActionControl action="room.sudo"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
-            : <PhoneLocalButton data-phone-local="work-inspect" {...inspectProps}><span>{detail && banner.id.startsWith("audit:") ? `${detail}: ${banner.text}` : banner.text}</span><Icon name="chevron" /></PhoneLocalButton>
+            : queued || inQueue(banner) ? <ActionControl action="agent.queue"><OpenArea {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></OpenArea></ActionControl>
+            : banner.triggerId ? <ActionControl action="agent.trigger"><OpenArea {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></OpenArea></ActionControl>
+            : banner.processId ? <ActionControl action="room.job"><OpenArea {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></OpenArea></ActionControl>
+            : banner.revokeId ? <ActionControl action="room.sudo"><OpenArea {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></OpenArea></ActionControl>
+            : <PhoneLocalButton type="button" data-phone-local="work-inspect" {...inspectProps}><span>{detail && banner.id.startsWith("audit:") ? `${detail}: ${banner.text}` : banner.text}</span><Icon name="chevron" /></PhoneLocalButton>
         ) : banner.goal ? (
-          <button type="button" className="work-copy" data-action="inspect-work" aria-haspopup="dialog" aria-label={`Open ${banner.label}: ${banner.text}`} title={banner.need ?? banner.text} onClick={event => { event.currentTarget.focus(); inspect(banner.id) }}>
+          <ToolbarButton className="work-copy" data-action="inspect-work" aria-haspopup="dialog" label={`Open ${banner.label}: ${banner.text}`} title={banner.need ?? banner.text} onClick={event => { event.currentTarget.focus(); inspect(banner.id) }}>
             <span>
               {detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}
               {banner.goal.state === "blocked" && banner.goal.reason ? <span className="work-goal-reason" data-goal-reason> — {banner.goal.reason}</span> : null}
             </span>
-          </button>
+          </ToolbarButton>
         ) : queued && !readOnly ? (
-          <ActionControl action="agent.queue"><button type="button" className="work-copy" data-action="edit-queued-prompt" aria-label={`Edit ${banner.label}: ${banner.text}`} data-tooltip="Edit" disabled={disabled} onClick={() => { if (!disabled) setEditing(banner) }}><span>{banner.text}</span></button></ActionControl>
+          <ActionControl action="agent.queue"><ToolbarButton className="work-copy" data-action="edit-queued-prompt" label={`Edit ${banner.label}: ${banner.text}`} data-tooltip="Edit" disabled={disabled} onClick={() => { if (!disabled) setEditing(banner) }}><span>{banner.text}</span></ToolbarButton></ActionControl>
         ) : inQueue(banner) ? (
-          <ActionControl action="agent.queue"><button type="button" className="work-copy" disabled aria-label={`${banner.label}: ${banner.text}`}><span>{banner.text}</span></button></ActionControl>
+          <ActionControl action="agent.queue"><ToolbarButton className="work-copy" disabled label={`${banner.label}: ${banner.text}`}><span>{banner.text}</span></ToolbarButton></ActionControl>
         ) : (
           <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}</span></span>
         )}
@@ -323,7 +327,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           {selected.goal?.state === "blocked" && selected.goal.reason
             ? <p data-goal-reason>{selected.goal.reason}</p>
             : selected.need && selected.need !== selected.text ? <p>{selected.need}</p> : null}
-          {selected.queuedPromptId && !readOnly && <ActionControl action="agent.queue"><button type="button" className="work-icon-action" data-action="edit-queued-prompt" disabled={disabled} onClick={() => { if (!disabled) setEditing(selected) }}>Edit</button></ActionControl>}
+          {selected.queuedPromptId && !readOnly && <ActionControl action="agent.queue"><OpenArea className="work-icon-action" data-action="edit-queued-prompt" disabled={disabled} onClick={() => { if (!disabled) setEditing(selected) }}>Edit</OpenArea></ActionControl>}
           {workActions(selected)}
           {goalProblem ? <p className="ap-error-final" role="alert" data-goal-problem>{goalProblem}</p> : null}
           {phone && !readOnly && selected.visitorAccess ? <AddressVisitors {...visitors(selected)} /> : null}
@@ -364,10 +368,10 @@ function QueuedPromptEditor({ banner, queuedId, onSave, onDelete, onClose }: { r
     <Overlay label={banner.label} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={onClose}>
       <div data-queued-prompt={queuedId}>
         <div className="app-popup-body">
-          <label className="work-editor-field"><span>Prompt</span><textarea className="ui-textarea" rows={7} onKeyDown={event => { cancelPhoneField(event, () => setPrompt(banner.text)) }} value={prompt} required autoFocus aria-label={`Queued prompt ${queuedId}`} onInput={event => setPrompt(event.currentTarget.value)} /></label>
+          <label className="work-editor-field"><span>Prompt</span><TextAreaField rows={7} onKeyDown={event => { cancelPhoneField(event, () => setPrompt(banner.text)) }} value={prompt} required autoFocus aria-label={`Queued prompt ${queuedId}`} onInput={event => setPrompt(event.currentTarget.value)} /></label>
           <footer className="dialog-actions">
-            {banner.canCancel !== false ? <ActionControl action="agent.queue"><button type="button" className="button-danger dialog-actions-lead" onClick={() => { void onDelete() }}><Icon name="trash" /> Delete</button></ActionControl> : null}
-            <ActionControl action="agent.queue"><button type="button" className="button-inverted" disabled={!prompt.trim()} onClick={() => { void onSave(prompt) }}>Save</button></ActionControl>
+            {banner.canCancel !== false ? <ActionControl action="agent.queue"><ActionButton kind="danger" className="dialog-actions-lead" onClick={() => { void onDelete() }}><Icon name="trash" /> Delete</ActionButton></ActionControl> : null}
+            <ActionControl action="agent.queue"><ActionButton kind="inverted" disabled={!prompt.trim()} onClick={() => { void onSave(prompt) }}>Save</ActionButton></ActionControl>
           </footer>
         </div>
       </div>
@@ -381,10 +385,10 @@ function GoalObjectiveEditor({ banner, goalId, busy, problem, onSave, onClose }:
     <Overlay label="Edit goal" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={onClose}>
       <div data-goal-editor={goalId}>
         <div className="app-popup-body">
-          <label className="work-editor-field"><span>Objective</span><textarea className="ui-textarea" rows={6} onKeyDown={event => { cancelPhoneField(event, () => setObjective(banner.text)) }} value={objective} required autoFocus aria-label="Goal objective" onInput={event => setObjective(event.currentTarget.value)} /></label>
+          <label className="work-editor-field"><span>Objective</span><TextAreaField rows={6} onKeyDown={event => { cancelPhoneField(event, () => setObjective(banner.text)) }} value={objective} required autoFocus aria-label="Goal objective" onInput={event => setObjective(event.currentTarget.value)} /></label>
           <footer className="dialog-actions">
-            <button type="button" className="button-ghost" onClick={onClose}>Cancel</button>
-            <button type="button" className="button-inverted" data-action="save-goal-edit" disabled={busy || !objective.trim()} onClick={() => { void onSave(objective) }}>Save</button>
+            <ActionButton kind="ghost" onClick={onClose}>Cancel</ActionButton>
+            <ActionButton kind="inverted" data-action="save-goal-edit" disabled={busy || !objective.trim()} onClick={() => { void onSave(objective) }}>Save</ActionButton>
           </footer>
           {problem ? <p className="ap-error-final" role="alert" data-goal-problem>{problem}</p> : null}
         </div>
