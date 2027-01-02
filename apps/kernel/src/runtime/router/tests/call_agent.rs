@@ -143,6 +143,109 @@ fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
 }
 
 #[test]
+fn changing_call_agent_to_account_offering_no_models_explains_real_reason() {
+    crate::test_support::isolated_env_test!();
+    let empty_bin = crate::test_support::TestTempDir::new("row1909-no-claude");
+    std::env::set_var("PATH", empty_bin.path());
+    std::env::set_var(
+        "CHARIOX_CLAUDE_BIN",
+        empty_bin.path().join("missing-claude"),
+    );
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+
+    let claude_choice = crate::calls::CallAgentChoice {
+        provider: "claude-p".into(),
+        model: "claude-sonnet-5-5".into(),
+        account_id: None,
+        system_prompt_additions: None,
+    };
+    let error = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(claude_choice),
+        }))
+        .unwrap_err();
+    let crate::DaemonError::RelayTransport { code, message, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(code, "call_agent_not_set_up");
+    assert_eq!(
+        message,
+        "This Claude account offers no models on this phone. Check the account in Accounts or choose another provider in Phone settings."
+    );
+    assert!(!message.contains("free"), "{message}");
+    assert_plain(&message);
+
+    // Failed change must keep the previously working call agent policy intact.
+    let status = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Status,
+        }))
+        .unwrap();
+    let LocalDaemonResponse::Call {
+        result: CallResult::Status { status },
+    } = status
+    else {
+        panic!("{status:?}")
+    };
+    assert_eq!(status.policy.call_agent, Some(stub_choice()));
+}
+
+#[test]
+fn changing_call_agent_while_busy_says_try_again_when_free() {
+    crate::test_support::isolated_env_test!();
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+    let bound = harness.runtime_state().calls().call_agent_ref().unwrap();
+    let room = harness.with_app(|app| app.sessions().get_session(&bound.session_id).unwrap());
+    let busy_claim = harness.with_app(|app| {
+        app.prompt_state_owner()
+            .claim_idle_agent_profile_transition(&room, &bound.agent_id)
+            .unwrap()
+    });
+
+    let updated = crate::calls::CallAgentChoice {
+        provider: "dev-stub".into(),
+        model: "stub-2".into(),
+        account_id: None,
+        system_prompt_additions: None,
+    };
+    let error = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(updated.clone()),
+        }))
+        .unwrap_err();
+    let crate::DaemonError::RelayTransport { code, message, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(code, "call_agent_not_set_up");
+    assert_eq!(
+        message,
+        "The call agent is busy right now. Try again when the agent is free."
+    );
+    assert_plain(&message);
+
+    drop(busy_claim);
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(updated.clone()),
+        }))
+        .unwrap();
+    assert_eq!(
+        harness.runtime_state().calls().policy().call_agent,
+        Some(updated)
+    );
+}
+
+#[test]
 fn call_agent_invalid_saved_rules_warn_until_replaced() {
     crate::test_support::isolated_env_test!();
     let config = phone_config();
