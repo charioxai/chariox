@@ -24,6 +24,7 @@ export const skillsStyles = `
 .terminal-os .skills-detail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--density-gap); }
 .terminal-os .skills-form-title, .terminal-os .skills-detail-head strong, .terminal-os .skills-group-head strong { font-weight: 600; color: var(--ink); }
 .terminal-os .skills-form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--density-gap); align-items: center; margin-top: var(--density-pad-block); }
+.terminal-os .skills-form .skills-form-actions > button[type="submit"] { min-width: 17ch; justify-content: center; }
 .terminal-os .skills-form button[type="submit"].skills-button, .terminal-os .skills-form-actions > .skills-button:first-child:not(:only-child) { border-color: var(--action-fill); background: var(--action-fill); color: var(--action-label); }
 .terminal-os .skills-form button[type="submit"].skills-button:hover:not(:disabled), .terminal-os .skills-form-actions > .skills-button:first-child:not(:only-child):hover:not(:disabled) { opacity: .9; background: var(--action-fill); }
 .terminal-os .skills-note { color: var(--muted); overflow-wrap: anywhere; }
