@@ -11,7 +11,7 @@ import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInk
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
 // moved box) must not flash the bare placeholder.
 const HOLD_MS = 1500
-const MAX_INPLACE_VIDEO_HOLDS = 8
+const MAX_INPLACE_VIDEO_HOLDS = 16
 const INPLACE_BG_PROPS = ['background-image', 'background-repeat', 'background-origin', 'background-clip', 'background-position', 'background-size'] as const
 type SavedBgProp = { value: string; priority: string }
 type SavedBackground = Record<typeof INPLACE_BG_PROPS[number], SavedBgProp>
@@ -57,21 +57,31 @@ const readSavedBackground = (style: CSSStyleDeclaration): SavedBackground => ({
   'background-position': { value: style.getPropertyValue('background-position'), priority: style.getPropertyPriority('background-position') },
   'background-size': { value: style.getPropertyValue('background-size'), priority: style.getPropertyPriority('background-size') },
 })
+const CSS_WIDE_KEYWORD = /^(?:initial|inherit|unset|revert|revert-layer)$/i
+const layerPart = (raw: string, fallback: string): string => {
+  const v = raw.trim()
+  return !v || CSS_WIDE_KEYWORD.test(v) ? fallback : v
+}
 const applyInPlaceHoldStyle = (element: HTMLElement, entry: InPlaceHold): void => {
   const style = element.style
   if (!style?.setProperty) return
   const [padLeft, padTop] = paddingOrigin(element)
   const bx = entry.box.x - padLeft, by = entry.box.y - padTop
   const savedBg = entry.saved['background-image'].value.trim()
-  const hasUnder = Boolean(savedBg) && savedBg.toLowerCase() !== 'none'
+  const hasUnder = Boolean(savedBg) && savedBg.toLowerCase() !== 'none' && !CSS_WIDE_KEYWORD.test(savedBg)
+  let appliedLayered = false
   if (hasUnder) {
     style.setProperty('background-image', `url("${entry.url}"), ${savedBg}`, 'important')
-    style.setProperty('background-repeat', `no-repeat, ${entry.saved['background-repeat'].value || 'no-repeat'}`, 'important')
-    style.setProperty('background-origin', `padding-box, ${entry.saved['background-origin'].value || 'padding-box'}`, 'important')
-    style.setProperty('background-clip', `border-box, ${entry.saved['background-clip'].value || 'border-box'}`, 'important')
-    style.setProperty('background-position', `${bx}px ${by}px, ${entry.saved['background-position'].value || '0% 0%'}`, 'important')
-    style.setProperty('background-size', `${entry.box.width}px ${entry.box.height}px, ${entry.saved['background-size'].value || 'auto'}`, 'important')
-  } else {
+    if ((style.getPropertyValue('background-image') || '').includes(entry.url)) {
+      style.setProperty('background-repeat', `no-repeat, ${layerPart(entry.saved['background-repeat'].value, 'no-repeat')}`, 'important')
+      style.setProperty('background-origin', `padding-box, ${layerPart(entry.saved['background-origin'].value, 'padding-box')}`, 'important')
+      style.setProperty('background-clip', `border-box, ${layerPart(entry.saved['background-clip'].value, 'border-box')}`, 'important')
+      style.setProperty('background-position', `${bx}px ${by}px, ${layerPart(entry.saved['background-position'].value, '0% 0%')}`, 'important')
+      style.setProperty('background-size', `${entry.box.width}px ${entry.box.height}px, ${layerPart(entry.saved['background-size'].value, 'auto')}`, 'important')
+      appliedLayered = true
+    }
+  }
+  if (!appliedLayered) {
     style.setProperty('background-image', `url("${entry.url}")`, 'important')
     style.setProperty('background-repeat', 'no-repeat', 'important')
     style.setProperty('background-origin', 'padding-box', 'important')
@@ -115,7 +125,17 @@ const setInPlaceHold = (element: HTMLElement, url: string, box: { x: number; y: 
   }
   applyInPlaceHoldStyle(element, entry)
 }
-const releaseOverlayPatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
+export const refreshInPlaceHold = (element: HTMLElement): void => {
+  const entry = inPlaceHeld.get(element)
+  if (!entry) return
+  entry.saved = readSavedBackground(element.style)
+  applyInPlaceHoldStyle(element, entry)
+}
+export const inPlaceHoldArea = (element: HTMLElement): number => {
+  const entry = inPlaceHeld.get(element)
+  return entry ? entry.box.width * entry.box.height : 0
+}
+export const releaseOverlayPatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
 export const releasePatch = (element: Element) => { releaseOverlayPatch(element); releaseInPlaceHold(element) }
 const release = releasePatch
 
@@ -922,7 +942,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     }
     validPlacement = true; placeDirty = false; lastPlacedAt = performance.now()
     // A snapshot held from the previous patch goes once this one is placed; a later snapshot is its own.
-    if (!placed) { placed = true; const stale = held.get(element); setTimeout(() => { if (stale && held.get(element) === stale) release(element) }, 120) }
+    if (!placed) { placed = true; const stale = held.get(element); setTimeout(() => { if (stale && held.get(element) === stale) releaseOverlayPatch(element) }, 120) }
   }
   const close = (preserveFrame = false) => {
     if (closed) return
@@ -1089,7 +1109,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       patchMeta.set(snap, { element, owner })
       let key = hold.box.key
       writePatchBox(snap, hold.box)
-      release(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
+      releaseOverlayPatch(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
       correctPatchBox(snap, hold.box)
       const startScrollX = doc.defaultView?.scrollX ?? 0, startScrollY = doc.defaultView?.scrollY ?? 0
       const pinnedBackdrop = isScrollPinnedBackdrop(element)
@@ -1097,14 +1117,14 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         const view = doc.defaultView
         // A retired position:fixed/sticky viewport backdrop's native capture includes page content at its retirement scroll offset;
         // once the viewport scrolls away, release the frozen frame immediately so it never covers later sections.
-        if (pinnedBackdrop && view && (Math.abs((view.scrollX ?? 0) - startScrollX) >= 16 || Math.abs((view.scrollY ?? 0) - startScrollY) >= 16)) { release(element); return }
+        if (pinnedBackdrop && view && (Math.abs((view.scrollX ?? 0) - startScrollX) >= 16 || Math.abs((view.scrollY ?? 0) - startScrollY) >= 16)) { releaseOverlayPatch(element); return }
         const next = snap.isConnected && !coveredByFullscreen(element, owner) ? heldBox() : null
-        if (!next) { release(element); return }
+        if (!next) { releaseOverlayPatch(element); return }
         if (next.box.key === key) return
         key = next.box.key
         writePatchBox(snap, next.box); correctPatchBox(snap, next.box)
       }
-      held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup: watchOverlayMovement(element, doc, owner, follow, false) })
+      held.set(element, { node: snap, timer: setTimeout(() => releaseOverlayPatch(element), HOLD_MS), cleanup: watchOverlayMovement(element, doc, owner, follow, false) })
     } else if (overlay || originalVideo) releaseOverlayPatch(element)
     if (iframe) { iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc') }
     if (shadow) {
@@ -1219,7 +1239,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
           try { presentation.writeFrame(new ownerApi.VideoFrame(repairInput, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
         }
         if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
-        else if (originalVideo) {
+        if (overlay && originalVideo && inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
+        else if (!overlay && originalVideo) {
           if (held.has(element)) releaseOverlayPatch(element)
           if (!workerCallbackRegistered && inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
         }
@@ -1257,7 +1278,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       if(writer)writer.present(presentation, directFrame ? frameInput : paint)
       else (stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack).requestFrame()
       if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
-      else if (originalVideo) {
+      if (overlay && originalVideo && inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
+      else if (!overlay && originalVideo) {
         if (held.has(element)) releaseOverlayPatch(element)
         if (inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
       }

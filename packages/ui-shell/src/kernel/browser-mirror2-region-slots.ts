@@ -36,7 +36,9 @@ function regionVisible(element: Element, owner: Document): boolean {
   return true
 }
 
-const SCROLL_SETTLE_MS = 120
+// Row 3058 / Row 3049: settle time after non-wheel scroll (touch/scrollbar, safe even at 20 fps on a 4x slower phone);
+// wheel glides pass a shorter 32 ms settle because scrollSyncPending() already gates on wheel.hasActive().
+const SCROLL_SETTLE_MS = 64
 
 function scrollAffects(target: Node, element: Element, owner: Document): boolean {
   let at: Element | null = element
