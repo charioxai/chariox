@@ -1106,3 +1106,142 @@ async fn row2348_cold_resolve_session_does_not_clobber_focused_state_in_projecti
     assert!(!listed_only_agent.is_processing());
     assert_eq!(listed_only_agent.state(), crate::agent::AgentState::Focused);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2841_frozen_sqlite_and_fenced_writer_still_serve_read_only_queries_and_return_write_error(
+) {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should bootstrap");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            "workspace-frozen",
+            "worktree-frozen",
+        ))
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-frozen",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should succeed");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 16);
+
+    // Warm projections before freezing the SQLite connection.
+    let list_req = LocalDaemonRequest::ListSessions(ListSessionsRequest);
+    router
+        .dispatch(
+            KernelCommand::from_local_request("cmd-warm-list", None, None, &list_req),
+            list_req.clone(),
+        )
+        .await
+        .expect("warm ListSessions should succeed");
+    let state_req = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+        session_id: session_id.clone(),
+    });
+    router
+        .dispatch(
+            KernelCommand::from_local_request("cmd-warm-state", None, None, &state_req),
+            state_req.clone(),
+        )
+        .await
+        .expect("warm GetSessionState should succeed");
+
+    // Hold the SQLite read connection on an OS thread to simulate frozen-disk pread64/WAL stalls.
+    let store = router.runtime_state().durable_state_store().clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = store
+            .lock_connection("row2841.test_freeze")
+            .expect("lock connection");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().expect("sqlite connection locked");
+
+    // While SQLite reads are blocked, read-only ListSessions and GetSessionState must still
+    // complete promptly via bounded in-memory fallback without starving the 2 Tokio workers.
+    let list_during_freeze = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-frozen-list", None, None, &list_req),
+            list_req.clone(),
+        ),
+    )
+    .await
+    .expect("ListSessions must not hang when SQLite is frozen")
+    .expect("ListSessions must succeed during freeze");
+    assert!(matches!(
+        list_during_freeze,
+        LocalDaemonResponse::SessionsListed { ref sessions }
+            if sessions.iter().any(|item| item.id() == session_id)
+    ));
+
+    let state_during_freeze = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-frozen-state", None, None, &state_req),
+            state_req.clone(),
+        ),
+    )
+    .await
+    .expect("GetSessionState must not hang when SQLite is frozen")
+    .expect("GetSessionState must succeed during freeze");
+    assert!(matches!(
+        state_during_freeze,
+        LocalDaemonResponse::SessionState { ref session, .. } if session.id() == session_id
+    ));
+
+    // After the durable writer times out and fences, read-only probes must still succeed
+    // (never fail with durable_state.fenced) while a write returns an error promptly.
+    router
+        .runtime_state()
+        .durable_state_store()
+        .set_writer_fatal_for_test(true);
+
+    let state_after_fence = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-fenced-state", None, None, &state_req),
+            state_req,
+        ),
+    )
+    .await
+    .expect("GetSessionState must not hang after writer fence")
+    .expect("GetSessionState must still serve in-memory state after writer fence");
+    assert!(matches!(
+        state_after_fence,
+        LocalDaemonResponse::SessionState { ref session, .. } if session.id() == session_id
+    ));
+
+    let prompt_req = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        session_id: session_id.clone(),
+        attachment_id,
+        target_agent_id: Some(agent_id),
+        prompt: "hello frozen disk".to_string(),
+        attachments: Vec::new(),
+    });
+    let write_err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-fenced-prompt", None, None, &prompt_req),
+            prompt_req,
+        ),
+    )
+    .await
+    .expect("SubmitPrompt error must arrive promptly when writer is fenced")
+    .expect_err("SubmitPrompt must fail when durable writer is fenced");
+    assert!(
+        write_err.to_string().contains("durable_state")
+            || write_err.to_string().contains("durable writer")
+            || write_err.to_string().contains("state writer"),
+        "unexpected error: {write_err}"
+    );
+
+    let _ = release_tx.send(());
+    holder.join().expect("release holder");
+}

@@ -36,6 +36,67 @@ fn ensure_projected_workflow_metaagent_scope(
     }
 }
 
+const SESSION_READ_SQLITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+static SESSION_READ_SQLITE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+pub fn projected_session_state_response_in_memory(
+    runtime_state: &KernelRuntimeState,
+    session_projection: &SessionStateProjectionStore,
+    request: &GetSessionStateRequest,
+    caller_user_id: &str,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let agent_activity_revision = session_projection.change_sequence();
+    let mut session = match session_projection.get(&request.session_id) {
+        Some(session) => session,
+        None => runtime_state.session_in_memory_for_read(&request.session_id)?,
+    };
+    let caller_user_id =
+        &runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
+    if !session.has_member(caller_user_id) {
+        return Err(DaemonError::SessionAccessDenied {
+            session_id: session.id().to_string(),
+            user_id: caller_user_id.to_string(),
+        });
+    }
+    let agent_activity =
+        runtime_state.agent_activity_in_memory_for_session(&session, Some(caller_user_id));
+    let room_workflows =
+        crate::runtime::projection::RoomWorkflowInventory::project(&session, caller_user_id);
+    session.apply_projected_agent_activity(&agent_activity);
+    let processes = runtime_state.session_agent_processes(&session);
+    Ok(LocalDaemonResponse::SessionState {
+        room_workflows,
+        viewer_owns_room: false,
+        agent_activity,
+        agent_activity_revision,
+        processes,
+        jobs: Vec::new(),
+        session,
+    })
+}
+
+pub fn projected_list_sessions_response_in_memory(
+    runtime_state: &KernelRuntimeState,
+    session_projection: &SessionStateProjectionStore,
+    caller_user_id: &str,
+) -> LocalDaemonResponse {
+    let sessions = session_projection
+        .list()
+        .unwrap_or_else(|| runtime_state.list_sessions_in_memory());
+    let sessions = sessions
+        .into_iter()
+        .filter(|session| runtime_state.is_room_member(session, caller_user_id))
+        .map(|mut session| {
+            let member =
+                runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
+            let activity = runtime_state.agent_activity_in_memory_for_session(&session, None);
+            session.apply_projected_agent_activity(&activity);
+            session.redacted_for_user(&member)
+        })
+        .collect();
+    LocalDaemonResponse::SessionsListed { sessions }
+}
+
 pub fn projected_session_state_response(
     runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
@@ -194,6 +255,18 @@ pub async fn projected_session_read_response(
             )
             .await
         {
+            if runtime_state
+                .durable_state_store()
+                .require_writer_healthy()
+                .is_err()
+            {
+                return Some(projected_session_state_response_in_memory(
+                    runtime_state,
+                    session_projection,
+                    request,
+                    caller_user_id,
+                ));
+            }
             // A state read while the Room has not changed since an identical one
             // started answers with that one.
             let key = format!(
@@ -205,7 +278,8 @@ pub async fn projected_session_read_response(
                 runtime_state
                     .read_once(key, || {
                         // The build reads the durable store and the process table: it
-                        // runs off the async workers that carry the relay link.
+                        // runs off the async workers that carry the relay link, bounded so
+                        // a frozen volume falls back to in-memory projection instead of stalling.
                         let (runtime_state, session_projection, request, caller_user_id) = (
                             runtime_state.clone(),
                             session_projection.clone(),
@@ -213,21 +287,42 @@ pub async fn projected_session_read_response(
                             caller_user_id.to_string(),
                         );
                         async move {
-                            tokio::task::spawn_blocking(move || {
-                                projected_session_state_response(
+                            let Ok(Ok(permit)) = tokio::time::timeout(
+                                SESSION_READ_SQLITE_TIMEOUT,
+                                SESSION_READ_SQLITE_SLOTS.acquire(),
+                            )
+                            .await
+                            else {
+                                return projected_session_state_response_in_memory(
                                     &runtime_state,
                                     &session_projection,
                                     &request,
                                     &caller_user_id,
-                                )
-                            })
-                            .await
-                            .map_err(|error| {
-                                DaemonError::LocalTransport {
+                                );
+                            };
+                            let (rt, proj, req, caller) = (
+                                runtime_state.clone(),
+                                session_projection.clone(),
+                                request.clone(),
+                                caller_user_id.clone(),
+                            );
+                            let task = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                projected_session_state_response(&rt, &proj, &req, &caller)
+                            });
+                            match tokio::time::timeout(SESSION_READ_SQLITE_TIMEOUT, task).await {
+                                Ok(Ok(result)) => result,
+                                Ok(Err(error)) => Err(DaemonError::LocalTransport {
                                     operation: "read session state",
                                     message: error.to_string(),
-                                }
-                            })?
+                                }),
+                                Err(_) => projected_session_state_response_in_memory(
+                                    &runtime_state,
+                                    &session_projection,
+                                    &request,
+                                    &caller_user_id,
+                                ),
+                            }
                         }
                     })
                     .await,
@@ -235,19 +330,80 @@ pub async fn projected_session_read_response(
         }
     }
     if let LocalDaemonRequest::ResolveSession(request) = request {
-        if let Some(response) = projected_resolve_session_response(
-            runtime_state,
-            session_projection,
-            request,
-            caller_user_id,
-        ) {
+        let (rt, proj, req, caller) = (
+            runtime_state.clone(),
+            session_projection.clone(),
+            request.clone(),
+            caller_user_id.to_string(),
+        );
+        if let Ok(Some(response)) = tokio::task::spawn_blocking(move || {
+            projected_resolve_session_response(&rt, &proj, &req, &caller)
+        })
+        .await
+        {
             return Some(response);
         }
     }
     if matches!(request, LocalDaemonRequest::ListSessions(_)) {
+        if runtime_state
+            .durable_state_store()
+            .require_writer_healthy()
+            .is_err()
+        {
+            return Some(Ok(projected_list_sessions_response_in_memory(
+                runtime_state,
+                session_projection,
+                caller_user_id,
+            )));
+        }
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            SESSION_READ_SQLITE_TIMEOUT,
+            SESSION_READ_SQLITE_SLOTS.acquire(),
+        )
+        .await
+        else {
+            return Some(Ok(projected_list_sessions_response_in_memory(
+                runtime_state,
+                session_projection,
+                caller_user_id,
+            )));
+        };
+        let (rt, proj, caller) = (
+            runtime_state.clone(),
+            session_projection.clone(),
+            caller_user_id.to_string(),
+        );
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let sessions = proj.list().unwrap_or_else(|| {
+                let sessions = rt.list_sessions_for_read();
+                proj.update_list(sessions.clone());
+                sessions
+            });
+            let sessions = sessions
+                .into_iter()
+                .filter(|session| rt.is_room_member(session, &caller))
+                .map(|session| {
+                    let member = rt.room_member_user_id_in(session.owner_user_id(), &caller);
+                    rt.with_live_agent_activity(session)
+                        .redacted_for_user_with_workflow_history(&member, rt.durable_state_store())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LocalDaemonResponse::SessionsListed { sessions })
+        });
         return Some(
-            projected_list_sessions_response(runtime_state, session_projection, caller_user_id)
-                .await,
+            match tokio::time::timeout(SESSION_READ_SQLITE_TIMEOUT, task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(DaemonError::LocalTransport {
+                    operation: "list sessions",
+                    message: error.to_string(),
+                }),
+                Err(_) => Ok(projected_list_sessions_response_in_memory(
+                    runtime_state,
+                    session_projection,
+                    caller_user_id,
+                )),
+            },
         );
     }
     None

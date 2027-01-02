@@ -337,8 +337,27 @@ impl KernelRuntimeState {
         now_ms: u64,
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
         let processes = self.session_processes(session.id());
-        self.agent_activity_projected(session, unread_for_user_id, now_ms, &processes, false)
+        self.agent_activity_projected(session, unread_for_user_id, now_ms, &processes, false, true)
             .expect("blocking projection never fails on process contention")
+    }
+
+    /// Projects agent activity using only in-memory runtime state (no SQLite reads), so
+    /// read-only session queries stay responsive when storage is stalled or fenced.
+    pub fn agent_activity_in_memory_for_session(
+        &self,
+        session: &crate::session::RuntimeSession,
+        unread_for_user_id: Option<&str>,
+    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
+        let processes = self.session_processes(session.id());
+        self.agent_activity_projected(
+            session,
+            unread_for_user_id,
+            crate::session::unix_epoch_ms(),
+            &processes,
+            false,
+            false,
+        )
+        .expect("in-memory projection never fails on process contention")
     }
 
     /// What the agent tree reads of a Room's agents using an already-read process snapshot.
@@ -356,6 +375,7 @@ impl KernelRuntimeState {
             crate::session::unix_epoch_ms(),
             processes,
             nonblocking_processes,
+            true,
         )
     }
 
@@ -383,6 +403,7 @@ impl KernelRuntimeState {
         now_ms: u64,
         processes: &[crate::runtime::process_resources::SessionProcess],
         nonblocking_processes: bool,
+        include_durable_reads: bool,
     ) -> Option<BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>> {
         let prompt_activity = self.owned.prompt_activity.read();
         let active_turns = self.owned.active_turns.snapshot();
@@ -486,22 +507,24 @@ impl KernelRuntimeState {
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);
         self.project_mcp_continuation_activity(session.id(), &mut activity, now_ms);
-        crate::runtime::projection::annotate_waits(
-            &mut activity,
-            processes,
-            &crate::runtime::projection::YieldedSources::of_room(
-                &self.owned.durable_state_store,
-                session.id(),
-                &self.owned.agent_store.get_session_sub_agents(session.id()),
-            ),
-            &crate::runtime::projection::SourceLabels::of_session(session)
-                .with_agents(&self.owned.agent_store.list_agents())
-                .with_kernel_names(
-                    self.owned
-                        .notification_inventory_projection
-                        .kernel_display_names(),
+        if include_durable_reads {
+            crate::runtime::projection::annotate_waits(
+                &mut activity,
+                processes,
+                &crate::runtime::projection::YieldedSources::of_room(
+                    &self.owned.durable_state_store,
+                    session.id(),
+                    &self.owned.agent_store.get_session_sub_agents(session.id()),
                 ),
-        );
+                &crate::runtime::projection::SourceLabels::of_session(session)
+                    .with_agents(&self.owned.agent_store.list_agents())
+                    .with_kernel_names(
+                        self.owned
+                            .notification_inventory_projection
+                            .kernel_display_names(),
+                    ),
+            );
+        }
         crate::runtime::projection::annotate_worker_waits(
             &mut activity,
             &self.owned.agent_run_waiters.awaited(),
@@ -511,12 +534,14 @@ impl KernelRuntimeState {
             session,
             &self.owned.cards_agents_hold([session]),
         );
-        if let Err(error) = crate::runtime::projection::annotate_deadline_ends(
-            &mut activity,
-            &self.owned.durable_state_store,
-            session.id(),
-        ) {
-            tracing::warn!(%error, session_id = session.id(), "could not project stopped agent deadlines");
+        if include_durable_reads {
+            if let Err(error) = crate::runtime::projection::annotate_deadline_ends(
+                &mut activity,
+                &self.owned.durable_state_store,
+                session.id(),
+            ) {
+                tracing::warn!(%error, session_id = session.id(), "could not project stopped agent deadlines");
+            }
         }
         Some(activity)
     }
