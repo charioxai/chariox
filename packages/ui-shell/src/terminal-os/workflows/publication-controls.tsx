@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useState } from "react"
 import { ActionControl } from "../action-control.js"
 import { reportUiError } from "../ui-error.js"
@@ -43,8 +44,8 @@ const PublicationControls = memo(function PublicationControls({ publication, roo
         : <small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small>}
     </span>
     <span>
-      {disabled || appEvents ? null : <ActionControl action="workflow.publication"><button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</button></ActionControl>}
-      {disabled ? null : <ActionControl action="workflow.publication"><button type="button" className="button-secondary button-compact" onClick={() => run(() => workflowOperations(controller, roomId).disablePublication(publication.id))}>Disable</button></ActionControl>}
+      {disabled || appEvents ? null : <ActionControl action="workflow.publication"><ActionButton kind={running ? "secondary" : "inverted"} compact disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</ActionButton></ActionControl>}
+      {disabled ? null : <ActionControl action="workflow.publication"><ActionButton kind="secondary" compact onClick={() => run(() => workflowOperations(controller, roomId).disablePublication(publication.id))}>Disable</ActionButton></ActionControl>}
     </span>
   </div>
 })

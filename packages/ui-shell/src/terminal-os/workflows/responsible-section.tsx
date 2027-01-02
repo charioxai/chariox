@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { NavRowButton } from "../../design-system/NavRowButton.js"
 import { memo, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { roomsOf, type KernelId, type KernelsState, type Navigator, type ResponsibleTarget, type RoomsState, type WorkflowResponsible } from "@chariox/terminal-domain"
 import { readWorkflowResponsible, responsibleRow, responsibleTargetOf } from "@chariox/terminal-domain/workflows"
@@ -61,9 +62,9 @@ export const ResponsibleSection = memo(function ResponsibleSection({ navigator, 
     [asked, askedKernel, askedKernelItem, askedKernelRooms, confirmedRow],
   )
   return <section className="workflow-settings-section workflow-responsible" aria-label="Responsible"><header><span>Responsible</span></header>
-    <ActionControl action="workflow.responsible"><button type="button" className="nav-row nav-row-primary workflow-responsible-row" aria-haspopup="menu" aria-expanded={anchor !== null} data-workflow-responsible={responsible.kind} onClick={event => setAnchor(current => current ? null : event.currentTarget)}>
+    <ActionControl action="workflow.responsible"><NavRowButton className="nav-row-primary workflow-responsible-row" aria-haspopup="menu" aria-expanded={anchor !== null} data-workflow-responsible={responsible.kind} onClick={event => setAnchor(current => current ? null : event.currentTarget)}>
       <span>{name}</span>{place ? <small data-tooltip={place} data-tooltip-overflow>{place}</small> : null}<Icon name="chevron" />
-    </button></ActionControl>
+    </NavRowButton></ActionControl>
     {anchor ? <WorkflowResponsiblePicker anchor={anchor} navigator={navigator} home={kernelId} current={responsibleTargetOf(responsible)} pick={({ target, name: picked }: ResponsiblePick) => { void change.run(target, picked) }} close={() => setAnchor(null)} /> : null}
   </section>
 })
