@@ -1,5 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
+import { SelectField } from "../design-system/SelectField.js"
+import { TextField } from "../design-system/TextField.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ShellLink } from "./shell-link.js"
 import { useCompact } from "./use-compact.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
@@ -184,12 +189,12 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
   }
   const offers = <>
       <h3 className="settings-window-section">Copy login from another machine</h3>
-      <button type="button" className="button-secondary settings-accounts-refresh" data-action="refresh-copy-logins" disabled={!connected} onClick={() => { void copies.refresh().catch(() => notify("Could not refresh available logins. Try again.")) }}>Refresh available logins</button>
+      <ActionButton kind="secondary" className="settings-accounts-refresh" data-action="refresh-copy-logins" disabled={!connected} onClick={() => { void copies.refresh().catch(() => notify("Could not refresh available logins. Try again.")) }}>Refresh available logins</ActionButton>
       {copyState.offers.length === 0 ? <p className="settings-accounts-note">Connect another machine of your account with a signed-in provider to copy its login here.</p> : null}
       {copyState.offers.map(({ offer, status }) => (
-        <button key={`${offer.source_kernel_id}:${offer.provider}:${offer.account_profile}`} type="button" className="nav-row" data-action={status === "waiting" ? "open-copy-vault" : "copy-login"} data-copy-offer={offer.account_profile} disabled={status === "copying" || status === "copied"} onClick={() => { if (status === "waiting") { setCopyList(false); services.openVault(kernel) } else void startCopy(offer) }}>
+        <NavRowButton key={`${offer.source_kernel_id}:${offer.provider}:${offer.account_profile}`} data-action={status === "waiting" ? "open-copy-vault" : "copy-login"} data-copy-offer={offer.account_profile} disabled={status === "copying" || status === "copied"} onClick={() => { if (status === "waiting") { setCopyList(false); services.openVault(kernel) } else void startCopy(offer) }}>
           <Icon name="vault" /><span>{status === "waiting" ? `Waiting for you to unlock the Vault on ${kernel.name}` : status === "copying" ? copyWording.copying : status === "copied" ? copyWording.copied(offer) : copyWording.offer(offer)}</span>
-        </button>
+        </NavRowButton>
       ))}
   </>
   return (
@@ -201,7 +206,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
           <section key={provider} className="settings-account-group" data-account-provider={provider}>
             <header className="settings-account-group-head">
               <h3 className="settings-window-section">{providerLabel(provider)}</h3>
-              <button type="button" className="button-secondary button-compact settings-account-add" data-action="add-account" disabled={!connected || !supported} onClick={() => setDialog({ kind: "add", provider })}><Icon name="plus" /><span>Add account</span></button>
+              <ActionButton kind="secondary" compact className="settings-account-add" data-action="add-account" disabled={!connected || !supported} onClick={() => setDialog({ kind: "add", provider })}><Icon name="plus" /><span>Add account</span></ActionButton>
             </header>
             {waiting ? <div className="settings-account settings-account-placeholder" aria-hidden="true"><span className="settings-account-bar" /></div>
               : accounts.length === 0 && loaded ? <p className="settings-account-empty">No {providerLabel(provider)} accounts yet.</p> : null}
@@ -212,7 +217,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
           </section>
         )
       })}
-      {phone ? <><button type="button" className="nav-row settings-phone-action" data-action="phone-copy-logins" onClick={event => {event.currentTarget.focus(); setCopyList(true)}}><span>Copy login from another machine</span><Icon name="chevron" /></button>
+      {phone ? <><NavRowButton className="settings-phone-action" data-action="phone-copy-logins" onClick={event => {event.currentTarget.focus(); setCopyList(true)}}><span>Copy login from another machine</span><Icon name="chevron" /></NavRowButton>
         {copyList && <Overlay label={`Copy login to ${kernel.name}`} className="phone-service-section settings-window" onClose={() => setCopyList(false)}>{offers}</Overlay>}</> : offers}
       <p className="settings-accounts-note">The default account is used for new agents. Running agents keep their account.</p>
       {menu ? (() => {
@@ -297,12 +302,12 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
               <span className="settings-account-meta">
                 {account.chosen ? <small className="settings-account-default">Default</small> : null}
                 {account.managementUrl ? <ShellLink className="settings-account-management" href={account.managementUrl} target="_blank" rel="noopener noreferrer" title="Open OpenCode Console in your browser to manage usage">Manage usage</ShellLink> : null}
-                {needsSignIn ? <button type="button" className="button-secondary button-compact settings-account-signin" data-action="account-sign-in" disabled={!connected} onClick={onSignIn}>Sign in</button> : null}
+                {needsSignIn ? <ActionButton kind="secondary" compact className="settings-account-signin" data-action="account-sign-in" disabled={!connected} onClick={onSignIn}>Sign in</ActionButton> : null}
               </span>
             ) : null}
           </div>
         </div>
-        <button type="button" className="nav-row-trailing-action" data-action="account-options" aria-haspopup="menu" aria-expanded={open} aria-label={`${label} options`} onClick={event => onMenu(event.currentTarget)}><Icon name="more-vertical" /></button>
+        <ToolbarButton className="nav-row-trailing-action" data-action="account-options" aria-haspopup="menu" aria-expanded={open} label={`${label} options`} onClick={event => onMenu(event.currentTarget)}><Icon name="more-vertical" /></ToolbarButton>
       </div>
       {topAgents.length > 0 ? (
         <ul className="settings-account-top-agents" data-account-top-agents>
@@ -347,18 +352,18 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
       <form data-add-account className="app-popup-body" onSubmit={submit}>
         <div className="room-setup-list">
           <label className="room-setup-row"><span className="room-setup-label">Provider</span>
-            <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
+            <SelectField aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</SelectField></label>
           <label className="room-setup-row"><span className="room-setup-label">Name</span>
-            <input className="ui-input" aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
+            <TextField aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
           <label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
             {methods.length > 1
-              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
+              ? <SelectField aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</SelectField>
               : <span className="settings-account-fixed">{chosen.label}</span>}</label>
         </div>
         {error ? <p className="settings-account-error" role="alert" data-add-account-error>{error}</p> : null}
         <footer className="dialog-actions">
-          <button type="button" className="button-secondary" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" className="button-inverted" disabled={!canSubmit}>{busy ? "Adding…" : error ? "Try again" : "Add & sign in"}</button>
+          <ActionButton kind="secondary" disabled={busy} onClick={onClose}>Cancel</ActionButton>
+          <ActionButton kind="inverted" type="submit" disabled={!canSubmit}>{busy ? "Adding…" : error ? "Try again" : "Add & sign in"}</ActionButton>
         </footer>
       </form>
     </Overlay>
@@ -380,8 +385,8 @@ const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notif
         <p className="settings-account-hint">Chariox deletes the sign-in and account folder it manages here. Linked folders and copies on other machines stay.</p>
         {error ? <p className="settings-account-error" role="alert" data-remove-account-error>{error}</p> : null}
         <footer className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="button" className="button-danger settings-account-remove" data-solid="true" disabled={busy} onClick={remove}><Icon name="trash" /><span>Remove account</span></button>
+          <ActionButton kind="secondary" data-autofocus disabled={busy} onClick={onClose}>Cancel</ActionButton>
+          <ActionButton kind="danger" className="settings-account-remove" data-solid="true" disabled={busy} onClick={remove}><Icon name="trash" /><span>Remove account</span></ActionButton>
         </footer>
       </div>
     </Overlay>
@@ -432,15 +437,15 @@ const LoginDialog = memo(function LoginDialog({ model, account, method: initial,
       <div className="app-popup-body" data-account-login>
         {!started ? (
           <div className="room-setup-list"><label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
-            <select className="ui-select" aria-label="Sign in with" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select></label></div>
+            <SelectField aria-label="Sign in with" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</SelectField></label></div>
         ) : session ? <LoginBody key={attempt} session={session} entries={providerLoginVaultEntries(vaultEntries, providerLoginVaultOrigin(account.provider, method) ?? "")} onSignedIn={signedIn} />
           : startError ? <p role="alert">{startError}</p>
             : <LoginWaiting text="Starting sign-in…" />}
         <footer className="dialog-actions">
           {session ? <SessionActions session={session} provider={account.provider} onClose={close} onRetry={retry} />
-            : startError ? <><button type="button" className="button-secondary" onClick={close}>Close</button><button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={retry}>Retry</button></>
-              : <button type="button" className="button-secondary" data-autofocus onClick={close}>Cancel</button>}
-          {!started ? <button type="button" className="button-inverted" data-autofocus onClick={() => setStarted(true)}>Sign in</button> : null}
+            : startError ? <><ActionButton kind="secondary" onClick={close}>Close</ActionButton><ActionButton kind="inverted" data-autofocus data-action="retry-provider-sign-in" onClick={retry}>Retry</ActionButton></>
+              : <ActionButton kind="secondary" data-autofocus onClick={close}>Cancel</ActionButton>}
+          {!started ? <ActionButton kind="inverted" data-autofocus onClick={() => setStarted(true)}>Sign in</ActionButton> : null}
         </footer>
       </div>
     </Overlay>
@@ -454,8 +459,8 @@ const SessionActions = memo(function SessionActions({ session, provider, onClose
     ? (provider === "antigravity" ? "Use a different Google account" : "Use a different account")
     : "Retry"
   return <>
-    <button type="button" className="button-secondary" data-autofocus={!failed || undefined} onClick={onClose}>{state.phase === "running" ? "Cancel" : "Close"}</button>
-    {failed ? <button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={onRetry}>{retryLabel}</button> : null}
+    <ActionButton kind="secondary" data-autofocus={!failed || undefined} onClick={onClose}>{state.phase === "running" ? "Cancel" : "Close"}</ActionButton>
+    {failed ? <ActionButton kind="inverted" data-autofocus data-action="retry-provider-sign-in" onClick={onRetry}>{retryLabel}</ActionButton> : null}
   </>
 })
 
@@ -501,18 +506,18 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
     <>
       {state.url ? <div className="settings-account-login-links">
         <ShellLink className="button-inverted" href={state.url} target="_blank" rel="noopener noreferrer" data-action="open-provider-sign-in"><Icon name="popout" /><span>Open provider sign-in</span></ShellLink>
-        <button type="button" className="button-secondary" data-action="copy-provider-sign-in" onClick={() => {
+        <ActionButton kind="secondary" data-action="copy-provider-sign-in" onClick={() => {
           void (async () => { try { await navigator.clipboard.writeText(state.url!); setFeedback("Link copied.") } catch (error) { reportUiError("accounts.copy-link", error) } })()
-        }}>Copy link</button>
+        }}>Copy link</ActionButton>
       </div> : null}
       {feedback ? <p className="settings-account-hint" role="status">{feedback}</p> : null}
       {state.userCode ? <p>Enter this code there: <code>{state.userCode}</code></p> : null}
       {session.login.provider === "opencode" && providerLoginMenuText(state.output) ? <pre className="settings-account-output" aria-label="Sign-in choices">{providerLoginMenuText(state.output)}</pre> : null}
-      {state.input ? <form className="settings-account-input" onSubmit={send}><input className="ui-input" type="password" autoComplete="off" aria-label={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} value={input} onChange={event => setInput(event.target.value)} /><button type="submit" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button></form> : null}
+      {state.input ? <form className="settings-account-input" onSubmit={send}><input className="ui-input" type="password" autoComplete="off" aria-label={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} value={input} onChange={event => setInput(event.target.value)} /><ActionButton kind="inverted" type="submit" className="settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</ActionButton></form> : null}
       {state.input && entries.length > 0 ? <form className="settings-account-input" onSubmit={useEntry}>
-        <select className="ui-select" aria-label="Use a Vault entry" value={selectedEntry?.id ?? ""} disabled={checking} onChange={event => setEntryId(event.target.value)}>
-          <option value="">Use a Vault entry</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
-        <button type="submit" className="button-inverted settings-account-send" disabled={checking || !selectedEntry} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Use"}</button></form> : null}
+        <SelectField aria-label="Use a Vault entry" value={selectedEntry?.id ?? ""} disabled={checking} onChange={event => setEntryId(event.target.value)}>
+          <option value="">Use a Vault entry</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</SelectField>
+        <ActionButton kind="inverted" type="submit" className="settings-account-send" disabled={checking || !selectedEntry} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Use"}</ActionButton></form> : null}
       {state.error ? <p role="alert">{state.error}</p> : null}
       {checking
         ? <LoginWaiting text="Checking sign-in…" />
