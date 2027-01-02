@@ -182,7 +182,11 @@ The private lifecycle exchange is:
    pending readiness wait. A replacement uses a new host/window/port.
 
 The App iframe has `sandbox="allow-scripts"`, no same-origin, popup, top
-navigation, form or download grant, and no referrer. Permissions Policy denies
+navigation, form or download grant, and no referrer. The bootstrap forwards
+a submit button click or implicit Enter to the App as a local, cancelable
+`submit` event after validation. The browser never needs permission to send
+the form. Both host and App document keep `form-action 'none'`.
+Permissions Policy denies
 camera, microphone, geolocation, display capture, payment and device APIs. Its
 origin is opaque. Before any publisher code, the trusted bootstrap installs
 non-configurable fences for WebRTC aliases, WebTransport and IndexedDB. It

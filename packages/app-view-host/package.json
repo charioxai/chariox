@@ -4,5 +4,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "devDependencies": { "playwright-core": "1.63.0" },
   "scripts": { "test": "node --test --test-concurrency=1 test/*.test.mjs" }
 }
