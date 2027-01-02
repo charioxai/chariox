@@ -84,6 +84,7 @@ test('Row 1449: Mirror2RegionSlots skips compositedSize layout reads for off-scr
 
     // Now suspend v-on for scroll and deliver 5 more style deltas while scroll-suspended.
     slots.suspendForScroll(document, 120)
+    const onPublishedWhileSuspended = latestSlots.some(s => s.region_id === 'on')
     onRectCalls = 0
     for (let seq = 12; seq <= 16; seq++) {
       slots.apply(pkt(seq, false, [{ op: 'attr', id: 'other', name: 'class', value: `s-${seq}` }]))
@@ -114,6 +115,7 @@ test('Row 1449: Mirror2RegionSlots skips compositedSize layout reads for off-scr
       offRectCallsDuringDeltas,
       onRectCallsDuringDeltas,
       onRectCallsWhileSuspended,
+      onPublishedWhileSuspended,
       offRectCallsAfterOffscreenStyle,
       offSlotSize: offSlot ? [...offSlot.size] : null,
       offSlotComposited: offSlot?.composited ? [...offSlot.composited] : null,
@@ -122,6 +124,7 @@ test('Row 1449: Mirror2RegionSlots skips compositedSize layout reads for off-scr
 
   assert.equal(out.offRectCallsDuringDeltas, 0, `off-screen video must not trigger getBoundingClientRect on style/class deltas (got ${out.offRectCallsDuringDeltas})`)
   assert.equal(out.onRectCallsWhileSuspended, 0, `scroll-suspended video must not trigger getBoundingClientRect on style/class deltas (got ${out.onRectCallsWhileSuspended})`)
+  assert.equal(out.onPublishedWhileSuspended, true, 'non-composited <video> without controls must stay published while scrolling')
   assert.equal(out.offRectCallsAfterOffscreenStyle, 0, `off-screen style change must stay deferred until visible (got ${out.offRectCallsAfterOffscreenStyle})`)
   assert.ok(out.onRectCallsDuringDeltas > 0, 'active visible video still updates on style deltas')
   assert.deepEqual(out.offSlotComposited, [360, 210], `scaled off-screen video must measure composited size [360, 210] when scrolled into view: ${JSON.stringify(out)}`)

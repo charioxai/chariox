@@ -433,6 +433,13 @@ export class Mirror2Regions {
             verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
             return true;
           }
+          if(display?.isFullElementDirect&&!now.composited&&!measured.composited&&same(now.viewport,measured.viewport)&&
+            Math.abs(now.box[2]-measured.box[2])<=1+1e-6&&Math.abs(now.box[3]-measured.box[3])<=1+1e-6&&
+            now.rect.width>=2&&now.rect.height>=2){
+            measured=now;
+            verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
+            return true;
+          }
         } catch {}
         leaseMoved++;scrollPinned=false;display?.endLease?.();return false;
       };

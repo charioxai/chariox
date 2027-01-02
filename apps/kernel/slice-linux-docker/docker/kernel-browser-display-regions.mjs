@@ -215,6 +215,14 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
    const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
    return subscribeScreencastRegion(host,command,scope,signal,{Screencast:Screencast??ScreencastRegionCapture});
   }
+  if(Capture===NativeWindowRegionCapture&&process.env.CHARIOX_BROWSER_DIRECT_VIDEO!=='0'){
+   const {tryDirectVideoRegion}=await import('./kernel-browser-screencast-region.mjs');
+   const direct=await tryDirectVideoRegion(host,command,scope,signal);
+   if(direct){
+    if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+    return direct;
+   }
+  }
   const {kind,...reference}=target;
   try {
    mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
