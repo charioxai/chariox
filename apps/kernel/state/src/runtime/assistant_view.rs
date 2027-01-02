@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1134: what every client shows of an assistant, read from the hidden Room of its thread.
 use crate::local::{AssistantActivity, AssistantThread, AssistantView};
-use crate::session::RuntimeSession;
+use crate::session::{AgentLiveStatus, RuntimeSession};
 
 /// The view of the assistant whose thread `room` hosts; none for any other Room.
 pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<AssistantView> {
@@ -11,13 +11,15 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         .agents()
         .iter()
         .find(|agent| room.is_assistant_agent(agent))?;
-    let working = room
-        .prompt_states()
-        .get(agent.id())
-        .is_some_and(|state| state.active_prompt().is_some());
-    // Row 2995: one rule for Room agents and Assistants — working wins while a turn runs,
-    // and only the assistant agent's own waits/wakes/cards mark it Waiting.
-    let waiting = !working && room.agent_is_waiting(agent.id());
+    // One rule for Room agents and Assistants. `agent_live_status` already suppresses held
+    // pending wakes on `AgentState::Error` while preserving real live waits (cards, timers,
+    // running children, watched processes), matching `origin/main` because `AssistantActivity`
+    // has no `Error` variant.
+    let activity = match room.agent_live_status(agent.id()) {
+        AgentLiveStatus::Working => AssistantActivity::Working,
+        AgentLiveStatus::Waiting => AssistantActivity::Waiting,
+        AgentLiveStatus::Inactive => AssistantActivity::Idle,
+    };
     Some(AssistantView {
         assistant_id: assistant.assistant_id.clone(),
         name: assistant.name.clone(),
@@ -32,13 +34,7 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
             agent_id: agent.id().to_owned(),
         },
         machine_alias: machine_alias.to_owned(),
-        activity: if working {
-            AssistantActivity::Working
-        } else if waiting {
-            AssistantActivity::Waiting
-        } else {
-            AssistantActivity::Idle
-        },
+        activity,
         created_at_ms: room.created_at_ms(),
     })
 }
@@ -237,6 +233,56 @@ mod tests {
             assistant_view_of(&room, "mac").unwrap().activity,
             AssistantActivity::Waiting,
             "card interactions mark the Assistant as Waiting"
+        );
+    }
+
+    #[test]
+    fn errored_assistant_with_queued_prompt_or_pending_wake_stays_idle() {
+        let mut room = assistant_room_with_agent();
+        let mut agents = room.agents().to_vec();
+        agents[0].set_state(crate::agent::AgentState::Error);
+        room.set_agents(agents);
+        room.mirror_agent_prompt_state(
+            "agent-asst",
+            None,
+            std::collections::VecDeque::from([crate::session::PromptQueueItem::new(
+                "queued-after-err",
+                "att-1",
+                "agent-asst",
+                "follow-up",
+                crate::session::PromptStatus::Queued,
+            )]),
+        );
+        room.set_inbox_delivery_agents(
+            std::collections::BTreeSet::from(["agent-asst".to_string()]),
+            std::collections::BTreeSet::new(),
+        );
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Idle,
+            "failed assistant with queued prompt or pending wake must not show Working or Waiting"
+        );
+
+        // A real live wait (open question card) on an errored Assistant must still report Waiting.
+        room.add_interaction_fixture(
+            crate::session::RuntimeInteraction::new(
+                "card-err-1",
+                "agent-asst",
+                crate::session::RuntimeInteractionKind::Choice,
+                crate::session::RuntimeInteractionLevel::Warning,
+                Some("Approve?".into()),
+                "Need your answer",
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .with_card_type("question"),
+        );
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Waiting,
+            "errored assistant with a live question card must still report Waiting"
         );
     }
 }

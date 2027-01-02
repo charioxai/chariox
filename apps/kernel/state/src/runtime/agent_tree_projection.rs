@@ -58,8 +58,11 @@ fn node_state(
     {
         Some(PromptStatus::Dispatching) => AgentTreeState::Starting,
         Some(PromptStatus::Running | PromptStatus::Cancelling) => AgentTreeState::Running,
-        _ if room.agent_is_waiting(agent.id()) => AgentTreeState::Waiting,
-        _ => AgentTreeState::Idle,
+        _ => match room.agent_live_status(agent.id()) {
+            crate::session::AgentLiveStatus::Working => AgentTreeState::Starting,
+            crate::session::AgentLiveStatus::Waiting => AgentTreeState::Waiting,
+            crate::session::AgentLiveStatus::Inactive => AgentTreeState::Idle,
+        },
     }
 }
 

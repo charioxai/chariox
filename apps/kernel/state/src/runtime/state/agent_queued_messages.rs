@@ -21,15 +21,68 @@ pub fn started_note(agent: &str) -> String {
     format!("{agent} was idle with nothing armed, so this message starts its turn now; no urgent flag needed")
 }
 
+/// Room-level inbox projection read in one query for session snapshots.
+pub struct RoomInboxProjection {
+    pub queued_messages: Vec<QueuedAgentMessage>,
+    pub pending_wakes: BTreeSet<String>,
+    pub submitting_inbox: BTreeSet<String>,
+}
+
 impl KernelRuntimeOwnedState {
+    /// Reads the room's queued messages together with the sets of agents that have a pending
+    /// non-quiet wake or an in-flight `submitting` inbox delivery in one single DB query.
+    pub fn room_inbox_snapshot_of(&self, room: &str) -> Result<RoomInboxProjection, DaemonError> {
+        let submit_epoch = self.provider_store.structured_submit_epoch();
+        let raw = self.durable_state_store.agent_room_inbox_snapshot(
+            room,
+            submit_epoch,
+            self.kernel_started_at_ms,
+        )?;
+        let queued_messages = self.format_queued_agent_messages(&raw.queued_messages);
+        Ok(RoomInboxProjection {
+            queued_messages,
+            pending_wakes: raw.agents_with_pending_wakes,
+            submitting_inbox: raw.agents_with_submitting_inbox,
+        })
+    }
+
+    pub fn room_inbox_and_wakes_snapshot_of(
+        &self,
+        room: &str,
+        now: u64,
+    ) -> Result<(RoomInboxProjection, Vec<ledger::AgentWake>), DaemonError> {
+        let submit_epoch = self.provider_store.structured_submit_epoch();
+        let (raw, wakes) = self
+            .durable_state_store
+            .agent_room_inbox_and_wakes_snapshot(
+                room,
+                submit_epoch,
+                self.kernel_started_at_ms,
+                now,
+            )?;
+        let queued_messages = self.format_queued_agent_messages(&raw.queued_messages);
+        Ok((
+            RoomInboxProjection {
+                queued_messages,
+                pending_wakes: raw.agents_with_pending_wakes,
+                submitting_inbox: raw.agents_with_submitting_inbox,
+            },
+            wakes,
+        ))
+    }
+
     /// The room's queued messages as the person's queue shows them.
     pub fn queued_agent_messages_of(
         &self,
         room: &str,
     ) -> Result<Vec<QueuedAgentMessage>, DaemonError> {
-        let mut shown = std::collections::HashMap::<&str, usize>::new();
         let queued = self.durable_state_store.agent_queued_messages(room, None)?;
-        Ok(queued
+        Ok(self.format_queued_agent_messages(&queued))
+    }
+
+    fn format_queued_agent_messages(&self, queued: &[InboxEvent]) -> Vec<QueuedAgentMessage> {
+        let mut shown = std::collections::HashMap::<&str, usize>::new();
+        queued
             .iter()
             .filter(|event| {
                 let count = shown.entry(event.agent_id.as_str()).or_default();
@@ -46,7 +99,7 @@ impl KernelRuntimeOwnedState {
                     truncated: text.chars().nth(PREVIEW_LIMIT).is_some(),
                 }
             })
-            .collect())
+            .collect()
     }
 
     fn queued_message_sender(&self, event: &InboxEvent) -> String {

@@ -36,11 +36,12 @@ fn continues_catalog_task(prompt: &PromptQueueItem) -> bool {
 /// Row 865: an owner-resumed task continuation runs ahead of any successor that was held in the
 /// queue while the task waited on its owner.
 fn continues_owner_resumed_task(prompt: &PromptQueueItem) -> bool {
-    crate::durable_state::agent_lifecycle::goals::is_owner_resume_prompt_id(prompt.id())
+    (crate::durable_state::agent_lifecycle::goals::is_owner_resume_prompt_id(prompt.id())
         && prompt.durable_operation_id() == Some(prompt.id())
         && prompt
             .durable_operation_fingerprint()
-            .is_some_and(|fingerprint| fingerprint.starts_with("task:"))
+            .is_some_and(|fingerprint| fingerprint.starts_with("task:")))
+        || crate::session::is_usage_resume_prompt_id(prompt.id())
 }
 
 pub fn prompt_claims_provider_run(

@@ -3,6 +3,139 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
+/// Single-query snapshot of a Room's open inbox rows needed for status and queue projection.
+#[derive(Debug, Default)]
+pub struct RoomInboxSnapshot {
+    pub queued_messages: Vec<InboxEvent>,
+    /// Agents with a pending non-quiet wake/urgent inbox row that will start a turn.
+    pub agents_with_pending_wakes: std::collections::BTreeSet<String>,
+    /// Agents with an in-flight `submitting` inbox delivery whose turn start is underway.
+    pub agents_with_submitting_inbox: std::collections::BTreeSet<String>,
+}
+
+fn room_inbox_snapshot_in(
+    db: &Connection,
+    room: &str,
+    current_submit_epoch: u64,
+    kernel_started_at_ms: u64,
+) -> Result<RoomInboxSnapshot, DaemonError> {
+    let mut q = db
+        .prepare_cached(&format!(
+            "SELECT sequence,agent_id,source_id,occurrence_id,payload,
+                CASE
+                    WHEN json_extract(payload,'$.state')='submitting' AND json_extract(payload,'$.target_prompt_id') IS NULL THEN 1
+                    WHEN json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) THEN 2
+                    WHEN {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) THEN 3
+                    ELSE 0
+                END AS bucket
+             FROM agent_inbox
+             WHERE room_id=?1
+               AND {OPEN_INBOX_PREDICATE}
+               AND json_valid(payload)
+               AND (
+                   (json_extract(payload,'$.state')='submitting' AND json_extract(payload,'$.target_prompt_id') IS NULL)
+                   OR (json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}))
+                   OR ({QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))
+               )
+             ORDER BY sequence"
+        ))
+        .map_err(sql)?;
+    let rows = q
+        .query_map(params![room], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(sql)?;
+    let mut snapshot = RoomInboxSnapshot::default();
+    for row in rows {
+        let (seq, agent_id, source, id, payload, bucket) = row.map_err(sql)?;
+        match bucket {
+            1 => {
+                let event = decode_inbox(seq, room, &agent_id, &source, &id, &payload)?;
+                let in_current_run = match event.submit_epoch {
+                    Some(epoch) if epoch != 0 => epoch == current_submit_epoch,
+                    _ => event
+                        .attempted_at_ms
+                        .is_some_and(|at| at >= kernel_started_at_ms),
+                };
+                if in_current_run {
+                    snapshot.agents_with_submitting_inbox.insert(agent_id);
+                } else {
+                    snapshot.agents_with_pending_wakes.insert(agent_id);
+                }
+            }
+            2 => {
+                let event = decode_inbox(seq, room, &agent_id, &source, &id, &payload)?;
+                // A brand-new urgent message or after-turn detached wake starts a turn
+                // immediately rather than waiting on an external event; classifying it as
+                // `submitting` avoids a brief `Waiting` flash (or `Inactive` behind an older
+                // Blocked task) between admission and `Operation::TryAttempt`.
+                let fresh_turn_starting_wake = ((event.kind == "message" && event.urgent)
+                    || event.payload["after_turn"] == true)
+                    && event.target_prompt_id.is_none()
+                    && event.attempted_at_ms.is_none()
+                    && event
+                        .arrived_at_ms
+                        .is_some_and(|at| at >= kernel_started_at_ms);
+                if fresh_turn_starting_wake {
+                    snapshot.agents_with_submitting_inbox.insert(agent_id);
+                } else {
+                    snapshot.agents_with_pending_wakes.insert(agent_id);
+                }
+            }
+            3 if snapshot.queued_messages.len() < INBOX_PAGE => {
+                snapshot
+                    .queued_messages
+                    .push(decode_inbox(seq, room, &agent_id, &source, &id, &payload)?);
+            }
+            _ => {}
+        }
+    }
+    if !snapshot.agents_with_pending_wakes.is_empty()
+        || !snapshot.agents_with_submitting_inbox.is_empty()
+    {
+        let mut latest_task = db
+            .prepare_cached(
+                "SELECT task_id,prompt_id,payload FROM agent_tasks \
+                 WHERE room_id=?1 AND agent_id=?2 \
+                 ORDER BY rowid DESC LIMIT 1",
+            )
+            .map_err(sql)?;
+        let candidates: Vec<String> = snapshot
+            .agents_with_pending_wakes
+            .union(&snapshot.agents_with_submitting_inbox)
+            .cloned()
+            .collect();
+        for agent_id in candidates {
+            let is_owner_stopped = latest_task
+                .query_row(params![room, &agent_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()
+                .map_err(sql)?
+                .and_then(|(task_id, prompt_id, payload)| {
+                    decode_task(&task_id, room, &agent_id, &prompt_id, &payload).ok()
+                })
+                .is_some_and(|task| task.stopped_by_owner());
+            if is_owner_stopped {
+                snapshot.agents_with_pending_wakes.remove(&agent_id);
+                snapshot.agents_with_submitting_inbox.remove(&agent_id);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
 /// The inbox kind a sender gets when an urgent message that had to wait finally arrives.
 pub const MESSAGE_DELIVERED: &str = "message_delivered";
 /// Internal payload flag on a delayed urgent message requesting a `MESSAGE_DELIVERED` notice.
@@ -1447,6 +1580,40 @@ impl DurableKernelStateStore {
             decode_inbox(seq, room, &agent, &source, &id, &payload)
         })
         .collect()
+    }
+
+    /// Reads the room's queued messages together with the agents that have a pending non-quiet
+    /// wake or an in-flight `submitting` (or brand-new urgent message) turn-start delivery in one
+    /// single `agent_inbox` query.
+    pub fn agent_room_inbox_snapshot(
+        &self,
+        room: &str,
+        current_submit_epoch: u64,
+        kernel_started_at_ms: u64,
+    ) -> Result<RoomInboxSnapshot, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.room_inbox_snapshot")?;
+        room_inbox_snapshot_in(&db, room, current_submit_epoch, kernel_started_at_ms)
+    }
+
+    /// Reads both `agent_inbox` snapshot and `agent_visible_wakes` inside ONE SQLite read
+    /// transaction so an atomic wake-fire transition (`agent_wakes` `running -> exited` +
+    /// `agent_inbox` `pending` insert) can never be torn across two separate reads.
+    pub fn agent_room_inbox_and_wakes_snapshot(
+        &self,
+        room: &str,
+        current_submit_epoch: u64,
+        kernel_started_at_ms: u64,
+        now: u64,
+    ) -> Result<(RoomInboxSnapshot, Vec<AgentWake>), DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.room_inbox_and_wakes_snapshot")?;
+        let tx = db.unchecked_transaction().map_err(sql)?;
+        let inbox = room_inbox_snapshot_in(&tx, room, current_submit_epoch, kernel_started_at_ms)?;
+        let wakes = wakes::visible_wake_rows_in(&tx, room, None, now, 0, -1, false)?
+            .into_iter()
+            .map(|(_, wake)| wake)
+            .collect();
+        tx.commit().map_err(sql)?;
+        Ok((inbox, wakes))
     }
     /// Urgent steering is separate from FIFO idle wake admission. Only an in-flight
     /// (`submitting`) or unconfirmed (`uncertain`) attempt blocks subsequent urgent delivery;
@@ -3702,5 +3869,134 @@ impl DurableKernelStateStore {
             AGENT_TASK_WORK_LARGEST_QUERY.swap(0, std::sync::atomic::Ordering::SeqCst),
             AGENT_TASK_WORK_DECODED.swap(0, std::sync::atomic::Ordering::SeqCst),
         )
+    }
+}
+
+#[cfg(test)]
+mod room_inbox_snapshot_tests {
+    use super::*;
+    use crate::test_support::TestWorktree;
+
+    #[test]
+    fn row2448_second_look_owner_stopped_agent_stays_excluded_past_32_room_turns() {
+        let root = TestWorktree::new("r2448-owner-stopped-32-cap");
+        let store = DurableKernelStateStore::open(root.path().join("state.db")).unwrap();
+        let room = "room-busy";
+        let stopped_agent = "worker-stopped";
+        let other_agent = "worker-active";
+
+        // 1. Stop `stopped_agent` by owner and send an urgent message that stays pending.
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: room.into(),
+                agent: stopped_agent.into(),
+                prompt: "p-stop".into(),
+                run: Some("run-stop".into()),
+                now: 100,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::NoteTurnCancel {
+                task: "p-stop".into(),
+                initiator: CancelInitiator::Owner,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: room.into(),
+                agent: stopped_agent.into(),
+                prompt: "p-stop".into(),
+                run: "run-stop".into(),
+                has_answer: false,
+                cancelled: true,
+                now: 101,
+            })
+            .unwrap();
+        let mut urgent = occurrence(
+            room,
+            stopped_agent,
+            "peer-agent",
+            "urgent-held-1",
+            "message",
+            serde_json::json!({
+                "message": "ping",
+                "sender_agent_id": "peer-agent",
+            }),
+        );
+        urgent.urgent = true;
+        store.agent_lifecycle(Operation::Occur(urgent)).unwrap();
+
+        // 2. Complete 35 newer turns by another agent in the same Room so `visible_agent_tasks`
+        //    (capped at 32 finished tasks) evicts `stopped_agent`'s cancelled task.
+        for i in 0..35u64 {
+            let prompt = format!("p-other-{i}");
+            let run = format!("run-other-{i}");
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: "local".into(),
+                    room: room.into(),
+                    agent: other_agent.into(),
+                    prompt: prompt.clone(),
+                    run: Some(run.clone()),
+                    now: 200 + i * 2,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Settle {
+                    room: room.into(),
+                    agent: other_agent.into(),
+                    prompt,
+                    run,
+                    has_answer: true,
+                    cancelled: false,
+                    now: 201 + i * 2,
+                })
+                .unwrap();
+        }
+        let visible = store.visible_agent_tasks(room, 32).unwrap();
+        assert!(
+            visible.iter().all(|t| t.agent_id != stopped_agent),
+            "fixture must evict stopped_agent from the 32-task Room window"
+        );
+
+        // 3. `agent_room_inbox_snapshot` must still exclude `stopped_agent` from pending wakes
+        // and submitting inbox deliveries.
+        let snapshot = store.agent_room_inbox_snapshot(room, 1, 0).unwrap();
+        assert!(
+            !snapshot.agents_with_pending_wakes.contains(stopped_agent)
+                && !snapshot.agents_with_submitting_inbox.contains(stopped_agent),
+            "owner-stopped agent must stay excluded from inbox wake/submitting sets past 32 Room turns"
+        );
+
+        // 4. Once the owner prompts `stopped_agent` again (new task), a future urgent message counts.
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: room.into(),
+                agent: stopped_agent.into(),
+                prompt: "p-resume".into(),
+                run: Some("run-resume".into()),
+                now: 1_000,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: room.into(),
+                agent: stopped_agent.into(),
+                prompt: "p-resume".into(),
+                run: "run-resume".into(),
+                has_answer: true,
+                cancelled: false,
+                now: 1_001,
+            })
+            .unwrap();
+        let snapshot_after = store.agent_room_inbox_snapshot(room, 1, 0).unwrap();
+        assert!(
+            snapshot_after
+                .agents_with_submitting_inbox
+                .contains(stopped_agent),
+            "once owner prompts the agent again, a fresh urgent message counts as turn-starting again"
+        );
     }
 }

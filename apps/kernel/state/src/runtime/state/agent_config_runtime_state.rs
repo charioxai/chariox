@@ -1375,6 +1375,7 @@ impl KernelRuntimeState {
                     .claim_idle_agent_profile_transition(&session, agent_id)?,
             )
         };
+        let continuing_usage_limit = selections.continue_limit.is_some();
         let result = async {
             // All owned checks precede the irreversible provider session command.
             let target = self.owned.validate_agent_profile_update(
@@ -1473,9 +1474,13 @@ impl KernelRuntimeState {
             }
             Some(profile_transition) => {
                 // The profile is committed (or rejected) before admission resumes.
-                // Reuse the normal Project/provider activation and queue dispatch path.
+                // When continuing a usage-limit stop onto another account, let
+                // `resolve_usage_limit_stop` start the resumed turn before any
+                // held queued follow-up promotes onto the new account.
                 drop(profile_transition);
-                self.spawn_idle_local_prompt_queue_promotion(session_id, agent_id)?;
+                if !(result.is_ok() && continuing_usage_limit) {
+                    self.spawn_idle_local_prompt_queue_promotion(session_id, agent_id)?;
+                }
             }
             None => {}
         }

@@ -213,6 +213,76 @@ pub fn try_for_session(
     Some(rows)
 }
 
+/// Non-blocking in-memory set of agents in `session_id` that currently have a held or paused
+/// command in the process registry. Never scans `/proc`; returns `None` on lock contention.
+pub fn try_waiting_agent_ids_for_session(
+    session_id: &str,
+    providers: &crate::provider::ProviderProcessServiceStore,
+) -> Option<std::collections::BTreeSet<String>> {
+    let snapshot = {
+        let mut registry = match super::registry().try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        registry.retain(|_, state| state.strong_count() > 0);
+        registry
+            .iter()
+            .filter_map(|(key, state)| Some((key.clone(), state.upgrade()?)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let observed_keys = snapshot.keys().cloned().collect::<Vec<_>>();
+    let mut owners_by_key = std::collections::HashMap::<String, String>::new();
+    for (agent, run) in providers.try_observed_run_owners_for_session(session_id, &observed_keys)? {
+        owners_by_key.insert(run, agent);
+    }
+    let mut waiting_agents = std::collections::BTreeSet::new();
+    for (key, state) in &snapshot {
+        let observation = match state.try_lock() {
+            Ok(observation) => observation,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let has_waiting = observation
+            .admission
+            .values()
+            .any(|entry| entry.wait.is_some())
+            || !observation.frozen.is_empty();
+        if !has_waiting {
+            continue;
+        }
+        if let Some(agent_id) = owners_by_key.get(key) {
+            waiting_agents.insert(agent_id.clone());
+        }
+        if let Some(listing) = observation
+            .listed
+            .as_ref()
+            .filter(|listing| listing.session_id == session_id)
+        {
+            if let SessionProcessOwner::Agent(agent_id) = &listing.owner {
+                waiting_agents.insert(agent_id.clone());
+            }
+        }
+    }
+    Some(waiting_agents)
+}
+
+/// Agents in `processes` that have a held or paused command.
+pub fn waiting_agent_ids_from_processes(
+    processes: &[SessionProcess],
+) -> std::collections::BTreeSet<String> {
+    processes
+        .iter()
+        .filter_map(|row| match (&row.owner, &row.state) {
+            (
+                SessionProcessOwner::Agent(agent_id),
+                SessionProcessState::Held(_) | SessionProcessState::Paused(_),
+            ) => Some(agent_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The row for a command: running, or waiting with everything clients show.
 pub fn state_of(entry: &admission::Entry) -> SessionProcessState {
     let Some(wait) = entry.wait else {

@@ -3985,3 +3985,200 @@ async fn usage_limit_wait_and_notice_write_utc_when_owner_time_zone_is_absent() 
         notices.iter().map(|n| &n.message).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn row2448_usage_limit_stop_holds_queued_followup_prompt() {
+    let mut cfg = config(UsageLimitResume::Ask);
+    cfg.room_agent_tools = true;
+    let team = team(cfg, 1).await;
+    let agent_id = team.lanes[0].agent_id.clone();
+    let session_id = team.session_id.clone();
+
+    // Queue a follow-up prompt while the active turn is still running.
+    let attachment_id = team
+        .rt()
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&session_id)
+        .into_iter()
+        .next()
+        .expect("team attachment exists");
+    let followup = crate::session::PromptQueueItem::new(
+        "queued-behind-usage-limit",
+        &attachment_id,
+        &agent_id,
+        "queued follow-up behind 429",
+        crate::session::PromptStatus::Queued,
+    );
+    team.rt()
+        .with_app_side_effect(|app| {
+            app.prompt_owner_submit_prepared_prompt(&session_id, followup, true)
+        })
+        .await
+        .expect("queue follow-up prompt");
+
+    // Active turn fails with a usage-limit 429 (Ask mode).
+    team.hit_the_limit(0).await;
+
+    assert!(
+        matches!(
+            team.stop(0).as_ref().map(|stop| &stop.state),
+            Some(UsageLimitStopState::Asking)
+        ),
+        "usage-limit stop must stay Asking rather than being wiped by promoting the queued prompt: {:?}",
+        team.stop(0)
+    );
+    let snap = team
+        .rt()
+        .session_snapshot(&session_id)
+        .await
+        .expect("snapshot after usage limit");
+    assert!(
+        snap.active_prompt_for_agent(&agent_id).is_none(),
+        "queued follow-up must not start as active prompt while usage-limit stop is Asking"
+    );
+    assert_eq!(
+        snap.queued_prompts_for_agent(&agent_id)
+            .map_or(0, |queued| queued.len()),
+        1,
+        "queued follow-up must remain queued behind the usage-limit stop"
+    );
+    assert_eq!(
+        snap.agent_live_status(&agent_id),
+        crate::session::AgentLiveStatus::Inactive,
+        "Asking usage-limit stop with queued follow-up must not project Working or Waiting"
+    );
+
+    // Owner declines ("Not now") -> must succeed and leave the stop Declined without starting the queue.
+    let declined = team
+        .decide(0, crate::local::UsageLimitStopAction::NotNow)
+        .await
+        .expect("not_now must succeed when usage-limit stop is Asking");
+    assert!(
+        matches!(
+            declined.usage_limit_stop().map(|stop| &stop.state),
+            Some(UsageLimitStopState::Declined)
+        ),
+        "not_now must transition stop to Declined: {:?}",
+        declined.usage_limit_stop()
+    );
+
+    // Direct queue promotion paths (`advance_next_queued_prompt` / `advance_next_queued_prompt_dispatch`)
+    // must also keep the queued prompt held while `usage_limit_wait().is_some()`.
+    let promoted = team
+        .rt()
+        .with_app_side_effect(|app| app.advance_next_queued_prompt(&session_id, &agent_id))
+        .await
+        .expect("advance_next_queued_prompt should not error while held");
+    assert!(
+        promoted.is_none(),
+        "advance_next_queued_prompt must hold queued prompts while usage_limit_wait is active: {promoted:?}"
+    );
+
+    // Owner later chooses ResumeWhenBack -> arms the stop; when the resume window opens,
+    // `tick_usage_limit_stops` MUST claim and start the resume turn even though the follow-up
+    // prompt is still held in the queue (no deadlock).
+    let armed = team
+        .decide(0, crate::local::UsageLimitStopAction::ResumeWhenBack)
+        .await
+        .expect("resume_when_back must arm the Declined stop");
+    let due_at = match armed.usage_limit_stop().map(|stop| &stop.state) {
+        Some(UsageLimitStopState::Armed { at_ms }) => *at_ms,
+        other => panic!("expected Armed stop after resume_when_back, got {other:?}"),
+    };
+    let sends = team
+        .rt()
+        .tick_usage_limit_stops(due_at.saturating_add(1))
+        .await
+        .expect("tick_usage_limit_stops must not error");
+    assert_eq!(
+        sends.len(),
+        1,
+        "due Armed stop with a held queued follow-up must claim and spawn resume instead of deadlocking"
+    );
+    for send in sends {
+        send.await.expect("resume send task must finish");
+    }
+    let after_resume = team
+        .rt()
+        .owned
+        .session_snapshot(&session_id)
+        .expect("session snapshot after resume");
+    assert!(
+        after_resume.active_prompt_for_agent(&agent_id).is_some(),
+        "usage-limit resume turn must start ahead of the held queued follow-up"
+    );
+    assert_eq!(
+        after_resume
+            .queued_prompts_for_agent(&agent_id)
+            .map_or(0, |queued| queued.len()),
+        1,
+        "held follow-up stays queued behind the resumed turn until that turn finishes"
+    );
+}
+
+#[tokio::test]
+async fn row2448_usage_limit_continue_on_starts_resume_ahead_of_held_queued_prompt() {
+    let team = team(config(UsageLimitResume::Ask), 1).await;
+    let session_id = team.session_id.clone();
+    let agent_id = team.lanes[0].agent_id.clone();
+
+    let attachment_id = team
+        .rt()
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&session_id)
+        .into_iter()
+        .next()
+        .expect("team attachment exists");
+    let followup = crate::session::PromptQueueItem::new(
+        "queued-behind-usage-limit-continue-on",
+        &attachment_id,
+        &agent_id,
+        "queued follow-up behind 429",
+        crate::session::PromptStatus::Queued,
+    );
+    team.rt()
+        .with_app_side_effect(|app| {
+            app.prompt_owner_submit_prepared_prompt(&session_id, followup, true)
+        })
+        .await
+        .expect("queue follow-up prompt");
+
+    team.hit_the_limit(0).await;
+    assert!(matches!(
+        team.stop(0).as_ref().map(|stop| &stop.state),
+        Some(UsageLimitStopState::Asking)
+    ));
+
+    let moved = team
+        .decide(
+            0,
+            crate::local::UsageLimitStopAction::ContinueOn {
+                account_profile: "backup-account".to_string(),
+            },
+        )
+        .await
+        .expect("continue_on must succeed when a follow-up prompt is held in the queue");
+    assert_eq!(moved.provider_account_profile(), "backup-account");
+    let_senders_run().await;
+
+    let snap = team
+        .rt()
+        .owned
+        .session_snapshot(&session_id)
+        .expect("session snapshot after continue_on");
+    let active = snap
+        .active_prompt_for_agent(&agent_id)
+        .expect("continue_on must start the resumed turn as active");
+    assert!(
+        crate::session::is_usage_resume_prompt_id(active.id()),
+        "continue_on must start the usage-resume turn ahead of the held follow-up, got active prompt {}",
+        active.id()
+    );
+    let queued = snap
+        .queued_prompts_for_agent(&agent_id)
+        .expect("held follow-up stays queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt(), "queued follow-up behind 429");
+}

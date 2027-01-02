@@ -16,6 +16,7 @@ impl KernelRuntimeState {
     }
 
     pub fn deliver_process_waits_at(&self, now: std::time::Instant) {
+        let mut touched_sessions = BTreeSet::new();
         for event in take_wait_events() {
             let Some((session_id, owner)) = self
                 .process_owner(&event.keys)
@@ -24,7 +25,10 @@ impl KernelRuntimeState {
                 continue;
             };
             let (agent, terminal) = match owner {
-                SessionProcessOwner::Agent(agent) => (Some(agent), None),
+                SessionProcessOwner::Agent(agent) => {
+                    touched_sessions.insert(session_id.clone());
+                    (Some(agent), None)
+                }
                 SessionProcessOwner::Terminal(terminal) => (None, Some(terminal)),
             };
             if let Some(agent) = &agent {
@@ -90,6 +94,9 @@ impl KernelRuntimeState {
             .due(now);
         for notice in due {
             self.tell_agent_of_wait(&notice);
+        }
+        for session_id in touched_sessions {
+            let _ = self.owned.session_snapshot(&session_id);
         }
     }
 

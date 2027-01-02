@@ -139,8 +139,22 @@ struct LiveStateOrder {
     tasks: Option<u64>,
     messages: Option<u64>,
     wakes: Option<u64>,
+    workers: Option<u64>,
+    processes: Option<u64>,
     /// The last change of the question cards, which the stored Room holds.
     cards: u64,
+}
+
+/// The one live status of an agent, shared across the Room list, Room totals,
+/// assistant view, agent pane, sub-agent tree, and app broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentLiveStatus {
+    /// A prompt is running, or its start is already accepted and on its way.
+    Working,
+    /// Something stands that will start the agent by itself.
+    Waiting,
+    /// Neither working nor waiting (`done` if unread output exists, else `idle`).
+    Inactive,
 }
 
 /// How a copy was made is not part of the Room's value.
@@ -221,6 +235,19 @@ pub struct RuntimeSession {
     /// computed from `agent_liveness::parents_with_running_child_waits` when the snapshot is built.
     #[serde(skip)]
     agents_waiting_on_children: Arc<BTreeSet<String>>,
+    /// Agents in this Room with a pending non-quiet wake or urgent message in `agent_inbox`
+    /// that will start a turn on delivery.
+    #[serde(skip)]
+    agents_with_pending_wakes: Arc<BTreeSet<String>>,
+    /// Agents in this Room with an in-flight `submitting` inbox delivery whose turn start is underway.
+    #[serde(skip)]
+    agents_with_submitting_inbox: Arc<BTreeSet<String>>,
+    /// Agents in this Room currently blocked on a live `chariox.agents.run` worker wait.
+    #[serde(skip)]
+    agents_waiting_on_workers: Arc<BTreeSet<String>>,
+    /// Agents in this Room with a held or paused command in `process_resources`.
+    #[serde(skip)]
+    agents_waiting_on_processes: Arc<BTreeSet<String>>,
     /// Protocol 460: live sudo windows projected for every client's status row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sudo_windows: Vec<crate::local::KernelSudoTurn>,
@@ -303,6 +330,23 @@ impl RuntimeSession {
     pub fn set_agents_waiting_on_children(&mut self, waiting: BTreeSet<String>) {
         self.agents_waiting_on_children = Arc::new(waiting);
     }
+    pub fn set_inbox_delivery_agents(
+        &mut self,
+        pending_wakes: BTreeSet<String>,
+        submitting: BTreeSet<String>,
+    ) {
+        self.order.messages = Some(next_read_order());
+        self.agents_with_pending_wakes = Arc::new(pending_wakes);
+        self.agents_with_submitting_inbox = Arc::new(submitting);
+    }
+    pub fn set_agents_waiting_on_workers(&mut self, waiting: BTreeSet<String>) {
+        self.order.workers = Some(next_read_order());
+        self.agents_waiting_on_workers = Arc::new(waiting);
+    }
+    pub fn set_agents_waiting_on_processes(&mut self, waiting: BTreeSet<String>) {
+        self.order.processes = Some(next_read_order());
+        self.agents_waiting_on_processes = Arc::new(waiting);
+    }
     pub fn set_sudo_windows(&mut self, windows: Vec<crate::local::KernelSudoTurn>) {
         self.sudo_windows = windows;
     }
@@ -377,10 +421,30 @@ impl RuntimeSession {
         if stale(
             self.order.messages,
             theirs.messages,
-            self.queued_agent_messages.is_empty(),
+            self.queued_agent_messages.is_empty()
+                && self.agents_with_pending_wakes.is_empty()
+                && self.agents_with_submitting_inbox.is_empty(),
         ) {
             self.queued_agent_messages = Arc::clone(&published.queued_agent_messages);
+            self.agents_with_pending_wakes = Arc::clone(&published.agents_with_pending_wakes);
+            self.agents_with_submitting_inbox = Arc::clone(&published.agents_with_submitting_inbox);
             self.order.messages = theirs.messages;
+        }
+        if stale(
+            self.order.workers,
+            theirs.workers,
+            self.agents_waiting_on_workers.is_empty(),
+        ) {
+            self.agents_waiting_on_workers = Arc::clone(&published.agents_waiting_on_workers);
+            self.order.workers = theirs.workers;
+        }
+        if stale(
+            self.order.processes,
+            theirs.processes,
+            self.agents_waiting_on_processes.is_empty(),
+        ) {
+            self.agents_waiting_on_processes = Arc::clone(&published.agents_waiting_on_processes);
+            self.order.processes = theirs.processes;
         }
         if self.order.cards < theirs.cards {
             self.active_interactions = published.active_interactions.clone();
@@ -499,6 +563,10 @@ impl RuntimeSession {
             metaagent_tasks: Vec::new(),
             agent_work: Arc::default(),
             agents_waiting_on_children: Arc::default(),
+            agents_with_pending_wakes: Arc::default(),
+            agents_with_submitting_inbox: Arc::default(),
+            agents_waiting_on_workers: Arc::default(),
+            agents_waiting_on_processes: Arc::default(),
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
@@ -985,12 +1053,69 @@ impl RuntimeSession {
             || previous_unsequenced != state.latest_unsequenced_output
     }
 
-    /// The agent is registered for an event the kernel controls and will be woken by it: a task in a
-    /// wait, a timer or watched source it keeps, a card it asked that waits on an answer, or a
-    /// running child once its own turn has ended (Row 790 / Row 2995).
-    pub fn agent_is_waiting(&self, agent_id: &str) -> bool {
-        (self.active_prompt_for_agent(agent_id).is_none()
-            && self.agents_waiting_on_children.contains(agent_id))
+    /// The one authoritative live status rule for an agent, shared by the Room list,
+    /// Room totals, assistant view, agent pane, sub-agent tree, and app broker:
+    /// - `Working`: a prompt runs, or its start is already accepted and on its way
+    ///   (durable `Working` task with a pending prompt, or a current-run turn-start
+    ///   inbox delivery in `submitting` state) when the agent is not failed, owner-stopped,
+    ///   or held by a usage limit. Held queued prompts without an active prompt do NOT
+    ///   count as `Working` so failed/usage-limited agents keep their error and recovery banners.
+    /// - `Waiting`: something stands that will start the agent by itself (armed/resuming
+    ///   usage-limit auto-resume, running direct children once its own turn ends, yielded
+    ///   task wait, scheduled/starting/running wake, pending non-quiet wake in the inbox
+    ///   when not held by a blocked/paused/stopped/usage-limited/failed state, open
+    ///   question/approval card, held or paused command, or live awaited worker).
+    /// - `Inactive`: neither working nor waiting (`done` when unread output exists, else `idle`).
+    pub fn agent_live_status(&self, agent_id: &str) -> AgentLiveStatus {
+        if self.active_prompt_for_agent(agent_id).is_some() {
+            return AgentLiveStatus::Working;
+        }
+        let agent = self.agents.iter().find(|agent| agent.id() == agent_id);
+        let usage_limit_auto_resuming =
+            agent.is_some_and(|agent| agent.usage_limit_auto_resuming());
+        let failed_or_usage_held = !usage_limit_auto_resuming
+            && agent.is_some_and(|agent| {
+                agent.state() == crate::agent::AgentState::Error
+                    || agent.usage_limit_wait().is_some()
+            });
+        let latest_task = self
+            .agent_work
+            .iter()
+            .rev()
+            .find(|task| task.agent_id == agent_id);
+        let stopped_by_owner = latest_task.is_some_and(|task| task.stopped_by_owner());
+        let latest_blocked_or_paused = latest_task.is_some_and(|task| {
+            task.state == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+                || (!matches!(
+                    task.state,
+                    crate::durable_state::agent_lifecycle::ExecutionState::Done
+                        | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                ) && task.goal.as_ref().is_some_and(|goal| goal.paused))
+        });
+        let pending_wake_held =
+            failed_or_usage_held || stopped_by_owner || latest_blocked_or_paused;
+        let turn_starting = !failed_or_usage_held
+            && !stopped_by_owner
+            && !usage_limit_auto_resuming
+            && (self.agents_with_submitting_inbox.contains(agent_id)
+                || (!latest_blocked_or_paused
+                    && self
+                        .queued_prompts_for_agent(agent_id)
+                        .is_some_and(|queued| !queued.is_empty()))
+                || self.agent_work.iter().any(|task| {
+                    task.agent_id == agent_id
+                        && task.state
+                            == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                        && task.pending_prompt_id.is_some()
+                }));
+        if turn_starting {
+            return AgentLiveStatus::Working;
+        }
+        if usage_limit_auto_resuming
+            || self.agents_waiting_on_children.contains(agent_id)
+            || (!pending_wake_held && self.agents_with_pending_wakes.contains(agent_id))
+            || self.agents_waiting_on_workers.contains(agent_id)
+            || self.agents_waiting_on_processes.contains(agent_id)
             || self.agent_work.iter().any(|task| {
                 task.agent_id == agent_id
                     && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
@@ -1005,6 +1130,22 @@ impl RuntimeSession {
                     && (interaction.agent_id() == Some(agent_id)
                         || interaction.related_agent_id() == Some(agent_id))
             })
+        {
+            return AgentLiveStatus::Waiting;
+        }
+        AgentLiveStatus::Inactive
+    }
+
+    pub fn agent_is_working(&self, agent_id: &str) -> bool {
+        self.agent_live_status(agent_id) == AgentLiveStatus::Working
+    }
+
+    /// The agent is registered for an event the kernel controls and will be woken by it: a task in a
+    /// wait, a timer or watched source it keeps, a pending wake in the inbox, a card it asked that
+    /// waits on an answer, a held/paused command, a live awaited worker, or a running child once
+    /// its own turn has ended (Row 790 / Row 2995 / Row 2448).
+    pub fn agent_is_waiting(&self, agent_id: &str) -> bool {
+        self.agent_live_status(agent_id) == AgentLiveStatus::Waiting
     }
 
     pub fn clear_agent_unread_output(&mut self, agent_id: &str) {
@@ -1012,7 +1153,7 @@ impl RuntimeSession {
     }
 
     pub fn agent_has_unread_output(&self, user_id: &str, agent_id: &str) -> bool {
-        if self.agent_is_waiting(agent_id) {
+        if self.agent_live_status(agent_id) != AgentLiveStatus::Inactive {
             return false;
         }
         let Some(state) = self.agent_output_read_state.get(agent_id) else {

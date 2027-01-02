@@ -670,6 +670,13 @@ impl KernelRuntimeState {
                 .set_agent_state(&agent_id, crate::agent::AgentState::Idle)?;
             let _ = owned.session_snapshot(session_id);
         }
+        if !suppressed_failure {
+            // Record the usage-limit stop before awaiting provider retirement so no concurrent
+            // queue promotion or lifecycle sweep can observe `active_prompt == None` with
+            // `usage_limit_wait() == None` and start a queued follow-up onto the exhausted account.
+            self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
+                .await;
+        }
         if !attempt_recorded {
             self.record_failed_provider_attempt(&failed_attempt).await?;
         }
@@ -686,8 +693,6 @@ impl KernelRuntimeState {
         let workflow_failed = active_prompt.workflow_run_id().is_some();
         let completion = expected_completion;
         if !suppressed_failure {
-            self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
-                .await;
             self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
         }
         if let Some((task, _)) = task_settlement.as_ref().filter(|_| home_decides) {
@@ -756,8 +761,13 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .held_ended_turn(session_id, &agent_id)
             .is_some();
-        // A stored repeat starts after its delay.
-        let queue_head = if held_ended || stored_repeat_delay_ms.is_some() {
+        // A stored repeat starts after its delay. A usage-limit stop holds queued prompts
+        // until usage recovery or an explicit owner action resolves the stop.
+        let usage_limit_held = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .is_ok_and(|agent| agent.usage_limit_wait().is_some());
+        let queue_head = if held_ended || stored_repeat_delay_ms.is_some() || usage_limit_held {
             None
         } else {
             owned

@@ -38,6 +38,50 @@ thread_local! {
     static WAKE_READ_SORTS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
+pub(super) fn visible_wake_rows_in(
+    db: &Connection,
+    room: &str,
+    agent: Option<&str>,
+    now: u64,
+    after: i64,
+    limit: i64,
+    armed_only: bool,
+) -> Result<Vec<(i64, AgentWake)>, DaemonError> {
+    let filter = if agent.is_some() {
+        "room_id=?1 AND agent_id=?2"
+    } else {
+        "room_id=?1"
+    };
+    let now = sql_integer(now)?;
+    let mut query = db
+        .prepare_cached(&format!(
+            "WITH finished AS (
+                SELECT rowid FROM agent_wakes WHERE {filter}
+                AND NOT ?6
+                AND json_extract(payload,'$.state') NOT IN ('scheduled','starting','running','cancelling')
+                AND coalesce(json_extract(payload,'$.last_fired_at_ms'),json_extract(payload,'$.created_at_ms')) > ?3-86400000
+                ORDER BY rowid DESC LIMIT 64
+            ), visible AS (
+                SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_room_armed WHERE {filter}
+                AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling')
+                UNION ALL SELECT rowid FROM finished
+            ) SELECT rowid, payload FROM agent_wakes
+            WHERE rowid > ?4 AND rowid IN (SELECT rowid FROM visible)
+            ORDER BY rowid LIMIT ?5"
+        ))
+        .map_err(sql)?;
+    let rows = query
+        .query_map(params![room, agent, now, after, limit, armed_only], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql)?;
+    let payloads = rows.collect::<Result<Vec<_>, _>>().map_err(sql)?;
+    payloads
+        .into_iter()
+        .map(|(row, payload)| Ok((row, decode(&payload)?)))
+        .collect()
+}
+
 pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     super::wake_receipts::initialize(db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS agent_wakes(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,room_id TEXT NOT NULL,agent_id TEXT NOT NULL,payload TEXT NOT NULL);
@@ -186,40 +230,8 @@ impl DurableKernelStateStore {
         limit: i64,
         armed_only: bool,
     ) -> Result<Vec<(i64, AgentWake)>, DaemonError> {
-        let filter = if agent.is_some() {
-            "room_id=?1 AND agent_id=?2"
-        } else {
-            "room_id=?1"
-        };
-        let now = sql_integer(now)?;
-        let payloads = {
-            let db = self.lock_connection("agent.lifecycle.visible_wakes")?;
-            let mut query = db.prepare_cached(&format!(
-                "WITH finished AS (
-                    SELECT rowid FROM agent_wakes WHERE {filter}
-                    AND NOT ?6
-                    AND json_extract(payload,'$.state') NOT IN ('scheduled','starting','running','cancelling')
-                    AND coalesce(json_extract(payload,'$.last_fired_at_ms'),json_extract(payload,'$.created_at_ms')) > ?3-86400000
-                    ORDER BY rowid DESC LIMIT 64
-                ), visible AS (
-                    SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_room_armed WHERE {filter}
-                    AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling')
-                    UNION ALL SELECT rowid FROM finished
-                ) SELECT rowid, payload FROM agent_wakes
-                WHERE rowid > ?4 AND rowid IN (SELECT rowid FROM visible)
-                ORDER BY rowid LIMIT ?5"
-            )).map_err(sql)?;
-            let rows = query
-                .query_map(params![room, agent, now, after, limit, armed_only], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(sql)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
-        };
-        payloads
-            .into_iter()
-            .map(|(row, payload)| Ok((row, decode(&payload)?)))
-            .collect()
+        let db = self.lock_connection("agent.lifecycle.visible_wakes")?;
+        visible_wake_rows_in(&db, room, agent, now, after, limit, armed_only)
     }
 
     /// Live (`starting`, `running`, `cancelling`) wakes that have a leased

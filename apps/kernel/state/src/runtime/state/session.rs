@@ -144,24 +144,24 @@ impl KernelRuntimeOwnedState {
             crate::runtime::projection::parents_with_running_child_waits(&yielded)
         };
         session.set_agents_waiting_on_children(waiting_on_children);
-        session.set_queued_agent_messages(self.queued_agent_messages_of(session_id)?);
-        let messages_read = self.durable_state_store.last_read_order();
+        // Read `agent_inbox` and `agent_wakes` in one atomic SQLite read transaction so a
+        // detached wake firing (`agent_wakes` `running -> exited` + `agent_inbox` `pending`) can
+        // never be torn across two reads and briefly drop the agent to `Inactive`.
+        let (inbox, wakes) =
+            self.room_inbox_and_wakes_snapshot_of(session_id, crate::session::unix_epoch_ms())?;
+        let inbox_and_wakes_read = self.durable_state_store.last_read_order();
+        session.set_queued_agent_messages(inbox.queued_messages);
+        session.set_inbox_delivery_agents(inbox.pending_wakes, inbox.submitting_inbox);
         // Person-card wakes (`owner_wait` / `interaction`) whose card is active in this Room are
         // already rendered by `active_interactions`; omit them from client-facing `agent_wakes` so
         // clients (such as Cloud's `agentBanners`) do not duplicate them as a "Waiting" row below
         // the card while keeping the durable wake row intact for lifecycle/cancellation.
-        let wakes = self.durable_state_store.agent_visible_wakes(
-            session_id,
-            None,
-            crate::session::unix_epoch_ms(),
-        )?;
-        let wakes_read = self.durable_state_store.last_read_order();
         let visible_wakes = wakes
             .into_iter()
             .filter(|wake| !crate::runtime::pane_feed_stripes::wake_has_active_card(&session, wake))
             .collect();
         session.set_agent_wakes(visible_wakes);
-        session.set_agent_work_read_orders(tasks_read, messages_read, wakes_read);
+        session.set_agent_work_read_orders(tasks_read, inbox_and_wakes_read, inbox_and_wakes_read);
         self.project_session_runtime_view(&mut session);
         Ok(session)
     }
@@ -173,6 +173,27 @@ impl KernelRuntimeOwnedState {
         // MP-08/MP-10/MP-11: every ordinary refresh carries current window state.
         session.set_sudo_windows(self.sudo_windows_for_session(session.id()));
         session.set_room_setup(self.room_setup.state(session.id()));
+        let awaited_workers = self
+            .agent_run_waiters
+            .awaited()
+            .into_iter()
+            .filter(|wait| {
+                session
+                    .agents()
+                    .iter()
+                    .any(|agent| agent.id() == wait.caller)
+            })
+            .map(|wait| wait.caller)
+            .collect();
+        session.set_agents_waiting_on_workers(awaited_workers);
+        if let Some(waiting_processes) =
+            crate::runtime::process_resources::try_waiting_agent_ids_for_session(
+                session.id(),
+                &self.provider_store,
+            )
+        {
+            session.set_agents_waiting_on_processes(waiting_processes);
+        }
         self.prompt_state_owner.project_into_session(session);
         let prompt_session = session.clone();
         let active_prompt_agent_id = self.prompt_state_owner.active_prompt_agent_id(session);

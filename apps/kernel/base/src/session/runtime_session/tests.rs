@@ -425,3 +425,457 @@ fn copying_a_room_shares_its_agents_and_tasks_until_one_side_changes() {
     assert_eq!(copy.agents().len(), 3);
     assert!(changed.agents().is_empty());
 }
+
+#[test]
+fn row2448_second_look_failed_and_usage_limited_agents_with_queued_prompts_are_not_working() {
+    use crate::agent::{
+        AgentInstance, AgentState, GridPosition, UsageLimitStop, UsageLimitStopState,
+    };
+    use crate::session::{AgentLiveStatus, PromptQueueItem, PromptStatus};
+
+    // 1. Failed agent (`AgentState::Error`) holding a queued follow-up prompt (`active_prompt == None`).
+    let mut failed_room = RuntimeSession::new(
+        "room-failed",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    let mut failed_agent = AgentInstance::new(
+        "agent-failed",
+        "agent-failed",
+        "room-failed",
+        None,
+        "codex",
+        None,
+        None,
+        None,
+        GridPosition::new(0, 0, 1, 1),
+    );
+    failed_agent.set_state(AgentState::Error);
+    failed_room.set_agents(vec![failed_agent]);
+    failed_room.mirror_agent_prompt_state(
+        "agent-failed",
+        None,
+        std::collections::VecDeque::from([PromptQueueItem::new(
+            "queued-after-error",
+            "att-1",
+            "agent-failed",
+            "follow-up",
+            PromptStatus::Queued,
+        )]),
+    );
+    assert_eq!(
+        failed_room.agent_live_status("agent-failed"),
+        AgentLiveStatus::Inactive,
+        "failed agent with held queued prompt must not be reported as Working"
+    );
+
+    // 2. Usage-limit-stopped agent holding a queued follow-up prompt and a pending wake.
+    let mut limited_room = RuntimeSession::new(
+        "room-limited",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    let mut limited_agent = AgentInstance::new(
+        "agent-limited",
+        "agent-limited",
+        "room-limited",
+        None,
+        "codex",
+        None,
+        None,
+        None,
+        GridPosition::new(0, 0, 1, 1),
+    );
+    limited_agent.set_usage_limit_stop(Some(UsageLimitStop {
+        prompt_id: "stopped-turn".into(),
+        provider: "codex".into(),
+        account_profile: "default".into(),
+        account_label: "Default".into(),
+        stopped_at_ms: 100,
+        resumes_at_ms: Some(9_999),
+        refused: 0,
+        state: UsageLimitStopState::Asking,
+    }));
+    limited_room.set_agents(vec![limited_agent]);
+    limited_room.mirror_agent_prompt_state(
+        "agent-limited",
+        None,
+        std::collections::VecDeque::from([PromptQueueItem::new(
+            "queued-after-limit",
+            "att-2",
+            "agent-limited",
+            "follow-up",
+            PromptStatus::Queued,
+        )]),
+    );
+    limited_room.set_inbox_delivery_agents(
+        std::collections::BTreeSet::from(["agent-limited".to_string()]),
+        std::collections::BTreeSet::new(),
+    );
+    assert_eq!(
+        limited_room.agent_live_status("agent-limited"),
+        AgentLiveStatus::Inactive,
+        "usage-limit-stopped agent with queued prompt or held wake must not be Working or Waiting"
+    );
+
+    // 3. Healthy idle agent holding a queued follow-up prompt during the handoff between
+    // prompt N finishing and queued prompt N+1 activating stays Working.
+    let mut healthy_room = RuntimeSession::new(
+        "room-healthy-queued",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    healthy_room.set_agents(vec![AgentInstance::new(
+        "agent-healthy",
+        "agent-healthy",
+        "room-healthy-queued",
+        None,
+        "codex",
+        None,
+        None,
+        None,
+        GridPosition::new(0, 0, 1, 1),
+    )]);
+    healthy_room.mirror_agent_prompt_state(
+        "agent-healthy",
+        None,
+        std::collections::VecDeque::from([PromptQueueItem::new(
+            "queued-next-turn",
+            "att-3",
+            "agent-healthy",
+            "next queued prompt",
+            PromptStatus::Queued,
+        )]),
+    );
+    assert_eq!(
+        healthy_room.agent_live_status("agent-healthy"),
+        AgentLiveStatus::Working,
+        "healthy agent with a queued follow-up prompt must stay Working across prompt handoff"
+    );
+}
+
+#[test]
+fn row2448_second_look_held_pending_wakes_do_not_mark_blocked_paused_or_stopped_agents_waiting() {
+    use crate::agent::{AgentInstance, GridPosition};
+    use crate::durable_state::agent_lifecycle::AgentTaskExecution;
+    use crate::session::AgentLiveStatus;
+
+    let make_room = |task_json: serde_json::Value| {
+        let mut room = RuntimeSession::new(
+            "room",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "daemon",
+        );
+        room.set_agents(vec![AgentInstance::new(
+            "worker-alpha",
+            "worker-alpha",
+            "room",
+            None,
+            "codex",
+            None,
+            None,
+            None,
+            GridPosition::new(0, 0, 1, 1),
+        )]);
+        let task: AgentTaskExecution = serde_json::from_value(task_json).unwrap();
+        room.set_agent_tasks(vec![task]);
+        room.set_inbox_delivery_agents(
+            std::collections::BTreeSet::from(["worker-alpha".to_string()]),
+            std::collections::BTreeSet::new(),
+        );
+        room
+    };
+
+    // 1. Blocked task holding a pending wake.
+    let blocked = make_room(serde_json::json!({
+        "task_id": "task-blocked", "room_id": "room", "agent_id": "worker-alpha", "prompt_id": "p1",
+        "provider_run_id": null, "revision": 1, "state": "blocked", "reason": "vault declined",
+        "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
+    }));
+    assert_eq!(
+        blocked.agent_live_status("worker-alpha"),
+        AgentLiveStatus::Inactive,
+        "blocked task with held pending wake must not show Waiting"
+    );
+
+    // 2. Paused goal holding a pending wake.
+    let paused = make_room(serde_json::json!({
+        "task_id": "task-paused", "room_id": "room", "agent_id": "worker-alpha", "prompt_id": "p2",
+        "provider_run_id": null, "revision": 1, "state": "blocked", "reason": "paused",
+        "goal": crate::durable_state::agent_lifecycle::goals::AgentGoal {
+            schema_version: 1,
+            id: "goal-1".into(),
+            owner_user_id: "local".into(),
+            room_id: "room".into(),
+            agent_id: "worker-alpha".into(),
+            objective: "finish work".into(),
+            original_prompt_id: "p2".into(),
+            legacy_run_id: None,
+            objective_revision: 1,
+            created_at_ms: 1,
+            active_elapsed_ms: 0,
+            waiting_elapsed_ms: 0,
+            state_since_ms: 1,
+            check_in_minutes: 30,
+            next_check_in_ms: None,
+            paused: true,
+            continuation_sequence: 0,
+            check_count: 0,
+            evaluation: None,
+            final_answer: None,
+            evidence: Vec::new(),
+        },
+        "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
+    }));
+    assert_eq!(
+        paused.agent_live_status("worker-alpha"),
+        AgentLiveStatus::Inactive,
+        "paused goal with held pending wake must not show Waiting"
+    );
+
+    // 3. Owner-stopped agent holding an urgent message.
+    let stopped = make_room(serde_json::json!({
+        "task_id": "task-stopped", "room_id": "room", "agent_id": "worker-alpha", "prompt_id": "p3",
+        "provider_run_id": null, "revision": 1, "state": "cancelled", "reason": "Stopped by you",
+        "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
+    }));
+    assert_eq!(
+        stopped.agent_live_status("worker-alpha"),
+        AgentLiveStatus::Inactive,
+        "owner-stopped agent with held urgent message must not show Waiting"
+    );
+
+    // 4. A cancelled paused goal left in visible_agent_tasks must NOT suppress future pending wakes.
+    let cancelled_paused = make_room(serde_json::json!({
+        "task_id": "task-cancelled-paused", "room_id": "room", "agent_id": "worker-alpha", "prompt_id": "p4",
+        "provider_run_id": null, "revision": 2, "state": "cancelled", "reason": "Goal cancelled",
+        "goal": crate::durable_state::agent_lifecycle::goals::AgentGoal {
+            schema_version: 1,
+            id: "goal-2".into(),
+            owner_user_id: "local".into(),
+            room_id: "room".into(),
+            agent_id: "worker-alpha".into(),
+            objective: "finish work".into(),
+            original_prompt_id: "p4".into(),
+            legacy_run_id: None,
+            objective_revision: 1,
+            created_at_ms: 1,
+            active_elapsed_ms: 0,
+            waiting_elapsed_ms: 0,
+            state_since_ms: 1,
+            check_in_minutes: 30,
+            next_check_in_ms: None,
+            paused: true,
+            continuation_sequence: 0,
+            check_count: 0,
+            evaluation: None,
+            final_answer: None,
+            evidence: Vec::new(),
+        },
+        "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
+    }));
+    assert_eq!(
+        cancelled_paused.agent_live_status("worker-alpha"),
+        AgentLiveStatus::Waiting,
+        "cancelled paused goal in history must not hide future pending wakes"
+    );
+}
+
+#[test]
+fn row2448_second_look_keep_newer_state_preserves_workers_and_inbox_delivery_order() {
+    use crate::session::AgentLiveStatus;
+
+    let mut published = RuntimeSession::new(
+        "room",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    published.set_agents_waiting_on_workers(std::collections::BTreeSet::from([
+        "agent-worker-caller".to_string(),
+    ]));
+    published.set_inbox_delivery_agents(
+        std::collections::BTreeSet::from(["agent-wake".to_string()]),
+        std::collections::BTreeSet::from(["agent-submitting".to_string()]),
+    );
+
+    // A partial snapshot (e.g. from stored Room) that did NOT read workers or inbox delivery
+    // must inherit both from `published` instead of dropping them.
+    let mut partial = RuntimeSession::new(
+        "room",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    partial.keep_newer_state_of(&published);
+    assert_eq!(
+        partial.agent_live_status("agent-worker-caller"),
+        AgentLiveStatus::Waiting,
+        "keep_newer_state_of must preserve agents_waiting_on_workers"
+    );
+    assert_eq!(
+        partial.agent_live_status("agent-wake"),
+        AgentLiveStatus::Waiting,
+        "keep_newer_state_of must preserve agents_with_pending_wakes"
+    );
+    assert_eq!(
+        partial.agent_live_status("agent-submitting"),
+        AgentLiveStatus::Working,
+        "keep_newer_state_of must preserve agents_with_submitting_inbox"
+    );
+
+    // An older inbox read must NOT overwrite a newer `set_inbox_delivery_agents` call.
+    let mut older_inbox = RuntimeSession::new(
+        "room",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    older_inbox.set_queued_agent_messages(Vec::new());
+    let mut newer_inbox = RuntimeSession::new(
+        "room",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    newer_inbox.set_inbox_delivery_agents(
+        std::collections::BTreeSet::from(["agent-wake".to_string()]),
+        std::collections::BTreeSet::new(),
+    );
+    older_inbox.keep_newer_state_of(&newer_inbox);
+    assert_eq!(
+        older_inbox.agent_live_status("agent-wake"),
+        AgentLiveStatus::Waiting,
+        "older messages read must not clobber newer set_inbox_delivery_agents"
+    );
+}
+
+#[test]
+fn historical_blocked_task_does_not_suppress_submitting_or_newer_wakes() {
+    let make_agent = |id: &str| {
+        crate::agent::AgentInstance::new(
+            id,
+            "ref",
+            "room",
+            Some("alias".to_string()),
+            "codex",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        )
+    };
+    let task_from =
+        |v: serde_json::Value| -> crate::durable_state::agent_lifecycle::AgentTaskExecution {
+            serde_json::from_value(v).unwrap()
+        };
+
+    // 1. An older Blocked task in `agent_work` followed by a newer Working task whose
+    //    inbox wake is `submitting` (exact detached-process handoff) must stay Working.
+    let mut room = RuntimeSession::new(
+        "room",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    room.set_agents(vec![make_agent("worker-detached")]);
+    room.set_agent_tasks(vec![
+        task_from(serde_json::json!({
+            "task_id": "agent-event-60", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "task-correction-agent-event-60", "provider_run_id": "run-1",
+            "revision": 3, "state": "blocked", "reason": "Turn ended without completing",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1,
+            "correction_used": true, "pending_prompt_id": null,
+        })),
+        task_from(serde_json::json!({
+            "task_id": "agent-event-92", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "agent-event-92", "provider_run_id": null,
+            "revision": 1, "state": "working", "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 2,
+            "correction_used": false, "pending_prompt_id": null,
+        })),
+    ]);
+    room.set_inbox_delivery_agents(
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::from(["worker-detached".to_string()]),
+    );
+    assert_eq!(
+        room.agent_live_status("worker-detached"),
+        AgentLiveStatus::Working,
+        "older Blocked task must not suppress a submitting inbox turn"
+    );
+
+    // 2. Even when the Blocked task is still the latest row, an already-submitting inbox turn
+    //    (e.g. an after_turn wake that bypasses Blocked) is actively starting -> Working.
+    room.set_agent_tasks(vec![task_from(serde_json::json!({
+        "task_id": "agent-event-60", "room_id": "room", "agent_id": "worker-detached",
+        "prompt_id": "task-correction-agent-event-60", "provider_run_id": "run-1",
+        "revision": 3, "state": "blocked", "reason": "Turn ended without completing",
+        "obligations": [], "wait": null, "last_progress_at_ms": 1,
+        "correction_used": true, "pending_prompt_id": null,
+    }))]);
+    assert_eq!(
+        room.agent_live_status("worker-detached"),
+        AgentLiveStatus::Working,
+        "admitted submitting inbox delivery must show Working even if an earlier task is Blocked"
+    );
+
+    // 3. Once a newer task finishes Done after an older Blocked task, future pending wakes
+    //    must show Waiting (not stay permanently suppressed by the historical Blocked row).
+    room.set_agent_tasks(vec![
+        task_from(serde_json::json!({
+            "task_id": "agent-event-60", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "task-correction-agent-event-60", "provider_run_id": "run-1",
+            "revision": 3, "state": "blocked", "reason": "Turn ended without completing",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1,
+            "correction_used": true, "pending_prompt_id": null,
+        })),
+        task_from(serde_json::json!({
+            "task_id": "agent-event-92", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "agent-event-92", "provider_run_id": "run-1",
+            "revision": 2, "state": "done", "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 3,
+            "correction_used": false, "pending_prompt_id": null,
+        })),
+    ]);
+    room.set_inbox_delivery_agents(
+        std::collections::BTreeSet::from(["worker-detached".to_string()]),
+        std::collections::BTreeSet::new(),
+    );
+    assert_eq!(
+        room.agent_live_status("worker-detached"),
+        AgentLiveStatus::Waiting,
+        "historical Blocked task behind a newer Done task must not suppress future pending wakes"
+    );
+}

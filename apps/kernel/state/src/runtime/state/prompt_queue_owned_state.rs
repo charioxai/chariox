@@ -878,6 +878,13 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         provider_run_id: &str,
     ) -> Result<Option<crate::app::KernelPromptDispatch>, DaemonError> {
+        if self
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| agent.usage_limit_wait().is_some())
+        {
+            return Ok(None);
+        }
         let session = self.session_store.get_session(session_id)?;
         let Some(_promotion) = self
             .prompt_state_owner
