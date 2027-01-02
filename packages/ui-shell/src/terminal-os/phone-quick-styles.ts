@@ -41,7 +41,7 @@ export const phoneQuickStyles = `
   .terminal-os .quick-tile[aria-checked=true] { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
   .terminal-os .quick-tile[aria-checked=true] svg { color: var(--accent); }
   .terminal-os .quick-tile:last-child:nth-child(odd) { grid-column: 1/-1; }
-  .terminal-os .quick-tile small { display: block; font-weight: 400; color: var(--muted); }
+  .terminal-os .quick-tile small { display: block; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--muted); }
   :root[data-theme="dark"] .terminal-os .quick-tile[aria-checked=true] {
     background: color-mix(in srgb, var(--accent) 82%, var(--ink)); color: var(--on-accent); border-color: var(--accent);
   }
