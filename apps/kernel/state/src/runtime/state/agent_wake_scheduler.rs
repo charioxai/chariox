@@ -323,12 +323,14 @@ impl KernelRuntimeState {
             self.publish_changed_agent_trees();
             step.enter("watched process recovery");
             if !worker_recovered {
-                worker_recovered = self
-                    .recover_worker_processes(
-                        crate::hot_reload::take_watched(),
-                        crate::session::unix_epoch_ms(),
-                    )
-                    .is_ok();
+                let state = self.clone();
+                let watched = crate::hot_reload::take_watched();
+                let now = crate::session::unix_epoch_ms();
+                worker_recovered = tokio::task::spawn_blocking(move || {
+                    state.recover_worker_processes(watched, now).is_ok()
+                })
+                .await
+                .unwrap_or(false);
             }
             step.enter("watched process waits");
             while process_waits.try_join_next().is_some() {}
@@ -349,28 +351,45 @@ impl KernelRuntimeState {
                     .scheduler_stall_alerted
                     .swap(false, Ordering::AcqRel)
                 {
-                    self.notify_wake_owners(None, |_| {
-                        "Wake scheduler recovered; due wakes fire on time again".into()
-                    });
+                    let state = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        state.notify_wake_owners(None, |_| {
+                            "Wake scheduler recovered; due wakes fire on time again".into()
+                        });
+                    })
+                    .await;
                 }
                 if !recovered {
-                    recovered = self
-                        .recover_lost_agent_processes(now)
-                        .and_then(|()| self.recover_driver_wakes(now))
-                        .is_ok();
+                    let state = self.clone();
+                    recovered = tokio::task::spawn_blocking(move || {
+                        state
+                            .recover_lost_agent_processes(now)
+                            .and_then(|()| state.recover_driver_wakes(now))
+                            .is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
                 }
                 match self.tick_agent_wakes(now, true).await {
                     Err(error) => {
                         tracing::warn!(%error, "MP-08/MP-09/MP-10/MP-11 A03: wake tick retained for the dead-man sweep");
                         if !monitor.tick_failure_alerted.swap(true, Ordering::AcqRel) {
-                            self.notify_wake_owners(None, |_| "Wake alert: durable wake supervision failed; timers and receipts are not assumed successful. Retrying; restore durable state if this persists".into());
+                            let state = self.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                state.notify_wake_owners(None, |_| "Wake alert: durable wake supervision failed; timers and receipts are not assumed successful. Retrying; restore durable state if this persists".into());
+                            })
+                            .await;
                         }
                     }
                     Ok(()) => {
                         if monitor.tick_failure_alerted.swap(false, Ordering::AcqRel) {
-                            self.notify_wake_owners(None, |_| {
-                                "Durable wake supervision recovered".into()
-                            });
+                            let state = self.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                state.notify_wake_owners(None, |_| {
+                                    "Durable wake supervision recovered".into()
+                                });
+                            })
+                            .await;
                         }
                     }
                 }
@@ -381,13 +400,22 @@ impl KernelRuntimeState {
                 {
                     let report = monitor.sweep_stall_report(sweep);
                     tracing::warn!(%report, "MP-08/MP-09/MP-10/MP-11 A03: lifecycle sweep stalled");
-                    self.notify_wake_owners(None, |_| report.clone());
+                    let state = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        state.notify_wake_owners(None, |_| report.clone());
+                    })
+                    .await;
                 }
             }
             let wake_notified = self.owned.durable_state_store.wake_scheduler_notified();
             tokio::pin!(wake_notified);
             wake_notified.as_mut().enable();
-            let sleep_for = self.next_wake_scheduler_sleep(crate::session::unix_epoch_ms(), paused);
+            let state = self.clone();
+            let sleep_for = tokio::task::spawn_blocking(move || {
+                state.next_wake_scheduler_sleep(crate::session::unix_epoch_ms(), paused)
+            })
+            .await
+            .unwrap_or_else(|_| Duration::from_millis(WAKE_TICK_MS));
             step.leave();
             tokio::select! {
                 _ = &mut wake_notified => {},
@@ -497,16 +525,24 @@ impl KernelRuntimeState {
 
     /// Fires due wakes and (from the scheduler only) arms new ones.
     pub async fn tick_agent_wakes(&self, now: u64, verify: bool) -> Result<(), DaemonError> {
-        // Timers read only their scheduled rows. A failed reconciliation or an unreadable
-        // historical wake must not hold back the kernel clock.
-        self.tick_timer_wakes(now, verify)?;
-        self.tick_interaction_wakes(now)?;
-        self.resume_browser_region_cards();
-        let store = &self.owned.durable_state_store;
-        for wake in store.live_leased_agent_wakes()? {
-            self.ensure_leased_process_poll(&wake);
-        }
-        Ok(())
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Timers read only their scheduled rows. A failed reconciliation or an unreadable
+            // historical wake must not hold back the kernel clock.
+            state.tick_timer_wakes(now, verify)?;
+            state.tick_interaction_wakes(now)?;
+            state.resume_browser_region_cards();
+            let store = &state.owned.durable_state_store;
+            for wake in store.live_leased_agent_wakes()? {
+                state.ensure_leased_process_poll(&wake);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "agent.wakes",
+            message: format!("agent wake tick failed: {error}"),
+        })?
     }
 
     pub fn tick_timer_wakes(&self, now: u64, verify: bool) -> Result<(), DaemonError> {

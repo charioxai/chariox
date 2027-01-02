@@ -183,7 +183,8 @@ impl DurableKernelStateStore {
                 AppWorkerLifecycleRequest { command, response },
             )))
             .map_err(|_| LifecycleStoreError::Storage)?;
-        crate::durable_state::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|_| LifecycleStoreError::Storage)?
     }
     pub fn claim_active_app_start(

@@ -303,21 +303,33 @@ impl KernelRuntimeState {
                 if agent.pending_profile().is_none() {
                     continue;
                 }
-                let applied = state
-                    .owned
-                    .session_store
-                    .get_session(agent.session_id())
-                    .and_then(|session| {
-                        state
-                            .owned
-                            .apply_agent_profile_after_turn(&session, agent.id())
-                    });
+                let owned = state.owned.clone();
+                let session_id = agent.session_id().to_string();
+                let agent_id = agent.id().to_string();
+                let applied = tokio::task::spawn_blocking(move || {
+                    owned
+                        .session_store
+                        .get_session(&session_id)
+                        .and_then(|session| {
+                            owned.apply_agent_profile_after_turn(&session, &agent_id)
+                        })
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "apply pending agent profile after restart",
+                    message: error.to_string(),
+                })
+                .and_then(|result| result);
                 if let Err(error) = applied {
                     tracing::warn!(agent_id = agent.id(), %error, "restoring pending agent profile failed");
                 }
             }
             state.resolve_stored_agent_models().await;
-            state.owned.settle_ended_turns_after_restart();
+            let owned = state.owned.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                owned.settle_ended_turns_after_restart();
+            })
+            .await;
             // A leased turn's committed ending finishes before its successor starts.
             state
                 .resume_remote_prompt_settlements_after_restart(&idle_queue_agents)
@@ -984,12 +996,14 @@ impl KernelRuntimeState {
         if !self.owned.publication_activation.is_active() {
             return summary;
         }
-        match self
-            .with_app_side_effect_blocking(|app| {
-                app.operational_history_store()
-                    .pending_leased_accounting_agents()
-            })
+        let history = self.operational_history_store().clone();
+        match tokio::task::spawn_blocking(move || history.pending_leased_accounting_agents())
             .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "resume settled accounting retries",
+                message: format!("accounting recovery task failed: {error}"),
+            })
+            .and_then(|result| result)
         {
             Ok(targets) => {
                 for (session, agent) in targets {

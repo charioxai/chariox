@@ -1448,7 +1448,16 @@ impl KernelRuntimeState {
                 self.append_agent_durable_event("agent.updated", &agent, None)
                     .await?;
             } else {
-                agent = self.owned.persist_current_local_agent_profile(agent.id())?;
+                let owned = self.owned.clone();
+                let persist_agent_id = agent.id().to_string();
+                agent = tokio::task::spawn_blocking(move || {
+                    owned.persist_current_local_agent_profile(&persist_agent_id)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "persist agent profile",
+                    message: format!("agent profile persistence task failed: {error}"),
+                })??;
                 let _ = self.owned.session_snapshot(session_id)?;
                 if agent.usage_limit_stop().is_none() {
                     self.sync_usage_limit_interaction(&agent).await?;

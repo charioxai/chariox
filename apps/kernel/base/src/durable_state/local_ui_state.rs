@@ -220,7 +220,8 @@ impl DurableKernelStateStore {
                 },
             )))
             .map_err(|error| LocalUiStateSaveError::Storage(error.to_string()))?;
-        super::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|error| LocalUiStateSaveError::Storage(error.to_string()))?
     }
 }

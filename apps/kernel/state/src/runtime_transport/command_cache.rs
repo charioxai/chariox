@@ -819,11 +819,35 @@ impl CommandResultCache {
         fingerprint: CommandFingerprint,
         frame: &KernelOutgoingFrame,
     ) {
+        if let Some((command_id, cached)) = self
+            .complete_in_memory(command_id, fingerprint, frame)
+            .await
+        {
+            if let Err(error) = self.persist_completed_result(command_id, cached).await {
+                crate::logging::warn_with_fields(
+                    "daemon.runtime_transport",
+                    "failed to persist command result cache",
+                    serde_json::json!({
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Publishes a completed non-at-most-once result in memory immediately and returns the
+    /// payload to persist off-worker so client replies never stall on slow or frozen storage.
+    pub async fn complete_in_memory(
+        &self,
+        command_id: String,
+        fingerprint: CommandFingerprint,
+        frame: &KernelOutgoingFrame,
+    ) -> Option<(String, CachedCommandResult)> {
         let KernelOutgoingFrame::Response {
             response, error, ..
         } = frame
         else {
-            return;
+            return None;
         };
         let cached = CachedCommandResult {
             fingerprint,
@@ -832,7 +856,56 @@ impl CommandResultCache {
             error: error.clone(),
         };
         self.publish_completed_result(&command_id, &cached).await;
-        self.record_completed_order(command_id, cached).await;
+        self.record_completed_order_in_memory(&command_id, &cached)
+            .await
+            .then_some((command_id, cached))
+    }
+
+    /// Persists a best-effort command cache entry off Tokio workers.
+    /// Healthy concurrent writes serialize through `io_lock` so no durable receipt
+    /// is silently dropped, while stalled storage is bounded by a waiter cap and
+    /// lock acquisition timeout so background tasks never pile up.
+    pub async fn persist_completed_best_effort(
+        &self,
+        command_id: String,
+        cached: CachedCommandResult,
+    ) {
+        static PERSIST_WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+        const PERSIST_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        let Ok(_waiter) = PERSIST_WAITERS.try_acquire() else {
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "skipping command result cache persistence because storage writers are saturated",
+                serde_json::json!({ "command_id": command_id }),
+            );
+            return;
+        };
+        let Ok(io_guard) =
+            tokio::time::timeout(PERSIST_LOCK_TIMEOUT, persistence.io_lock.lock()).await
+        else {
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "timed out waiting for command result cache lock on stalled storage",
+                serde_json::json!({ "command_id": command_id }),
+            );
+            return;
+        };
+        if let Err(error) = self
+            .persist_completed_result_locked(persistence, io_guard, command_id, cached)
+            .await
+        {
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "failed to persist command result cache",
+                serde_json::json!({
+                    "error": error.to_string(),
+                }),
+            );
+        }
     }
 
     async fn publish_completed_result(&self, command_id: &str, cached: &CachedCommandResult) {
@@ -851,25 +924,36 @@ impl CommandResultCache {
         }
     }
 
-    async fn record_completed_order(&self, command_id: String, cached: CachedCommandResult) {
+    async fn record_completed_order_in_memory(
+        &self,
+        command_id: &str,
+        cached: &CachedCommandResult,
+    ) -> bool {
         // Account serialized response bytes even when the result is excluded from disk.
         // Do not clone and serialize large read-only responses merely to decide that they should
         // not be written. History outlines are intentionally paged and may still be large enough
         // for this work to become visible on every browser refresh.
         let result_jsonl_bytes = should_persist_completed_result(&cached.fingerprint)
             .then(|| PersistentCommandResult {
-                command_id: command_id.clone(),
+                command_id: command_id.to_owned(),
                 completed_at_ms: cached.completed_at_ms,
                 result: cached.clone(),
             })
             .and_then(|persisted| persistent_result_jsonl_bytes(&persisted).ok());
-        let result_memory_bytes = cached_command_result_memory_bytes(&command_id, &cached);
+        let result_memory_bytes = cached_command_result_memory_bytes(command_id, cached);
         let persisted_bytes = result_jsonl_bytes
             .filter(|bytes| *bytes <= COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES);
         let should_persist = persisted_bytes.is_some();
-        self.apply_retention_to_completed_results(&command_id, result_memory_bytes)
+        self.apply_retention_to_completed_results(command_id, result_memory_bytes)
             .await;
-        if !should_persist {
+        should_persist
+    }
+
+    async fn record_completed_order(&self, command_id: String, cached: CachedCommandResult) {
+        if !self
+            .record_completed_order_in_memory(&command_id, &cached)
+            .await
+        {
             return;
         }
         if let Err(error) = self.persist_completed_result(command_id, cached).await {
@@ -891,6 +975,18 @@ impl CommandResultCache {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
+        let io_guard = persistence.io_lock.lock().await;
+        self.persist_completed_result_locked(persistence, io_guard, command_id, cached)
+            .await
+    }
+
+    async fn persist_completed_result_locked(
+        &self,
+        persistence: &CommandResultPersistence,
+        _io_guard: tokio::sync::MutexGuard<'_, ()>,
+        command_id: String,
+        cached: CachedCommandResult,
+    ) -> io::Result<()> {
         let persisted = PersistentCommandResult {
             command_id,
             completed_at_ms: cached.completed_at_ms,
@@ -900,43 +996,74 @@ impl CommandResultCache {
         if next_append_bytes > COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES {
             return Ok(());
         }
-        let compact_snapshot =
-            if !self.retention.at_most_once && persistence.should_compact_now(next_append_bytes)? {
-                Some((
-                    self.persistable_completed_results_snapshot().await,
-                    self.lost_results.lock().await.clone(),
-                ))
-            } else {
-                None
-            };
-        let _guard = persistence.io_lock.lock().await;
-        if let Some(parent) = persistence.path.parent() {
-            fs::create_dir_all(parent)?;
+        let path = persistence.path.clone();
+        let retention = self.retention;
+        let max_file_bytes = persistence.max_file_bytes_before_compaction;
+        let skipped = persistence
+            .skipped_compactions
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let should_compact = if skipped >= COMMAND_RESULT_COMPACTION_SKIP_LIMIT {
+            true
+        } else if let Some(max_file_bytes) = max_file_bytes {
+            let check_path = path.clone();
+            let file_bytes = tokio::task::spawn_blocking(move || match fs::metadata(&check_path) {
+                Ok(metadata) => Ok(metadata.len()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+                Err(error) => Err(error),
+            })
+            .await
+            .map_err(io::Error::other)??;
+            file_bytes.saturating_add(next_append_bytes) > max_file_bytes
+        } else {
+            false
+        };
+        let compact_snapshot = if !retention.at_most_once && should_compact {
+            Some((
+                self.persistable_completed_results_snapshot().await,
+                self.lost_results.lock().await.clone(),
+            ))
+        } else {
+            None
+        };
+        let mut fail_sync = false;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            fail_sync =
+                retention.at_most_once && self.fail_settlement_sync.swap(false, Ordering::SeqCst);
         }
-        if self.retention.at_most_once && persistence.should_compact_now(next_append_bytes)? {
-            // Reloading preserves durable reservations for effects still pending.
-            let loaded = read_persistent_results(&persistence.path, self.retention)?;
-            let entries = loaded
-                .entries
-                .into_iter()
-                .map(|entry| entry.entry)
-                .collect::<Vec<_>>();
-            rewrite_persistent_results(&persistence.path, &entries)?;
-            persistence.skipped_compactions.store(0, Ordering::Release);
-        }
-        append_persistent_result(&persistence.path, &persisted)?;
-        if self.retention.at_most_once {
-            #[cfg(any(test, feature = "test-support"))]
-            if self.fail_settlement_sync.swap(false, Ordering::SeqCst) {
-                return Err(io::Error::other("injected settlement sync failure"));
+        let compacted = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
             }
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&persistence.path)?
-                .sync_all()?;
-        }
-        if let Some((snapshot, lost_snapshot)) = compact_snapshot {
-            rewrite_persistent_results_with_lost(&persistence.path, &snapshot, &lost_snapshot)?;
+            let mut did_compact = false;
+            if retention.at_most_once && should_compact {
+                // Reloading preserves durable reservations for effects still pending.
+                let loaded = read_persistent_results(&path, retention)?;
+                let entries = loaded
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.entry)
+                    .collect::<Vec<_>>();
+                rewrite_persistent_results(&path, &entries)?;
+                did_compact = true;
+            }
+            append_persistent_result(&path, &persisted)?;
+            if retention.at_most_once {
+                if fail_sync {
+                    return Err(io::Error::other("injected settlement sync failure"));
+                }
+                fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
+            }
+            if let Some((snapshot, lost_snapshot)) = compact_snapshot {
+                rewrite_persistent_results_with_lost(&path, &snapshot, &lost_snapshot)?;
+                did_compact = true;
+            }
+            Ok(did_compact)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        if compacted {
             persistence.skipped_compactions.store(0, Ordering::Release);
         }
         Ok(())

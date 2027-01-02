@@ -2314,12 +2314,15 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         error: Some(map_kernel_error(&error)),
                     },
                 };
-                if let Some(fingerprint) = fingerprint {
-                    runtime
-                        .command_result_cache
-                        .complete(cache_command_id, fingerprint, &outgoing)
-                        .await;
-                }
+                let persist_entry = match fingerprint {
+                    Some(fingerprint) => {
+                        runtime
+                            .command_result_cache
+                            .complete_in_memory(cache_command_id, fingerprint, &outgoing)
+                            .await
+                    }
+                    None => None,
+                };
                 let _ = try_send_outgoing_frame(
                     &outgoing_tx,
                     &close_tx,
@@ -2329,6 +2332,15 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     session_id.as_deref(),
                     attachment_id.as_deref(),
                 );
+                if let Some((command_id, cached)) = persist_entry {
+                    let persist_runtime = Arc::clone(&runtime);
+                    tokio::spawn(async move {
+                        persist_runtime
+                            .command_result_cache
+                            .persist_completed_best_effort(command_id, cached)
+                            .await;
+                    });
+                }
             });
         }
         KernelIncomingFrame::Subscribe {

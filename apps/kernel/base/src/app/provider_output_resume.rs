@@ -54,9 +54,11 @@ pub fn persist_resolved_resume_state(
     };
     let durable_state_store = app.durable_state_store();
     {
-        // MP-08 / MP-10 / MP-11: profile control retires the provider run
-        // before taking the agent-store lock. Keep that same lock order here
-        // so a source identity cannot commit onto a destination profile.
+        // Lock order: `durable_profile_writes` -> `provider_store` -> `agent_store`.
+        // Verify the active run under `providers.read()`, then drop `providers`
+        // before appending to SQLite so neither `provider_store` nor `agent_store`
+        // is held across disk I/O.
+        let durable_guard = app.agents.lock_durable_profile_write();
         let providers = app.providers.read();
         if providers
             .get_run_for_agent(provider_run.session_id(), agent_id)
@@ -70,7 +72,9 @@ pub fn persist_resolved_resume_state(
                 gate();
             }
         });
-        app.agents.set_agent_provider_resume_state_durably(
+        drop(providers);
+        app.agents.set_agent_provider_resume_state_durably_locked(
+            &durable_guard,
             &durable_state_store,
             agent_id,
             resume_state.clone(),

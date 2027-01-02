@@ -116,6 +116,119 @@ fn prompt_id_allocator_reserves_durable_blocks_without_history_scans() {
     let _ = std::fs::remove_file(path.with_extension("lock"));
 }
 
+#[cfg(unix)]
+#[test]
+fn row2841_persistent_prompt_id_allocator_serves_first_prompt_without_disk_io_after_boot() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let dir = crate::test_temp_dir::TestTempDir::new("row2841-prompt-id-boot");
+    let path = dir.path().join("prompt-ids.json");
+    let allocator = PromptIdAllocator::persistent(path.clone());
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .expect("open prompt id lock file");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "acquire exclusive flock on prompt id lock file");
+
+    let started = Instant::now();
+    let first = allocator.next_prompt_id();
+    let elapsed = started.elapsed();
+    assert!(
+        first.starts_with("prompt-"),
+        "expected prompt id prefix, got {first}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "first prompt after restart should use startup-reserved block without blocking on disk, took {elapsed:?}"
+    );
+
+    drop(lock_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn row2841_reserve_prompt_id_bounds_stalled_block_refill_and_does_not_hold_session_state_lock() {
+    use crate::session::SessionStateStore;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let dir = crate::test_temp_dir::TestTempDir::new("row2841-prompt-id-refill");
+    let path = dir.path().join("prompt-ids.json");
+    let allocator =
+        PromptIdAllocator::persistent_with_timeout(path.clone(), Duration::from_millis(250));
+    let initial_counter: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read initial counter"))
+            .expect("parse initial counter");
+    let initial_high_water = initial_counter["high_water_prompt_id"]
+        .as_u64()
+        .expect("initial high_water_prompt_id");
+    allocator.exhaust_reserved_block_for_test();
+
+    let mut service = SessionService::new(&test_config());
+    service.prompt_id_allocator = allocator;
+    let store = SessionStateStore::new(service);
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .expect("open prompt id lock file");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "acquire exclusive flock on prompt id lock file");
+
+    let store_for_worker = store.clone();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || store_for_worker.reserve_prompt_id());
+
+    // Give the worker time to enter reserve_prompt_id_block_bounded, then verify
+    // that session_state is NOT held while waiting on disk.
+    std::thread::sleep(Duration::from_millis(60));
+    let write_lock_started = Instant::now();
+    let guard = store.write();
+    assert!(
+        write_lock_started.elapsed() < Duration::from_millis(100),
+        "session_state write lock should not block on prompt id reservation"
+    );
+    drop(guard);
+
+    let reserved = worker.join().expect("worker thread should not panic");
+    let elapsed = started.elapsed();
+    assert!(
+        reserved.starts_with("prompt-"),
+        "expected fallback prompt id, got {reserved}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stalled prompt id block refill must time out boundedly, took {elapsed:?}"
+    );
+
+    // Release the lock and wait for the background reservation worker to finish
+    // before TestTempDir cleans up the directory.
+    drop(lock_file);
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_deadline {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if value["high_water_prompt_id"]
+                    .as_u64()
+                    .is_some_and(|v| v > initial_high_water)
+                {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn create_session_generates_default_aliases_from_workspace_name() {
     let mut service = SessionService::new(&test_config());

@@ -557,7 +557,7 @@ fn a_claude_export_never_reads_the_registry_twice_while_a_writer_waits() {
             WHILE_REGISTRY_READ_HELD.with(|hook| {
                 hook.replace(Some(Box::new(move || {
                     let writer = Arc::clone(&held);
-                    std::thread::spawn(move || drop(writer.write_document().unwrap()));
+                    std::thread::spawn(move || drop(writer.document.write().unwrap()));
                     while held.document.try_read().is_ok() {
                         std::thread::yield_now();
                     }

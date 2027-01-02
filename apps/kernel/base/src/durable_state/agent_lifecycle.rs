@@ -595,7 +595,7 @@ impl DurableKernelStateStore {
                 response,
                 gate: None,
             })))?;
-        Ok(PendingLifecycleOutcome(receive))
+        Ok(PendingLifecycleOutcome(receive, self.writer.clone()))
     }
     pub fn agent_tasks(
         &self,
@@ -3645,7 +3645,10 @@ pub fn finish_provider_event_submit(
     }
 }
 
-pub struct PendingLifecycleOutcome(mpsc::Receiver<Result<Outcome, DaemonError>>);
+pub struct PendingLifecycleOutcome(
+    mpsc::Receiver<Result<Outcome, DaemonError>>,
+    std::sync::Arc<super::DurableStateWriter>,
+);
 impl PendingLifecycleOutcome {
     pub fn try_result(&self) -> Option<Result<(), DaemonError>> {
         match self.0.try_recv() {
@@ -3658,8 +3661,7 @@ impl PendingLifecycleOutcome {
     }
 
     pub fn wait(self) -> Result<Outcome, DaemonError> {
-        crate::durable_state::await_writer_response(self.0)
-            .map_err(|_| error("writer response lost; intent uncertain"))?
+        self.1.await_response(self.0).map_err(error)?
     }
 }
 

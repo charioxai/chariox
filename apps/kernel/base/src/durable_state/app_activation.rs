@@ -95,12 +95,12 @@ impl DurableKernelStateStore {
                     response,
                 },
             )))?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| {
-            DaemonError::LocalTransport {
+        self.writer
+            .await_response(receiver)
+            .map_err(|_| DaemonError::LocalTransport {
                 operation: "durable_state.await_app_activation",
                 message: "App activation confirmation did not complete".into(),
-            }
-        })?
+            })?
     }
 }
 pub fn execute(connection: &mut Connection, request: AppActivationRequest) {

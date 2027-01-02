@@ -465,7 +465,7 @@ impl DurableKernelStateStore {
             .enqueue(DurableWriterRequest::StorageMaintenance(Box::new(
                 StorageMaintenanceRequest::Batch { batch, response },
             )))?;
-        await_maintenance(receiver)
+        await_maintenance(&self.writer, receiver)
     }
 
     fn reclaim_maintenance_pages(
@@ -480,7 +480,7 @@ impl DurableKernelStateStore {
                     response,
                 },
             )))?;
-        await_maintenance(receiver)
+        await_maintenance(&self.writer, receiver)
     }
 
     /// Writes the whole file anew on the writer. False: a waiting write went first.
@@ -490,7 +490,7 @@ impl DurableKernelStateStore {
             .enqueue(DurableWriterRequest::StorageMaintenance(Box::new(
                 StorageMaintenanceRequest::RewriteFile { give_way, response },
             )))?;
-        await_maintenance(receiver)
+        await_maintenance(&self.writer, receiver)
     }
 
     /// A pass reads on its own connection: a scan never holds the writer, and never holds
@@ -516,12 +516,15 @@ impl DurableKernelStateStore {
 }
 
 fn await_maintenance<T>(
+    writer: &super::DurableStateWriter,
     receiver: mpsc::Receiver<Result<T, DaemonError>>,
 ) -> Result<T, DaemonError> {
-    super::await_writer_response(receiver).map_err(|error| DaemonError::LocalTransport {
-        operation: "durable_state.maintenance.await",
-        message: error.to_string(),
-    })?
+    writer
+        .await_response(receiver)
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.maintenance.await",
+            message: error.to_string(),
+        })?
 }
 
 fn scan_candidates(
@@ -612,11 +615,13 @@ pub fn execute(
             let _ = response.send(reclaim_pages(connection, max_pages));
         }
         StorageMaintenanceRequest::RewriteFile { give_way, response } => {
-            let health = Arc::clone(health);
-            let write_waits = give_way.then_some(move || health.write_waits());
             let _ = response.send(
-                messages::forget::rewrite_file(connection, write_waits)
-                    .map_err(|error| sql_error("durable_state.maintenance.rewrite_file", error)),
+                messages::forget::rewrite_file(
+                    connection,
+                    &health.interrupt_rewrite_for_waiter,
+                    give_way,
+                )
+                .map_err(|error| sql_error("durable_state.maintenance.rewrite_file", error)),
             );
         }
     }

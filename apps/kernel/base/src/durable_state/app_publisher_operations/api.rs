@@ -9,7 +9,8 @@ impl DurableKernelStateStore {
                 PublisherOperationRequest { command, response },
             )))
             .map_err(|_| PublisherOperationError::Storage)?;
-        crate::durable_state::await_writer_response(receive)
+        self.writer
+            .await_response(receive)
             .map_err(|_| PublisherOperationError::CommitUnknown)?
     }
     pub fn begin_publisher_enrollment(

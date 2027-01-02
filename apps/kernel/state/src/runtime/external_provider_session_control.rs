@@ -113,19 +113,23 @@ pub async fn read_provider_session_turns(
     account_profile: Option<&str>,
     provider_session_id: &str,
 ) -> Result<Vec<crate::provider::ObservedExternalProviderTurn>, DaemonError> {
-    let roots = account_profile
-        .map(|profile| {
-            registered_external_provider_profile_roots_for(
-                runtime_state,
-                owner_user_id,
-                provider,
-                profile,
-            )
-        })
-        .unwrap_or_default();
+    let runtime_state = runtime_state.clone();
+    let owner_user_id = owner_user_id.to_string();
     let provider = provider.to_string();
+    let account_profile = account_profile.map(str::to_string);
     let provider_session_id = provider_session_id.to_string();
     crate::shutdown::spawn_blocking("provider session record", move || {
+        let roots = account_profile
+            .as_deref()
+            .map(|profile| {
+                registered_external_provider_profile_roots_for(
+                    &runtime_state,
+                    &owner_user_id,
+                    &provider,
+                    profile,
+                )
+            })
+            .unwrap_or_default();
         if roots.is_empty() {
             crate::app::read_external_provider_observed_turns(&provider, &provider_session_id)
         } else {

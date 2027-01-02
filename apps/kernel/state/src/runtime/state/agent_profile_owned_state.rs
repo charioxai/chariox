@@ -403,10 +403,11 @@ impl KernelRuntimeOwnedState {
         let agent = if remote_update.is_some() {
             agent
         } else {
-            // Acquire `provider_store` before `agent_store` (matching `app_bindings`) so
-            // marking non-ended runs stale is atomic with the profile commit: a `Starting`
-            // run (including `NativeTui`) finishing concurrently cannot revert the new
-            // profile even before `settle_settings_change` runs.
+            // Lock order: `durable_profile_writes` -> `provider_store` -> `agent_store`.
+            // Serialize against concurrent durable profile commits before taking
+            // `provider_store` and `agent_store` so a concurrent durable writer
+            // cannot persist a stale snapshot over this update.
+            let _durable_guard = self.agent_store.lock_durable_profile_write();
             let mut providers = changed.then(|| self.provider_store.write());
             // MP-08 / MP-10 / MP-11: source retirement fences native writes.
             // Retain identities confirmed since validation, under the same
@@ -479,14 +480,16 @@ impl KernelRuntimeOwnedState {
     }
 
     /// MP-08 / MP-10 / MP-11: an idle native run may confirm another identity
-    /// after a selection-only commit. Persist the current agent while excluding
-    /// native writes, rather than append an older profile result over them.
+    /// after a selection-only commit. Serialize against concurrent durable
+    /// profile writers via `durable_profile_writes` without holding
+    /// `agent_store` across disk I/O so readers stay unblocked when storage
+    /// stalls.
     pub fn persist_current_local_agent_profile(
         &self,
         agent_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let agents = self.agent_store.read();
-        let agent = agents.get_agent(agent_id)?;
+        let _durable_guard = self.agent_store.lock_durable_profile_write();
+        let agent = self.agent_store.get_agent(agent_id)?;
         self.persist_agent_profile_record(&agent)?;
         Ok(agent)
     }
@@ -503,17 +506,24 @@ impl KernelRuntimeOwnedState {
             .map(|descriptor| descriptor.display_name)
             .unwrap_or(provider);
         for (session_id, agent_id, agent_label) in bindings {
-            let (updated, fallback) = {
-                let mut agents = self.agent_store.write();
-                let Ok(mut agent) = agents.get_agent(agent_id) else {
+            let fallback = {
+                let _durable_guard = self.agent_store.lock_durable_profile_write();
+                let Ok(mut candidate) = self.agent_store.get_agent(agent_id) else {
                     continue;
                 };
-                let fallback =
-                    agent.fallback_account_profile_to_default(provider_family, &matches_profile);
+                let fallback = candidate
+                    .fallback_account_profile_to_default(provider_family, &matches_profile);
                 if fallback == crate::agent::AccountFallback::default() {
                     continue;
                 }
-                (agents.restore_agent(agent), fallback)
+                self.persist_agent_profile_record(&candidate)?;
+                let _ = self
+                    .agent_store
+                    .patch_committed_agent(agent_id, candidate, |live| {
+                        let _ = live
+                            .fallback_account_profile_to_default(provider_family, &matches_profile);
+                    });
+                fallback
             };
             let change = if fallback.current {
                 format!("{agent_label} now uses the default {provider_display} account.")
@@ -524,7 +534,6 @@ impl KernelRuntimeOwnedState {
                     "A substitute of {agent_label} now uses the default {provider_display} account."
                 )
             };
-            self.persist_agent_profile_record(&updated)?;
             let _ = self.session_snapshot(session_id);
             self.record_error_notice_for_agent(
                 session_id,
@@ -549,93 +558,96 @@ impl KernelRuntimeOwnedState {
         effort: Option<String>,
         service_tier: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let agent = self.agent_store.get_agent(agent_id)?;
-        if agent.session_id() != session_id {
-            return Err(DaemonError::AgentNotInSession {
-                session_id: session_id.to_string(),
-                agent_id: agent_id.to_string(),
-            });
-        }
-        let session = self.session_store.get_session(session_id)?;
-        let active_turn = self
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .is_some();
-        if crate::provider::canonical_provider_family(&provider).is_some() {
-            let account_owner_user_id =
-                crate::account_profile::provider_account_authority_owner_user_id(
-                    &self.config_projection.snapshot(),
-                    agent.owner_user_id(),
-                );
-            let confirmed = self.provider_account_profiles.get(
-                &account_owner_user_id,
-                &provider,
-                &account_profile,
-            )?;
-            if confirmed.profile_id != account_profile {
-                return Err(DaemonError::LocalTransport {
-                    operation: "commit remote agent profile",
-                    message: "selected account identity changed while the worker confirmed the profile; select the account again".into(),
+        let agent = {
+            let _durable_guard = self.agent_store.lock_durable_profile_write();
+            let agent = self.agent_store.get_agent(agent_id)?;
+            if agent.session_id() != session_id {
+                return Err(DaemonError::AgentNotInSession {
+                    session_id: session_id.to_string(),
+                    agent_id: agent_id.to_string(),
                 });
             }
-        }
-        // The worker has acknowledged the replacement profile. Completed turns
-        // can still have a running home projection; retire it so projection
-        // fallback and lagging snapshots cannot advertise the old profile.
-        // A running turn keeps its projection: the worker's step-boundary swap hands it to the
-        // successor run.
-        if let Some(binding) = agent.remote_execution().filter(|_| !active_turn) {
-            self.provider_run_projection.retire_leased_agent_runs(
-                session_id,
-                agent_id,
-                &binding.leased_agent_id,
-            );
-            if let Some(run_id) = session.active_provider_run_id() {
-                if crate::provider::worker_provider_run_id_from_projected_leased_id(
-                    &binding.leased_agent_id,
-                    run_id,
-                )
-                .is_some()
-                {
-                    self.clear_active_provider_run_session_pointer(session_id, run_id)?;
+            let session = self.session_store.get_session(session_id)?;
+            let active_turn = self
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some();
+            if crate::provider::canonical_provider_family(&provider).is_some() {
+                let account_owner_user_id =
+                    crate::account_profile::provider_account_authority_owner_user_id(
+                        &self.config_projection.snapshot(),
+                        agent.owner_user_id(),
+                    );
+                let confirmed = self.provider_account_profiles.get(
+                    &account_owner_user_id,
+                    &provider,
+                    &account_profile,
+                )?;
+                if confirmed.profile_id != account_profile {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "commit remote agent profile",
+                        message: "selected account identity changed while the worker confirmed the profile; select the account again".into(),
+                    });
                 }
             }
-        }
-        let source_account = self.agent_profile_source_account(&agent);
-        if let Some(binding) = agent.remote_execution().filter(|_| {
-            agent.provider() != provider
-                || source_account != account_profile
-                || agent.model() != model.as_deref()
-        }) {
-            self.operational_history_store
-                .rearm_recreated_remote_lease_context(session_id, agent_id, binding)?;
-        }
-        let resume_state = agent.provider_resume_state().after_profile_change(
-            agent.provider(),
-            &source_account,
-            agent.model(),
-            &provider,
-            &account_profile,
-            model.as_deref(),
-        );
-        {
-            let mut agents = self.agent_store.write();
-            let mut updated = agents.set_agent_runtime_profile_with_account_profile(
-                agent_id,
+            // The worker has acknowledged the replacement profile. Completed turns
+            // can still have a running home projection; retire it so projection
+            // fallback and lagging snapshots cannot advertise the old profile.
+            // A running turn keeps its projection: the worker's step-boundary swap hands it to the
+            // successor run.
+            if let Some(binding) = agent.remote_execution().filter(|_| !active_turn) {
+                self.provider_run_projection.retire_leased_agent_runs(
+                    session_id,
+                    agent_id,
+                    &binding.leased_agent_id,
+                );
+                if let Some(run_id) = session.active_provider_run_id() {
+                    if crate::provider::worker_provider_run_id_from_projected_leased_id(
+                        &binding.leased_agent_id,
+                        run_id,
+                    )
+                    .is_some()
+                    {
+                        self.clear_active_provider_run_session_pointer(session_id, run_id)?;
+                    }
+                }
+            }
+            let source_account = self.agent_profile_source_account(&agent);
+            if let Some(binding) = agent.remote_execution().filter(|_| {
+                agent.provider() != provider
+                    || source_account != account_profile
+                    || agent.model() != model.as_deref()
+            }) {
+                self.operational_history_store
+                    .rearm_recreated_remote_lease_context(session_id, agent_id, binding)?;
+            }
+            let resume_state = agent.provider_resume_state().after_profile_change(
+                agent.provider(),
+                &source_account,
+                agent.model(),
                 &provider,
-                model,
-                effort,
-                Some(account_profile),
-                resume_state,
-            )?;
-            updated.set_service_tier(service_tier);
-            agents.restore_agent(updated);
-        }
-        if !active_turn {
-            self.agent_store
-                .set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-        }
-        let agent = self.agent_store.get_agent(agent_id)?;
+                &account_profile,
+                model.as_deref(),
+            );
+            {
+                let mut agents = self.agent_store.write();
+                let mut updated = agents.set_agent_runtime_profile_with_account_profile(
+                    agent_id,
+                    &provider,
+                    model,
+                    effort,
+                    Some(account_profile),
+                    resume_state,
+                )?;
+                updated.set_service_tier(service_tier);
+                agents.restore_agent(updated);
+            }
+            if !active_turn {
+                self.agent_store
+                    .set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
+            }
+            self.agent_store.get_agent(agent_id)?
+        };
         let _ = self.session_snapshot(session_id)?;
         Ok(agent)
     }

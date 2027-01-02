@@ -137,28 +137,115 @@ impl KernelRuntimeState {
             effort,
             service_tier,
         };
-        let staged = owned
-            .prompt_state_owner
-            .with_active_prompt(session, agent_id, |active| {
-                if active.is_none() {
-                    return Ok(None);
-                }
-                let mut agents = owned.agent_store.write();
-                let current = agents.get_agent(agent_id)?;
-                let requested_matches = pending.provider == current.provider()
-                    && pending.model.as_deref() == current.model()
-                    && pending.effort.as_deref() == current.effort()
-                    && pending.service_tier.as_deref() == current.service_tier()
-                    && pending.account_profile == current.provider_account_profile();
-                let mut updated = current.clone();
-                updated.set_pending_profile((!requested_matches).then_some(pending));
-                if updated != current {
+        enum StagedOutcome {
+            Active(AgentInstance, AgentInstance),
+            TurnEndedWithPending(AgentInstance),
+            TurnEndedNoPending(AgentInstance),
+        }
+        let staged = {
+            let _durable_guard = owned.agent_store.lock_durable_profile_write();
+            let candidate =
+                owned
+                    .prompt_state_owner
+                    .with_active_prompt(session, agent_id, |active| {
+                        if active.is_none() {
+                            return Ok(None);
+                        }
+                        let current = owned.agent_store.get_agent(agent_id)?;
+                        let requested_matches = pending.provider == current.provider()
+                            && pending.model.as_deref() == current.model()
+                            && pending.effort.as_deref() == current.effort()
+                            && pending.service_tier.as_deref() == current.service_tier()
+                            && pending.account_profile == current.provider_account_profile();
+                        let next_pending = (!requested_matches).then_some(pending);
+                        let mut updated = current.clone();
+                        updated.set_pending_profile(next_pending.clone());
+                        Ok(Some((current, updated, next_pending)))
+                    })?;
+            match candidate {
+                None => None,
+                Some((current, updated, next_pending)) if updated != current => {
+                    // Persist outside both `prompt_state_owner` and `agent_store` locks.
                     owned.persist_agent_profile_record(&updated)?;
+                    // Disk already has `updated`, so memory must always follow the committed
+                    // `next_pending` even if the turn ended during the disk write.
+                    let committed =
+                        owned
+                            .agent_store
+                            .patch_committed_agent(agent_id, updated, |live| {
+                                live.set_pending_profile(next_pending)
+                            });
+                    let still_active = owned.prompt_state_owner.with_active_prompt(
+                        session,
+                        agent_id,
+                        |active| Ok(active.is_some()),
+                    )?;
+                    if still_active {
+                        Some(StagedOutcome::Active(current, committed))
+                    } else if committed.pending_profile().is_some() {
+                        Some(StagedOutcome::TurnEndedWithPending(current))
+                    } else {
+                        Some(StagedOutcome::TurnEndedNoPending(committed))
+                    }
                 }
-                Ok(Some((current, agents.restore_agent(updated))))
-            })?;
-        let Some((current, updated)) = staged else {
+                Some((current, updated, _)) => Some(StagedOutcome::Active(current, updated)),
+            }
+        };
+        let Some(staged) = staged else {
             return Ok(None);
+        };
+
+        let (current, updated) = match staged {
+            StagedOutcome::Active(current, updated) => (current, updated),
+            StagedOutcome::TurnEndedNoPending(committed) => return Ok(Some(committed)),
+            StagedOutcome::TurnEndedWithPending(current) => {
+                // The turn finished while `pending_profile` was being written to disk.
+                // Settle it directly against a fresh session snapshot so `pending_profile`
+                // is never left stranded on an idle agent blocking prompt admission if an
+                // immediate fallthrough would fail.
+                let owned_settle = owned.clone();
+                let settle_session_id = session.id().to_string();
+                let settle_agent_id = agent_id.to_string();
+                let applied = tokio::task::spawn_blocking(move || {
+                    let fresh_session =
+                        owned_settle.session_store.get_session(&settle_session_id)?;
+                    owned_settle.apply_agent_profile_after_turn(&fresh_session, &settle_agent_id)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "apply pending agent profile after turn",
+                    message: format!("pending profile settlement task failed: {error}"),
+                })??;
+                let settled = owned.agent_store.get_agent(agent_id)?;
+                if applied || settled.pending_profile().is_none() {
+                    self.resume_idle_agent_trigger_queues(std::collections::BTreeSet::from([(
+                        session.id().to_string(),
+                        agent_id.to_string(),
+                    )]));
+                    let changes = owned
+                        .agent_settings_view(&current)?
+                        .changes_to(&owned.agent_settings_view(&settled)?);
+                    owned.record_settings_change(
+                        agent_id,
+                        &changes,
+                        &context.origin,
+                        context.reason.as_deref(),
+                        SettingsApplies::Now,
+                    );
+                    owned.announce_settings_change(
+                        session.id(),
+                        agent_id,
+                        &changes,
+                        &context.origin,
+                        false,
+                        false,
+                    );
+                    return Ok(Some(settled));
+                }
+                // A new turn started before settlement ran; keep the staged pending profile
+                // and record/announce it as `AtTurnEnd`.
+                (current, settled)
+            }
         };
 
         let Some(pending) = updated.pending_profile() else {
@@ -373,7 +460,10 @@ impl KernelRuntimeOwnedState {
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> Result<bool, DaemonError> {
-        if session.active_prompt_for_agent(agent_id).is_some()
+        if self
+            .prompt_state_owner
+            .active_prompt_for_agent(session, agent_id)
+            .is_some()
             || !self.agent_store.has_pending_profile(agent_id)
         {
             return Ok(false);
@@ -384,44 +474,59 @@ impl KernelRuntimeOwnedState {
         if let Some(pending) = before.pending_profile() {
             self.protect_deferred_window_downshift(session.id(), &before, pending)?;
         }
-        let applied = self
-            .prompt_state_owner
-            .with_active_prompt(session, agent_id, |active| {
-                if active.is_some() {
-                    return Ok(false);
-                }
-                let agent = self.agent_store.get_agent(agent_id)?;
-                let Some(pending) = agent.pending_profile() else {
-                    return Ok(false);
-                };
-                let source_account = self.agent_profile_source_account(&agent);
-                self.provider_store
-                    .mark_agent_runs_settings_stale(session.id(), agent_id);
-
-                let mut agents = self.agent_store.write();
-                let mut current = agents.get_agent(agent_id)?;
-                if current.pending_profile() != Some(pending) {
-                    return Ok(false);
-                }
-                let resume = current.provider_resume_state().after_profile_change(
-                    current.provider(),
-                    &source_account,
-                    current.model(),
-                    &pending.provider,
-                    &pending.account_profile,
-                    pending.model.as_deref(),
-                );
-                current.set_provider(pending.provider.clone());
-                current.set_account_profile(Some(pending.account_profile.clone()));
-                current.set_model(pending.model.clone());
-                current.set_effort(pending.effort.clone());
-                current.set_service_tier(pending.service_tier.clone());
-                current.set_provider_resume_state(resume);
-                current.set_pending_profile(None);
-                self.persist_agent_profile_record(&current)?;
-                agents.restore_agent(current);
-                Ok(true)
-            })?;
+        let applied = {
+            let _durable_guard = self.agent_store.lock_durable_profile_write();
+            let candidate =
+                self.prompt_state_owner
+                    .with_active_prompt(session, agent_id, |active| {
+                        if active.is_some() {
+                            return Ok(None);
+                        }
+                        let agent = self.agent_store.get_agent(agent_id)?;
+                        let Some(pending) = agent.pending_profile().cloned() else {
+                            return Ok(None);
+                        };
+                        let source_account = self.agent_profile_source_account(&agent);
+                        self.provider_store
+                            .mark_agent_runs_settings_stale(session.id(), agent_id);
+                        let mut current = agent.clone();
+                        let resume = current.provider_resume_state().after_profile_change(
+                            current.provider(),
+                            &source_account,
+                            current.model(),
+                            &pending.provider,
+                            &pending.account_profile,
+                            pending.model.as_deref(),
+                        );
+                        current.set_provider(pending.provider.clone());
+                        current.set_account_profile(Some(pending.account_profile.clone()));
+                        current.set_model(pending.model.clone());
+                        current.set_effort(pending.effort.clone());
+                        current.set_service_tier(pending.service_tier.clone());
+                        current.set_provider_resume_state(resume.clone());
+                        current.set_pending_profile(None);
+                        Ok(Some((pending, resume, current)))
+                    })?;
+            let Some((pending, resume, current)) = candidate else {
+                return Ok(false);
+            };
+            // Persist outside `prompt_state_owner`, `provider_store`, and `agent_store`.
+            self.persist_agent_profile_record(&current)?;
+            // Disk already has the applied profile, so memory must always follow disk
+            // under `_durable_guard`.
+            let _ = self
+                .agent_store
+                .patch_committed_agent(agent_id, current, |live| {
+                    live.set_provider(pending.provider.clone());
+                    live.set_account_profile(Some(pending.account_profile.clone()));
+                    live.set_model(pending.model.clone());
+                    live.set_effort(pending.effort.clone());
+                    live.set_service_tier(pending.service_tier.clone());
+                    live.set_provider_resume_state(resume);
+                    live.set_pending_profile(None);
+                });
+            true
+        };
         if applied {
             self.invalidate_workflow_copies_after_source_agent_change(session.id(), agent_id)?;
         }

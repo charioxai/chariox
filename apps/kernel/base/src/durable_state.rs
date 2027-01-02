@@ -260,6 +260,18 @@ pub struct DurableStateWriter {
 
 #[derive(Debug, Default)]
 pub struct DurableWriterHealth {
+    #[cfg(test)]
+    test_reply_limit: std::sync::OnceLock<Duration>,
+    #[cfg(test)]
+    test_recovery_restart: std::sync::OnceLock<writer_fence::RecoveryRestartHook>,
+    #[cfg(test)]
+    test_recovery_retry_delay: std::sync::OnceLock<Duration>,
+    reply_timed_out: AtomicBool,
+    closing: AtomicBool,
+    writer_exited: AtomicBool,
+    recovery_restart_requested: AtomicBool,
+    progress: AtomicU64,
+    interrupt_rewrite_for_waiter: AtomicBool,
     fatal: AtomicBool,
     /// Set with `fatal` only when a commit's outcome is unknown, not at an
     /// ordinary writer shutdown.
@@ -632,8 +644,7 @@ impl DurableKernelStateStore {
     pub fn open_owned(path: PathBuf) -> Result<Self, DaemonError> {
         let owner = owner::acquire(&path)?;
         messages::forget::clear_words_left_by_older_versions(&path);
-        let mut store = Self::open(path)?;
-        store._owner = Some(Arc::new(owner));
+        let store = Self::open_with_owner(path, Some(Arc::new(owner)))?;
         // A deadline counts uptime: the time this kernel was stopped is given back before anything reads it.
         store.resume_agent_deadlines_after_kernel_start()?;
         // Only this store's owning kernel may settle its own crashed workers.
@@ -647,6 +658,13 @@ impl DurableKernelStateStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self, DaemonError> {
+        Self::open_with_owner(path, None)
+    }
+
+    fn open_with_owner(
+        path: PathBuf,
+        owner: Option<Arc<owner::OwnerLease>>,
+    ) -> Result<Self, DaemonError> {
         let initialize_incremental_vacuum = fs::metadata(&path)
             .map(|metadata| metadata.len() == 0)
             .unwrap_or(true);
@@ -914,6 +932,7 @@ impl DurableKernelStateStore {
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
         let writer = DurableStateWriter::start(
             &path,
+            owner.clone(),
             Arc::clone(&outside_followed),
             Arc::clone(&event_writes),
             Arc::clone(&deadline_clock),
@@ -940,7 +959,7 @@ impl DurableKernelStateStore {
             deadline_clock,
             wake_scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             appended_events: tokio::sync::broadcast::channel(APPENDED_EVENT_BACKLOG).0,
-            _owner: None,
+            _owner: owner,
             workflow_history_authority: Default::default(),
             outside_followed,
             skill_catalog_owner: false,
@@ -2008,6 +2027,7 @@ impl DurableStateWriter {
     }
     fn start(
         path: &Path,
+        owner: Option<Arc<owner::OwnerLease>>,
         outside_followed: Arc<agent_lifecycle::outside::Followed>,
         event_writes: Arc<DurableEventWriteTracker>,
         deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
@@ -2038,6 +2058,11 @@ impl DurableStateWriter {
             // Agent lifecycle operations nest their transition, wake and supervision steps here.
             .stack_size(crate::boundary_constants::KERNEL_RUNTIME_THREAD_STACK_SIZE)
             .spawn(move || {
+                // A late commit must finish and close its connection before
+                // another runtime can acquire this database, even after Drop.
+                let _owner = owner;
+                let exit_health = Arc::clone(&worker_health);
+                sync_timing::observe_writer(worker_health.clone());
                 run_durable_writer_with(
                     connection,
                     receiver,
@@ -2046,7 +2071,9 @@ impl DurableStateWriter {
                     outside_followed,
                     event_writes,
                     deadline_clock,
-                )
+                );
+                drop(_owner);
+                exit_health.mark_writer_exited();
             })
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.spawn_writer",
@@ -2069,7 +2096,7 @@ impl DurableStateWriter {
         }))?;
         // The commit includes an fsync. Hand this Tokio worker's queue to another
         // thread while waiting so a slow disk cannot stall unrelated tasks.
-        let reply = await_writer_response(response_rx);
+        let reply = self.await_response(response_rx);
         reply
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.await_write",
@@ -2185,18 +2212,13 @@ fn configure_durable_write_sync(connection: &Connection) -> Result<(), DaemonErr
 
 impl Drop for DurableStateWriter {
     fn drop(&mut self) {
+        self.health.closing.store(true, Ordering::Release);
         self.sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(worker) = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = worker.join();
-        }
+        // A silent writer keeps its owner lease for its whole lifetime.
+        let _ = self.join_while_progressing();
     }
 }
 
@@ -2227,9 +2249,31 @@ fn run_durable_writer_with(
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
 ) {
     let _stopped = writer_fence::MarkStopped(health.clone());
+    // SQLite has one progress handler per connection. Share it with the
+    // interruptible rewrite, including its original 100-instruction cadence.
+    let observing = health.clone();
+    if connection
+        .progress_handler(
+            100,
+            Some(move || {
+                observing.note_progress();
+                observing
+                    .interrupt_rewrite_for_waiter
+                    .load(Ordering::Relaxed)
+                    && observing.write_waits()
+            }),
+        )
+        .is_err()
+    {
+        health.stop_uncertain("durable_state.install_progress_handler");
+        return;
+    }
     let mut storage = storage_full::StorageProbe::new(&connection);
     let mut pending = None;
     loop {
+        if health.fatal.load(Ordering::Acquire) {
+            break;
+        }
         storage.after_request(&health);
         let Some(first) = pending.take().or_else(|| {
             let request = storage.next_request(&receiver, &mut connection, &health);
@@ -2243,6 +2287,9 @@ fn run_durable_writer_with(
         if health.fatal.load(Ordering::Acquire) {
             break;
         }
+        // A short statement may never reach the SQLite callback. Dispatch
+        // also proves the queue moved. Enqueue and timer ticks prove nothing.
+        health.note_progress();
         let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
             crate::runtime::cpu_attribution::CpuSubsystem::Durable,
         );
@@ -4285,6 +4332,13 @@ pub fn await_writer_response<T>(receiver: Receiver<T>) -> Result<T, mpsc::RecvEr
 /// the writer is congested rather than waiting indefinitely.
 pub fn await_writer_response_timeout<T>(
     receiver: Receiver<T>,
+    timeout: Duration,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    wait_for_writer_reply(&receiver, timeout)
+}
+
+fn wait_for_writer_reply<T>(
+    receiver: &Receiver<T>,
     timeout: Duration,
 ) -> Result<T, mpsc::RecvTimeoutError> {
     let observation = crate::runtime::request_metrics::RequestObservation::current();

@@ -37,6 +37,7 @@ pub(crate) struct LocalKernelPresenceRecord {
 
 pub(crate) struct LocalKernelPresenceLease {
     path: PathBuf,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     heartbeat_task: JoinHandle<()>,
 }
 
@@ -92,9 +93,12 @@ impl LocalKernelPresenceLease {
 
         let heartbeat_path = path.clone();
         let heartbeat_router = Arc::clone(router);
+        let machine_presence = Arc::new(std::sync::Mutex::new(machine_presence));
+        let write_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_heartbeat = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_for_lease = Arc::clone(&stop_heartbeat);
         let heartbeat_task = tokio::spawn(async move {
             let mut record = record;
-            let mut machine_presence = machine_presence;
             loop {
                 // Local browsers pick only a kernel that is on the relay, so a
                 // (re)connection is published at once, not at the next heartbeat.
@@ -102,34 +106,74 @@ impl LocalKernelPresenceLease {
                     _ = tokio::time::sleep(ACTIVE_KERNEL_HEARTBEAT_INTERVAL) => {}
                     Ok(()) = relay_connection.changed() => {}
                 }
-                let relay_status = heartbeat_router.transport_relay_status_snapshot().await;
-                if let Some(lease) = machine_presence.as_ref() {
-                    if let Err(error) =
-                        lease.update(heartbeat_router.kernel_identity(&relay_status))
-                    {
-                        log_machine_presence_error(&error);
-                        machine_presence = None;
-                    }
+                if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
                 }
+                let relay_status = heartbeat_router.transport_relay_status_snapshot().await;
+                let identity = heartbeat_router.kernel_identity(&relay_status);
                 record.heartbeat_at_ms = now_unix_ms();
                 record.machine_alias = relay_status.machine_alias;
                 record.relay_url = relay_status.relay_url;
                 record.relay_connected = relay_status.connected;
-                if let Err(error) = write_presence_record(&heartbeat_path, &record) {
-                    crate::logging::warn_with_fields(
-                        "daemon.local_presence",
-                        "failed to refresh local kernel presence",
-                        serde_json::json!({
-                            "error": error.to_string(),
-                            "path": heartbeat_path,
-                        }),
-                    );
-                    break;
+                if write_in_flight
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // A previous presence write is still blocked on storage; skip this tick
+                    // rather than stalling a Tokio worker or piling up blocking threads.
+                    continue;
                 }
+                let path = heartbeat_path.clone();
+                let next_record = record.clone();
+                let machine_presence = Arc::clone(&machine_presence);
+                let write_in_flight = Arc::clone(&write_in_flight);
+                let stop_heartbeat = Arc::clone(&stop_heartbeat);
+                let _ = tokio::task::spawn_blocking(move || {
+                    struct ClearInFlight(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for ClearInFlight {
+                        fn drop(&mut self) {
+                            self.0.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    let _clear = ClearInFlight(write_in_flight);
+                    if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(mut guard) = machine_presence.lock() {
+                        if let Some(lease) = guard.as_ref() {
+                            if let Err(error) = lease.update(identity) {
+                                log_machine_presence_error(&error);
+                                *guard = None;
+                            }
+                        }
+                    }
+                    if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(error) = write_presence_record(&path, &next_record) {
+                        crate::logging::warn_with_fields(
+                            "daemon.local_presence",
+                            "failed to refresh local kernel presence",
+                            serde_json::json!({
+                                "error": error.to_string(),
+                                "path": path,
+                            }),
+                        );
+                        stop_heartbeat.store(true, std::sync::atomic::Ordering::Release);
+                    } else if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = fs::remove_file(&path);
+                    }
+                });
             }
         });
         Some(Self {
             path,
+            stopped: stopped_for_lease,
             heartbeat_task,
         })
     }
@@ -137,6 +181,8 @@ impl LocalKernelPresenceLease {
 
 impl Drop for LocalKernelPresenceLease {
     fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
         self.heartbeat_task.abort();
         if let Err(error) = fs::remove_file(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {

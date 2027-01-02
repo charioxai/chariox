@@ -78,12 +78,17 @@ impl KernelRuntimeState {
             )?;
         }
         if let Some(service_tier) = service_tier {
-            let mut agents = owned.agent_store.write();
-            let mut current = agents.get_agent(&agent_id)?;
-            if current.service_tier() != Some(service_tier.as_str()) {
-                current.set_service_tier(Some(service_tier));
+            let _durable_guard = owned.agent_store.lock_durable_profile_write();
+            let previous = owned.agent_store.get_agent(&agent_id)?;
+            if previous.service_tier() != Some(service_tier.as_str()) {
+                let mut current = previous.clone();
+                current.set_service_tier(Some(service_tier.clone()));
                 owned.persist_agent_profile_record(&current)?;
-                agents.restore_agent(current);
+                let _ = owned
+                    .agent_store
+                    .patch_committed_agent(&agent_id, current, |live| {
+                        live.set_service_tier(Some(service_tier))
+                    });
             }
         }
         let scope_changed = execution_mode.is_some() || permission_level.is_some();

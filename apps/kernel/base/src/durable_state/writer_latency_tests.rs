@@ -608,3 +608,401 @@ fn row780_scoped_timer_candidates_and_late_work_association_ordinals() {
         "count through newer sequence must be 2 after older sequence joined w2"
     );
 }
+
+#[test]
+fn row2841_an_unanswered_commit_stops_admission_without_claiming_success() {
+    use storage_full::DurableWriterCondition;
+
+    for lifecycle in [false, true] {
+        let root = scratch("stuck-writer");
+        let mut store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let (release, stalled) = mpsc::channel::<()>();
+        let health = Arc::new(DurableWriterHealth::default());
+        health
+            .test_reply_limit
+            .set(Duration::from_millis(100))
+            .unwrap();
+        let observed = health.clone();
+        let path = store.path.clone();
+        let worker = std::thread::spawn(move || {
+            // Keep the receiver live. A disconnected channel is a different failure.
+            let _ = stalled.recv_timeout(Duration::from_secs(3));
+            run_durable_writer(Connection::open(path).unwrap(), receiver, observed);
+        });
+        store.writer = Arc::new(DurableStateWriter {
+            sender: Mutex::new(Some(sender)),
+            worker: Mutex::new(Some(worker)),
+            health,
+        });
+        let result = if lifecycle {
+            store
+                .agent_lifecycle(agent_lifecycle::Operation::Outside(
+                    agent_lifecycle::outside::Mutation::RunStates { states: Vec::new() },
+                ))
+                .map(|_| ())
+        } else {
+            store
+                .append_event("unanswered", None, serde_json::json!({}))
+                .map(|_| ())
+        };
+        let condition = store.take_writer_condition_change();
+        let admission = store.require_writer_healthy();
+        let _ = release.send(());
+        assert!(result.is_err(), "a silent writer must not report a commit");
+        assert_eq!(condition, Some(DurableWriterCondition::Stopped));
+        assert_eq!(store.take_writer_condition_change(), None);
+        assert!(admission.is_err());
+        assert!(store
+            .append_event("later", None, serde_json::json!({}))
+            .is_err());
+        let worker = store.writer.worker.lock().unwrap().take().unwrap();
+        worker.join().unwrap();
+        let count: i64 = Connection::open(store.path.clone())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM durable_state_events WHERE kind IN ('unanswered','later')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "the stopped writer processed a queued request");
+    }
+}
+
+#[test]
+fn row2841_a_busy_writer_keeps_the_write_waiting_behind_it() {
+    #[derive(Debug)]
+    struct LongWrite(mpsc::Sender<()>);
+    impl DurableWriterCustomOp for LongWrite {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            self.0.send(()).unwrap();
+            // The same request stays at the head. Only SQLite's own progress
+            // callback can distinguish this work from a wedged write.
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(1200) {
+                db.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<500)
+                    SELECT sum(i) FROM n;",
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+    }
+    let root = scratch("busy-writer");
+    let store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+    // The rewrite uses SQLite's only progress callback to give way to a
+    // pending request. It must leave progress observation in place afterwards.
+    assert!(store.rewrite_state_file(false).unwrap());
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(400))
+        .unwrap();
+    let (started, ready) = mpsc::channel();
+    store
+        .enqueue_custom_write(Box::new(LongWrite(started)))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    store
+        .append_event("behind-a-long-write", None, serde_json::json!({}))
+        .unwrap();
+    store.require_writer_healthy().unwrap();
+    assert_eq!(store.take_writer_condition_change(), None);
+}
+
+#[test]
+fn row2841_vacuum_copy_keeps_making_progress_during_wal_writes() {
+    #[derive(Debug)]
+    struct SlowCopy;
+    impl DurableWriterCustomOp for SlowCopy {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            db.execute_batch(
+                "CREATE TABLE copy_test (b BLOB); INSERT INTO copy_test VALUES (zeroblob(524288));",
+            )
+            .unwrap();
+            sync_timing::slow_wal_writes(30);
+            false
+        }
+    }
+    let root = scratch("slow-copy");
+    let store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+    store.enqueue_custom_write(Box::new(SlowCopy)).unwrap();
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(350))
+        .unwrap();
+    let started = Instant::now();
+    assert!(store.rewrite_state_file(false).unwrap());
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "did not exercise a slow file copy"
+    );
+    store
+        .append_event("after-vacuum", None, serde_json::json!({}))
+        .unwrap();
+    store.require_writer_healthy().unwrap();
+}
+
+#[test]
+fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
+    #[derive(Debug)]
+    struct HeldCommit {
+        ready: mpsc::Sender<()>,
+        release: Receiver<()>,
+        reply: mpsc::Sender<()>,
+    }
+    impl DurableWriterCustomOp for HeldCommit {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(
+                "CREATE TABLE late_commit (n INTEGER); INSERT INTO late_commit VALUES (1);",
+            )
+            .unwrap();
+            self.ready.send(()).unwrap();
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            tx.commit().unwrap();
+            let _ = self.reply.send(());
+            false
+        }
+    }
+    enum First {
+        Reply,
+        Fence,
+        Drop,
+    }
+    for first in [First::Reply, First::Fence, First::Drop] {
+        let root = scratch("late-commit");
+        let path = root.0.join("kernel.db");
+        let store = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+        let (ready, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let restart_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&restart_calls);
+        store
+            .writer
+            .health
+            .test_recovery_restart
+            .set(writer_fence::RecoveryRestartHook(Arc::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })))
+            .unwrap();
+        store
+            .writer
+            .health
+            .test_reply_limit
+            .set(Duration::from_millis(200))
+            .unwrap();
+        store
+            .enqueue_custom_write(Box::new(HeldCommit {
+                ready,
+                release: held,
+                reply,
+            }))
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        if matches!(first, First::Reply) {
+            assert!(store.writer.await_response(result).is_err());
+        }
+        if !matches!(first, First::Drop) {
+            assert!(
+                store.fence_writer().is_err(),
+                "physical fence was never confirmed"
+            );
+        }
+        let health = store.writer.health.clone();
+        drop(store);
+        assert!(health.reply_timed_out.load(Ordering::Acquire));
+        assert!(
+            DurableKernelStateStore::open_owned(path.clone()).is_err(),
+            "a second owner raced the live commit"
+        );
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match DurableKernelStateStore::open_owned(path.clone()) {
+                Ok(store) => break store,
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => panic!("late writer did not release ownership: {error}"),
+            }
+        };
+        let count: i64 = Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM late_commit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            restart_calls.load(Ordering::Acquire),
+            0,
+            "an already-dropped store must not trigger an automatic recovery restart"
+        );
+        drop(reopened);
+    }
+}
+
+#[test]
+fn row2841_large_rewrite_spreads_one_slow_sync_over_the_copy() {
+    #[derive(Debug)]
+    struct SlowSync;
+    impl DurableWriterCustomOp for SlowSync {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE sync_test (b BLOB); INSERT INTO sync_test VALUES (zeroblob(1048576));").unwrap();
+            sync_timing::delay_wal_sync();
+            false
+        }
+    }
+    let root = scratch("slow-sync");
+    let store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+    store.enqueue_custom_write(Box::new(SlowSync)).unwrap();
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(400))
+        .unwrap();
+    let started = Instant::now();
+    assert!(store.rewrite_state_file(false).unwrap());
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the WAL was not synced"
+    );
+    store
+        .append_event("after-slow-sync", None, serde_json::json!({}))
+        .unwrap();
+    store.require_writer_healthy().unwrap();
+}
+
+#[test]
+fn row2841_late_writer_exits_after_reply_timeout_and_restarts_to_resume_saving() {
+    use storage_full::DurableWriterCondition;
+
+    #[derive(Debug)]
+    struct HeldCommit {
+        ready: mpsc::Sender<()>,
+        release: Receiver<()>,
+        reply: mpsc::Sender<()>,
+    }
+    impl DurableWriterCustomOp for HeldCommit {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(
+                "CREATE TABLE late_auto_recovery (n INTEGER); INSERT INTO late_auto_recovery VALUES (1);",
+            )
+            .unwrap();
+            self.ready.send(()).unwrap();
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            tx.commit().unwrap();
+            let _ = self.reply.send(());
+            false
+        }
+    }
+    let root = scratch("auto-recovery");
+    let path = root.0.join("kernel.db");
+    let store = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+    let (ready, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let (reply, result) = mpsc::channel();
+    let (restart_tx, restart_rx) = mpsc::channel::<()>();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_hook = Arc::clone(&attempts);
+    store
+        .writer
+        .health
+        .test_recovery_retry_delay
+        .set(Duration::from_millis(10))
+        .unwrap();
+    store
+        .writer
+        .health
+        .test_recovery_restart
+        .set(writer_fence::RecoveryRestartHook(Arc::new(move || {
+            let n = attempts_hook.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                // First try meets a busy turn; recovery must retry until accepted.
+                return Err(writer_fence::RecoveryRestartRefusal::Retry(
+                    "a turn is still running".into(),
+                ));
+            }
+            let _ = restart_tx.send(());
+            Ok(())
+        })))
+        .unwrap();
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(150))
+        .unwrap();
+    store
+        .enqueue_custom_write(Box::new(HeldCommit {
+            ready,
+            release: held,
+            reply,
+        }))
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(store.writer.await_response(result).is_err());
+    assert!(store.writer.health.reply_timed_out.load(Ordering::Acquire));
+    assert_eq!(store.writer_condition(), DurableWriterCondition::Stopped);
+    assert!(store
+        .append_event("while-stopped", None, serde_json::json!({}))
+        .is_err());
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        0,
+        "restart must not be requested while the late write is still running"
+    );
+
+    // Release the late commit while the store is still live (no manual fence/drop).
+    release.send(()).unwrap();
+    restart_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("late writer must exit and request recovery restart once its write finishes");
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        2,
+        "recovery must retry once after a transient refusal and then stop on Ok"
+    );
+
+    // Perform the restart the normal hot-reload path drives: drop the old store
+    // (joining the already-exited writer cleanly) and reopen owned state.
+    drop(store);
+    let reopened = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+    assert_eq!(
+        reopened.writer_condition(),
+        DurableWriterCondition::Writable
+    );
+    reopened.require_writer_healthy().unwrap();
+    let late_count: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM late_auto_recovery", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        late_count, 1,
+        "the late commit must be present after restart"
+    );
+    reopened
+        .append_event("after-auto-recovery", None, serde_json::json!({}))
+        .unwrap();
+    let after_count: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM durable_state_events WHERE kind = 'after-auto-recovery'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_count, 1,
+        "the restarted kernel must save again without manual intervention"
+    );
+}

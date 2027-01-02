@@ -801,7 +801,18 @@ impl KernelRuntimeState {
             // Admit the prompt's task before pre-start preparation so an early Stop cancels the
             // task and returns AgentWorkUpdated (matching Stop during provider startup) instead of
             // NothingToStop. A02 below withdraws the task if preparation or submission fails.
-            let admitted = self.owned.admit_agent_task(&prepared)?;
+            // Run on a blocking thread so a stalled durable writer never pins a Tokio core worker.
+            let owned_for_admit = self.owned.clone();
+            let (mut prepared, admitted) = tokio::task::spawn_blocking(move || {
+                let result = owned_for_admit.admit_agent_task(&prepared);
+                (prepared, result)
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.lifecycle",
+                message: format!("agent task admission task failed: {error}"),
+            })?;
+            let admitted = admitted?;
             // Boxed: keeps the outer submission future small on deep call stacks.
             let submission = Box::pin(async {
                 // Row 2058: track pre-start prompt preparation so a Stop arriving while account or
@@ -1174,17 +1185,26 @@ impl KernelRuntimeState {
             // blocks on the owner for work that never started.
             // One that a Stop cancelled during the start stays cancelled.
             if submission.is_err() && admitted {
-                let stopped = self
-                    .owned
-                    .durable_state_store
-                    .agent_task(prepared.prompt.id())?
-                    .is_some_and(|task| {
-                        task.state
-                            == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
-                    });
-                if !stopped {
-                    self.owned.withdraw_agent_task(prepared.prompt.id())?;
-                }
+                let owned_for_withdraw = self.owned.clone();
+                let withdraw_prompt_id = prepared.prompt.id().to_string();
+                tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+                    let stopped = owned_for_withdraw
+                        .durable_state_store
+                        .agent_task(&withdraw_prompt_id)?
+                        .is_some_and(|task| {
+                            task.state
+                                == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                        });
+                    if !stopped {
+                        owned_for_withdraw.withdraw_agent_task(&withdraw_prompt_id)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "agent.lifecycle",
+                    message: format!("agent task withdrawal task failed: {error}"),
+                })??;
             }
             if submission.is_ok() {
                 self.reconcile_delegated_prompt(delegated_parent, &prepared);

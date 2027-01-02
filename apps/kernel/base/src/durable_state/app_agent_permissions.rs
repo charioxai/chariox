@@ -123,7 +123,9 @@ impl DurableKernelStateStore {
                 AgentPermissionRequest { command, response },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        self.writer
+            .await_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
     /// `kernel` is the other machine the agent is on; an answer counts for that place only.

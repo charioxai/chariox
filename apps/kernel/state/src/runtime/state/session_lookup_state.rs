@@ -222,6 +222,35 @@ impl KernelRuntimeState {
             .collect()
     }
 
+    /// Pure in-memory session list (no SQLite reads), used as a fallback when storage is
+    /// stalled or fenced so read-only queries stay responsive.
+    pub fn list_sessions_in_memory(&self) -> Vec<crate::session::RuntimeSession> {
+        self.owned
+            .session_store
+            .list_sessions()
+            .into_iter()
+            .map(|mut session| {
+                let agents = self.owned.agent_store.get_session_agents(session.id());
+                session.set_agents(agents);
+                self.owned.project_session_runtime_view(&mut session);
+                session
+            })
+            .collect()
+    }
+
+    /// Pure in-memory session lookup (no SQLite reads), used as a fallback when storage is
+    /// stalled or fenced so read-only state queries stay responsive.
+    pub fn session_in_memory_for_read(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let mut session = self.owned.session_store.get_session(session_id)?;
+        let agents = self.owned.agent_store.get_session_agents(session.id());
+        session.set_agents(agents);
+        self.owned.project_session_runtime_view(&mut session);
+        Ok(session)
+    }
+
     /// Resolves one stored Room with its agents and in-memory runtime view for
     /// `ResolveSession` without building a full snapshot or republishing projections.
     pub fn resolve_session_for_read(

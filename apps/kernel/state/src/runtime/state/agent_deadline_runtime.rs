@@ -197,7 +197,13 @@ impl KernelRuntimeState {
             return Ok(());
         }
         let mut due = Vec::new();
-        let deadlines = self.owned.durable_state_store.agent_deadlines()?;
+        let store = self.owned.durable_state_store.clone();
+        let deadlines = tokio::task::spawn_blocking(move || store.agent_deadlines())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.deadlines",
+                message: format!("agent deadlines read failed: {error}"),
+            })??;
         if deadlines.iter().any(|deadline| {
             deadline.state == AgentDeadlineState::Armed && deadline.deadline_ms > now
         }) {
@@ -206,36 +212,56 @@ impl KernelRuntimeState {
                 || now < last_beat
                 || now.saturating_sub(last_beat) >= DEADLINE_CLOCK_BEAT_INTERVAL_MS
             {
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::BeatDeadlineClock { now })?;
+                let store = self.owned.durable_state_store.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.agent_lifecycle(Operation::BeatDeadlineClock { now })
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "agent.deadlines",
+                    message: format!("agent deadline beat failed: {error}"),
+                })??;
             }
         }
         self.warn_of_deadlines(&deadlines, now);
         self.forget_deadline_work(&deadlines);
-        for deadline in deadlines {
-            if deadline.deadline_ms > now {
-                continue;
+        let state = self.clone();
+        let fenced_due = tokio::task::spawn_blocking(move || -> Result<Vec<_>, DaemonError> {
+            let mut due = Vec::new();
+            for deadline in deadlines {
+                if deadline.deadline_ms > now {
+                    continue;
+                }
+                if deadline.stopped_at_ms.is_some()
+                    && !state.agent_work_remains(&deadline.session_id, &deadline.agent_id)?
+                {
+                    continue;
+                }
+                // What the limit stops is read before the cleanup removes it, and kept across retries.
+                let work = state.deadline_work_at_reach(&deadline);
+                // Messages the limit retires were never refused by a delivery; the owner is told once.
+                let retires_messages = deadline.reached_at_ms.is_none()
+                    && state.has_pending_agent_message(&deadline.session_id, &deadline.agent_id);
+                // Fence every due agent before awaiting any physical cleanup.
+                state
+                    .owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::ReachDeadline {
+                        room: deadline.session_id.clone(),
+                        agent: deadline.agent_id.clone(),
+                        now,
+                        stopped: false,
+                    })?;
+                due.push((deadline, work, retires_messages));
             }
-            if deadline.stopped_at_ms.is_some()
-                && !self.agent_work_remains(&deadline.session_id, &deadline.agent_id)?
-            {
-                continue;
-            }
-            // What the limit stops is read before the cleanup removes it, and kept across retries.
-            let work = self.deadline_work_at_reach(&deadline);
-            // Messages the limit retires were never refused by a delivery; the owner is told once.
-            let retires_messages = deadline.reached_at_ms.is_none()
-                && self.has_pending_agent_message(&deadline.session_id, &deadline.agent_id);
-            // Fence every due agent before awaiting any physical cleanup.
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::ReachDeadline {
-                    room: deadline.session_id.clone(),
-                    agent: deadline.agent_id.clone(),
-                    now,
-                    stopped: false,
-                })?;
+            Ok(due)
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "agent.deadlines",
+            message: format!("agent deadline fencing failed: {error}"),
+        })??;
+        for (deadline, work, retires_messages) in fenced_due {
             if retires_messages {
                 self.show_deadline_status(&deadline.session_id, &deadline.agent_id)
                     .await;
@@ -257,16 +283,24 @@ impl KernelRuntimeState {
                         // the child first; a failed parent delivery must not keep it running.
                         // Leave the receipt unfinished on failure so the next tick retries.
                         self.send_limit_ended_notice(deadline).await?;
-                        let stopped = self
-                            .owned
-                            .durable_state_store
-                            .agent_lifecycle(Operation::ReachDeadline {
-                                room: room.clone(),
-                                agent: agent.clone(),
-                                now: crate::session::unix_epoch_ms(),
-                                stopped: true,
-                            })
-                            .map(|_| ());
+                        let store = self.owned.durable_state_store.clone();
+                        let room_owned = room.clone();
+                        let agent_owned = agent.clone();
+                        let stopped = tokio::task::spawn_blocking(move || {
+                            store
+                                .agent_lifecycle(Operation::ReachDeadline {
+                                    room: room_owned,
+                                    agent: agent_owned,
+                                    now: crate::session::unix_epoch_ms(),
+                                    stopped: true,
+                                })
+                                .map(|_| ())
+                        })
+                        .await
+                        .map_err(|error| DaemonError::LocalTransport {
+                            operation: "agent.deadlines",
+                            message: format!("agent deadline stop record failed: {error}"),
+                        })?;
                         // The Room hears of it once: when the first cleanup finishes.
                         if stopped.is_ok() {
                             self.owned.clear_deadline_agent_focus(room, agent);

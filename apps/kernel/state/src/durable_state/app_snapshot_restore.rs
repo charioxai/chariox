@@ -165,7 +165,8 @@ impl DurableStoreAppRestoreExt for DurableKernelStateStore {
             fault,
         }))
         .map_err(|_| Error::StorageUnavailable)?;
-        crate::durable_state::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|_| Error::StorageUnavailable)?
     }
     fn app_snapshot_restore_committed(

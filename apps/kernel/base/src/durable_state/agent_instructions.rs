@@ -82,7 +82,7 @@ impl DurableKernelStateStore {
                     response,
                 },
             )))?;
-        super::await_writer_response(receiver).map_err(failed)?
+        self.writer.await_response(receiver).map_err(failed)?
     }
 
     pub fn agent_instructions(

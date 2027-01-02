@@ -30,6 +30,9 @@ pub struct WatcherRuns {
     live: std::sync::Mutex<BTreeMap<String, LiveRun>>,
     /// Tells each run apart, so a run that ends removes only itself.
     next_run: std::sync::atomic::AtomicU64,
+    /// Single-flight gate so a stalled SQLite read never piles up blocking tasks
+    /// or pins a Tokio core worker during transport maintenance.
+    schedule_in_flight: std::sync::atomic::AtomicBool,
     /// Check Now asks for a poll run before its time.
     check_now: std::sync::Mutex<BTreeSet<String>>,
     /// When an ended stream may start again, and how many times in a row it ended.
@@ -307,6 +310,44 @@ impl KernelRuntimeState {
     /// Starts each run that is due, releases held events and notices gaps. Runs on the transport
     /// tick, so watchers start again after a kernel restart without a request.
     pub fn schedule_watchers(&self) {
+        if self
+            .owned
+            .watcher_runs
+            .schedule_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                struct ClearInFlight(Arc<WatcherRuns>);
+                impl Drop for ClearInFlight {
+                    fn drop(&mut self) {
+                        self.0
+                            .schedule_in_flight
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _clear = ClearInFlight(Arc::clone(&state.owned.watcher_runs));
+                state.schedule_watchers_blocking();
+            });
+        } else {
+            self.owned
+                .watcher_runs
+                .schedule_in_flight
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.schedule_watchers_blocking();
+        }
+    }
+
+    fn schedule_watchers_blocking(&self) {
         let store = &self.owned.durable_state_store;
         let runs = &self.owned.watcher_runs;
         let records = match store.watchers(None) {

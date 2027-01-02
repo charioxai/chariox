@@ -20,8 +20,6 @@ const NEWEST_FORMAT: i32 = 1;
 const READERS_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 const RETRIES: u32 = 60;
-/// While the file is written anew: SQLite steps between two looks for a waiting write.
-const STEPS_BETWEEN_LOOKS: i32 = 100;
 
 /// Remembers whether the file still has to be written anew. A folder that already knows texts
 /// starts with yes: an older version may have deleted some of them.
@@ -256,11 +254,12 @@ fn require_room_for_a_copy(path: &Path) -> Result<(), DaemonError> {
 /// On the writer's connection: false when a waiting write ended the try. Nothing changes then.
 pub fn rewrite_file(
     connection: &Connection,
-    write_waits: Option<impl FnMut() -> bool + Send + 'static>,
+    interrupt_for_waiter: &std::sync::atomic::AtomicBool,
+    give_way: bool,
 ) -> rusqlite::Result<bool> {
-    connection.progress_handler(STEPS_BETWEEN_LOOKS, write_waits)?;
+    interrupt_for_waiter.store(give_way, std::sync::atomic::Ordering::Relaxed);
     let written = connection.execute_batch("VACUUM;");
-    connection.progress_handler(0, None::<fn() -> bool>)?;
+    interrupt_for_waiter.store(false, std::sync::atomic::Ordering::Relaxed);
     match written {
         Err(error) if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
             return Ok(false)
