@@ -3,6 +3,9 @@
 // The Room's Extensions view: pick one of the Room's agents and tick the MCPs, Scripts and
 // Connectors it may use, in the prototype's Node-extensions panel. Skills are not here:
 // they are used through `$` in the prompt.
+import { ActionButton } from "../design-system/ActionButton.js"
+import { Checkbox } from "../design-system/Checkbox.js"
+import { SelectField } from "../design-system/SelectField.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react"
 import { reportUiError } from "./ui-error.js"
 
@@ -90,10 +93,10 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
     <div className="workflow-settings workflow-extensions-settings" data-room-extensions data-phase={state.phase}>
       {fixedAgent ? <dl className="workflow-node-parameters" aria-label="Extension agent details">{[["Alias", state.agents.find(agent => agent.id === state.agentId)?.label ?? ""], ["ID", state.agentId ?? ""]].map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd data-tooltip={value} data-tooltip-overflow="">{value}</dd></Fragment>)}</dl> : <div className="room-setup-list">
         <label className="room-setup-row"><Icon name="agent" /><span className="room-setup-label">Agent</span>
-          <select className="ui-select" data-extension-agent value={state.agentId ?? ""} disabled={state.agents.length === 0 || state.applying} onChange={event => session.chooseAgent(event.target.value)}>
+          <SelectField data-extension-agent value={state.agentId ?? ""} disabled={state.agents.length === 0 || state.applying} onChange={event => session.chooseAgent(event.target.value)}>
             {state.agents.length === 0 ? <option value="">No agents</option> : null}
             {state.agents.map(agent => <option key={agent.id} value={agent.id}>{agent.label}</option>)}
-          </select></label>
+          </SelectField></label>
       </div>}
       <label className="workflow-inspector-text"><span>Search extensions</span>
         <input data-extension-search value={state.search} placeholder="Name, description, adapter" onChange={event => session.search(event.target.value)} />
@@ -115,7 +118,7 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
                 <header>{group.title}</header>
                 {rows.map(row => (
                   <label key={row.key} className="workflow-inspector-check workflow-extension-toggle" data-extension-row hidden={!visible(row)}>
-                    <input type="checkbox" data-extension-toggle={row.key} checked={draftSet.has(row.key)} disabled={state.applying} onChange={() => session.toggle(row.key)} />
+                    <Checkbox data-extension-toggle={row.key} checked={draftSet.has(row.key)} disabled={state.applying} onChange={() => session.toggle(row.key)} />
                     <span className="workflow-extension-copy"><span data-extension-label>{row.name}</span>{row.detail ? <span data-extension-detail>{row.detail}</span> : null}</span>
                   </label>
                 ))}
@@ -127,7 +130,7 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
       ) : null}
       <div className="workflow-node-field-actions">
         {state.phase === "failed" ? <button type="button" className="workflow-settings-button" data-extension-retry onClick={() => { session.retry() }}>Try again</button> : null}
-        <ActionControl action="room.extensions"><button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.stale || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button></ActionControl>
+        <ActionControl action="room.extensions"><ActionButton kind="inverted" data-extension-apply disabled={state.phase !== "ready" || state.stale || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</ActionButton></ActionControl>
       </div>
       {state.notice?.phase === "ready" ? <p className="workflow-settings-notice" role="status">{state.notice.message}</p> : null}
     </div>
