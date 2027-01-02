@@ -1227,6 +1227,18 @@ impl AgentToolInvoker for ThinkingInvoker {
                         }
                     }
                     Err(detached_result) => {
+                        if detached_result
+                            .as_ref()
+                            .is_ok_and(|answer| answer.cancelled)
+                        {
+                            if remaining == 0
+                                && !shared_task.has_pending_agent_answers()
+                                && shared_task.view().state == VoiceConversationState::Thinking
+                            {
+                                shared_task.set_state(VoiceConversationState::Listening);
+                            }
+                            return;
+                        }
                         let stored_in_pane = detached_result.as_ref().is_ok_and(|answer| {
                             answer.stored_in_pane && !answer.text.trim().is_empty()
                         });
@@ -1251,6 +1263,7 @@ impl AgentToolInvoker for ThinkingInvoker {
                             .push_back(AgentToolOutcome {
                                 text: spoken,
                                 stored_in_pane,
+                                cancelled: false,
                             });
                         shared_task.agent_answer_ready.notify_one();
                         if remaining == 0
@@ -1343,6 +1356,18 @@ impl AgentToolInvoker for ThinkingInvoker {
                         }
                     }
                     Err(detached_result) => {
+                        if detached_result
+                            .as_ref()
+                            .is_ok_and(|answer| answer.cancelled)
+                        {
+                            if remaining == 0
+                                && !shared_task.has_pending_agent_answers()
+                                && shared_task.view().state == VoiceConversationState::Thinking
+                            {
+                                shared_task.set_state(VoiceConversationState::Listening);
+                            }
+                            return;
+                        }
                         let stored_in_pane = detached_result.as_ref().is_ok_and(|answer| {
                             answer.stored_in_pane && !answer.reply.trim().is_empty()
                         });
@@ -1367,6 +1392,7 @@ impl AgentToolInvoker for ThinkingInvoker {
                             .push_back(AgentToolOutcome {
                                 text: spoken,
                                 stored_in_pane,
+                                cancelled: false,
                             });
                         shared_task.agent_answer_ready.notify_one();
                         if remaining == 0

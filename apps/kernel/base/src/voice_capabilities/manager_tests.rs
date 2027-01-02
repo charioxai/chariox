@@ -1333,6 +1333,7 @@ impl AgentToolInvoker for StreamingTestInvoker {
                 reply: sentences.join(" "),
                 streamed_all: true,
                 stored_in_pane: true,
+                cancelled: false,
             })
         })
     }
@@ -2086,6 +2087,7 @@ async fn row2505_active_response_defers_request_response_and_requeues_rejected_o
                         reply: "First streamed sentence.".to_owned(),
                         streamed_all: true,
                         stored_in_pane: true,
+                        cancelled: false,
                     })
                 } else {
                     // Non-streamed completion to exercise idle send_tool_result.
@@ -2093,6 +2095,7 @@ async fn row2505_active_response_defers_request_response_and_requeues_rejected_o
                         reply: "Quick answer.".to_owned(),
                         streamed_all: false,
                         stored_in_pane: true,
+                        cancelled: false,
                     })
                 }
             })

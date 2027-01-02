@@ -154,6 +154,9 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
                     )
                 })??;
 
+            if outcome.cancelled {
+                return Ok(AgentToolOutcome::cancelled());
+            }
             let summary = prepare_spoken_text(&outcome.text, max_spoken_chars);
             if summary.text.trim().is_empty() {
                 Ok(AgentToolOutcome::spoken_only(EMPTY_AGENT_REPLY_FALLBACK))
@@ -161,6 +164,7 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
                 Ok(AgentToolOutcome {
                     text: summary.text,
                     stored_in_pane: outcome.stored_in_pane,
+                    cancelled: false,
                 })
             }
         })
@@ -2077,8 +2081,10 @@ async fn dispatch_tool_call(
             match result {
                 Ok(outcome) => (
                     truncate_tool_output(&outcome.reply, MAX_TOOL_OUTPUT_CHARS),
-                    outcome.streamed_all && forwarded > 0,
-                    outcome.stored_in_pane && !outcome.reply.trim().is_empty(),
+                    outcome.cancelled || (outcome.streamed_all && forwarded > 0),
+                    !outcome.cancelled
+                        && outcome.stored_in_pane
+                        && !outcome.reply.trim().is_empty(),
                 ),
                 Err(err) => {
                     let msg = user_facing_error_message(&err);
@@ -2100,8 +2106,8 @@ async fn dispatch_tool_call(
             {
                 Ok(outcome) => (
                     truncate_tool_output(&outcome.text, MAX_TOOL_OUTPUT_CHARS),
-                    false,
-                    outcome.stored_in_pane && !outcome.text.trim().is_empty(),
+                    outcome.cancelled,
+                    !outcome.cancelled && outcome.stored_in_pane && !outcome.text.trim().is_empty(),
                 ),
                 Err(err) => (user_facing_error_message(&err), false, false),
             }

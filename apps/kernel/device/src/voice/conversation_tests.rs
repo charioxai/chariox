@@ -2884,6 +2884,7 @@ async fn row2505_talk_out_of_band_streamed_sentences_preserve_pending_user_follo
                     reply: sentences.join(" "),
                     streamed_all: true,
                     stored_in_pane: true,
+                    cancelled: false,
                 })
             })
         }

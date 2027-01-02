@@ -542,6 +542,7 @@ impl PromptTheAgent {
         Ok(AgentToolOutcome {
             text: outcome.reply,
             stored_in_pane: outcome.stored_in_pane,
+            cancelled: outcome.cancelled,
         })
     }
 
@@ -663,6 +664,7 @@ impl PromptTheAgent {
                         reply: final_reply,
                         streamed_all,
                         stored_in_pane: true,
+                        cancelled: false,
                     });
                 }
                 PromptAnswer::EndedWithoutAnswer { last_words } => {
@@ -711,6 +713,7 @@ impl PromptTheAgent {
                             reply: String::new(),
                             streamed_all: true,
                             stored_in_pane: false,
+                            cancelled: true,
                         });
                     }
                     if !streamed_sentences.is_empty() {
@@ -742,12 +745,14 @@ impl PromptTheAgent {
                             reply: msg,
                             streamed_all: true,
                             stored_in_pane,
+                            cancelled: false,
                         });
                     }
                     return Ok(ToolInvocationOutcome {
                         reply: msg,
                         streamed_all: false,
                         stored_in_pane,
+                        cancelled: false,
                     });
                 }
                 PromptAnswer::Pending => {}
@@ -759,6 +764,11 @@ impl PromptTheAgent {
                     Ok(piece) => {
                         if reply_belongs_to_prompt(&piece, &prompt_id) {
                             match piece.signal {
+                                ReplySignal::TurnCancelled => {
+                                    turn_cancelled = true;
+                                    splitter.clear_unsaid();
+                                }
+                                _ if turn_cancelled => {}
                                 ReplySignal::Chunk => emit_spoken_sentences(
                                     splitter.pieces(&piece),
                                     on_sentence.as_ref(),
@@ -774,10 +784,6 @@ impl PromptTheAgent {
                                     on_sentence.as_ref(),
                                     &mut streamed_sentences,
                                 ),
-                                ReplySignal::TurnCancelled => {
-                                    turn_cancelled = true;
-                                    splitter.clear_unsaid();
-                                }
                             }
                         }
                     }
@@ -795,12 +801,14 @@ impl PromptTheAgent {
                                 reply: msg,
                                 streamed_all: true,
                                 stored_in_pane: false,
+                                cancelled: false,
                             });
                         }
                         return Ok(ToolInvocationOutcome {
                             reply: msg,
                             streamed_all: false,
                             stored_in_pane: false,
+                            cancelled: false,
                         });
                     }
                     Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
@@ -1363,7 +1371,10 @@ mod tests {
             "a stopped turn must not speak an ended-without-answer notice or cancelled tail: {remaining:?}"
         );
         assert!(
-            outcome.reply.is_empty() && outcome.streamed_all && !outcome.stored_in_pane,
+            outcome.cancelled
+                && outcome.reply.is_empty()
+                && outcome.streamed_all
+                && !outcome.stored_in_pane,
             "a stopped turn must not be taken for ended without an answer: {outcome:?}"
         );
     }
@@ -1427,7 +1438,10 @@ mod tests {
             "stopped turn must not emit any spoken sentence: {emitted:?}"
         );
         assert!(
-            outcome.reply.is_empty() && outcome.streamed_all && !outcome.stored_in_pane,
+            outcome.cancelled
+                && outcome.reply.is_empty()
+                && outcome.streamed_all
+                && !outcome.stored_in_pane,
             "stopped turn must not return an EndedWithoutAnswer reply: {outcome:?}"
         );
     }

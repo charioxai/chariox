@@ -337,6 +337,8 @@ pub struct AgentToolOutcome {
     /// True when the answer already stands in the agent's pane history, so live Talk must not
     /// mirror its spoken readback a second time.
     pub stored_in_pane: bool,
+    /// True when the turn was explicitly stopped/cancelled rather than completing with an answer.
+    pub cancelled: bool,
 }
 
 impl AgentToolOutcome {
@@ -344,6 +346,7 @@ impl AgentToolOutcome {
         Self {
             text: text.into(),
             stored_in_pane: true,
+            cancelled: false,
         }
     }
 
@@ -351,6 +354,15 @@ impl AgentToolOutcome {
         Self {
             text: text.into(),
             stored_in_pane: false,
+            cancelled: false,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            text: String::new(),
+            stored_in_pane: false,
+            cancelled: true,
         }
     }
 }
@@ -366,6 +378,9 @@ pub struct ToolInvocationOutcome {
     /// `true` when the answer already stands in the agent's pane history, so live Talk must not
     /// mirror its spoken readback a second time.
     pub stored_in_pane: bool,
+    /// `true` when the turn was explicitly stopped/cancelled so duplex/reconnect callers must
+    /// not trigger an unsolicited spoken reply.
+    pub cancelled: bool,
 }
 
 /// Invokes a Chariox agent through the normal kernel prompt/turn path.
@@ -406,8 +421,9 @@ pub trait AgentToolInvoker: Send + Sync {
                 .await?;
             Ok(ToolInvocationOutcome {
                 reply: outcome.text,
-                streamed_all: false,
+                streamed_all: outcome.cancelled,
                 stored_in_pane: outcome.stored_in_pane,
+                cancelled: outcome.cancelled,
             })
         })
     }
