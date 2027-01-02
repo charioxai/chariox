@@ -519,4 +519,53 @@ test("Row 3288: accounts set-default, remove, and use-on send direct owner reque
       replace: false,
     },
   })
+
+  // Real ListGatewayKernels wire shape carries no key_thumbprint / public_key_thumbprint;
+  // accounts use-on still succeeds and lets the kernel resolve the enrolled peer's key thumbprint.
+  const sentNoThumb: unknown[] = []
+  const useOnRealShape = await runAccountsUseOnRequest(
+    parseArguments("accounts use-on", ["--to", "Laptop", "claude", "claude1"]),
+    async body => {
+      sentNoThumb.push(body)
+      if ("ListGatewayKernels" in body) {
+        return {
+          GatewayKernelsListed: {
+            kernels: [{
+              name: "Laptop",
+              kernel_id: "kernel-laptop",
+              label: "Laptop",
+              machine_id: "machine-laptop",
+              status: "online",
+              last_seen_ms: 1,
+              gateway_ready: true,
+              via: "relay",
+            }],
+          },
+        }
+      }
+      return {
+        ProviderAccountCopied: {
+          receipt: {
+            operation_id: "op-3288-real",
+            provider: "claude",
+            source_profile_id: "claude1",
+            target_kernel_id: "kernel-laptop",
+            account_profile: "copy-5678",
+          },
+        },
+      }
+    },
+    { generateOperationId: () => "op-3288-real" },
+  )
+  assert.equal(useOnRealShape.status, "ready")
+  assert.deepEqual(sentNoThumb[1], {
+    CopyProviderAccountToKernel: {
+      provider: "claude",
+      account_profile: "claude1",
+      operation_id: "op-3288-real",
+      target_kernel_id: "kernel-laptop",
+      target_key_thumbprint: "",
+      replace: false,
+    },
+  })
 })

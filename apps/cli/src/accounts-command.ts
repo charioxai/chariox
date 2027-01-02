@@ -403,10 +403,9 @@ export async function runAccountsUseOnRequest(
     throw new CommandFailure("not_found", `no connected machine matched --to "${to}"`)
   }
   const targetEntry = listed.find(kernel => kernel.kernel_id === targetKernelId)
+  // ListGatewayKernels does not return a key thumbprint; when omitted, the kernel resolves
+  // the enrolled same-owner peer's verified public key thumbprint from owner authority.
   const thumbprint = targetEntry?.key_thumbprint ?? targetEntry?.public_key_thumbprint ?? ""
-  if (!thumbprint) {
-    throw new CommandFailure("kernel_error", `target machine "${to}" did not report its key thumbprint`)
-  }
   const response = await send({
     CopyProviderAccountToKernel: {
       provider,

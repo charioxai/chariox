@@ -1003,3 +1003,54 @@ fn row3288_codex_shared_workspace_id_does_not_drop_colleagues_pending_rename() {
         "UnknownLocal"
     );
 }
+
+#[test]
+fn row3288_explicit_legacy_copy_name_is_never_overwritten_on_identity_refresh() {
+    let (_temp, registry) = row3288_fixture();
+    let created = registry
+        .create_managed("owner-a", "claude", "Claude copy")
+        .unwrap();
+    assert_eq!(created.label, "Claude copy");
+
+    // Refreshing identity must never overwrite a name the person explicitly chose,
+    // even when that name matches a legacy copy pattern like "Claude copy".
+    let updated = registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            &created.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@example.com".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        updated.label, "Claude copy",
+        "Explicit person-chosen name 'Claude copy' must not be overwritten on identity refresh"
+    );
+
+    // Explicitly renaming an existing account to a legacy-shaped name also stays untouched.
+    let second = registry.create_managed("owner-a", "codex", "Work").unwrap();
+    let renamed = registry
+        .rename("owner-a", "codex", &second.profile_id, "Codex copy")
+        .unwrap();
+    assert_eq!(renamed.label, "Codex copy");
+    let refreshed = registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &second.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("bob@example.com".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        refreshed.label, "Codex copy",
+        "Explicit rename to 'Codex copy' must not be overwritten on identity refresh"
+    );
+}

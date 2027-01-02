@@ -5277,6 +5277,9 @@ fn refresh_automatic_label(
     previous_identity: Option<&str>,
 ) -> bool {
     let profile = &document.profiles[index];
+    if profile.label_source == Some(ProviderAccountLabelSource::Explicit) {
+        return false;
+    }
     let is_legacy_copy_label =
         account_copy::is_generated_copy_label(&profile.public.label, &profile.public.profile_id)
             || account_copy::is_legacy_provider_copy_label(
