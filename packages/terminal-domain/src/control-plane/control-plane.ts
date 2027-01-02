@@ -61,6 +61,7 @@ export interface KernelEntry {
 export interface PendingKernelRemoval {
   readonly targetId: string
   readonly kernelName: string
+  readonly machineId?: string | null
   readonly removedAt: string
   readonly undoUntil: string
 }

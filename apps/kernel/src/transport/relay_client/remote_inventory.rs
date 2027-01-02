@@ -156,7 +156,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
     for _ in 0..LIVE_PASS_ATTEMPTS {
         let pass = projection.begin_live_pass();
         let seen = live_pass(&runtime_config, &projection, main.as_ref()).await?;
-        let verdict = DaemonConfig::update_machine_registry(|registry| {
+        let verdict = DaemonConfig::update_machine_presence(|registry, forgotten| {
             // Compare and set, before anything is written: a pass that a newer pass or a Remove
             // overtook changes neither the registry nor the projection.
             let verdict = projection.live_pass_verdict(pass);
@@ -172,6 +172,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
                     return LivePassVerdict::Superseded;
                 }
             }
+            let now_ms = unix_epoch_ms();
             let mut fresh_linked_kernels = None;
             // Membership is the directory's: a machine Cloud no longer links (Remove unlinks it)
             // is forgotten by every kernel that remembers it through that directory, not only
@@ -197,7 +198,9 @@ pub(crate) async fn refresh_remote_inventory_projection(
                             .filter(|entry| entry.directory.as_deref() == Some(directory))
                             .map(|entry| &entry.machine_id),
                     );
-                    machine_presence::forget_unlinked(registry, directory, &unlinked);
+                    for entry in machine_presence::forget_unlinked(registry, directory, &unlinked) {
+                        crate::config::record_forgotten_machine_in(forgotten, entry, now_ms);
+                    }
                 }
             }
             let mut inventory = machine_presence::reconcile(
@@ -205,8 +208,9 @@ pub(crate) async fn refresh_remote_inventory_projection(
                 seen.listed,
                 &projection.online_machine_ids(),
                 &runtime_config.host_machine_id,
-                unix_epoch_ms(),
+                now_ms,
             );
+            crate::config::prune_forgotten_machines_in(forgotten, registry, now_ms);
             inventory.directory = directory.clone();
             projection.publish_live(pass, inventory, seen.remote_kernels, fresh_linked_kernels)
         })?;

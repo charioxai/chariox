@@ -567,18 +567,38 @@ impl RemoteRelayInventoryProjectionStore {
     /// A live pass needs no compare and set against it: it reads the approval from the registry it
     /// holds when it publishes.
     pub fn approve_machine(&self, live: RemoteMachineRecord) -> RemoteMachineRecord {
+        self.restore_live_machine(live, true)
+    }
+
+    /// Restores a live machine record in the projection with its exact trust status (`approved`),
+    /// clearing stale pre-undo directory reads and any duplicate offline entry.
+    pub fn restore_live_machine(
+        &self,
+        mut live: RemoteMachineRecord,
+        approved: bool,
+    ) -> RemoteMachineRecord {
+        let trust_status = if approved {
+            crate::local::RemoteMachineTrustStatus::Approved
+        } else {
+            crate::local::RemoteMachineTrustStatus::Pending
+        };
+        live.trust_status = trust_status.clone();
+        live.pending = !approved;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let approved = match state
+        state
+            .offline_machines
+            .retain(|machine| machine.machine_id != live.machine_id);
+        let updated = match state
             .remote_machines
             .iter_mut()
             .find(|existing| existing.machine_id == live.machine_id)
         {
             Some(existing) => {
-                existing.trust_status = crate::local::RemoteMachineTrustStatus::Approved;
-                existing.pending = false;
+                existing.trust_status = trust_status;
+                existing.pending = !approved;
                 existing.clone()
             }
             None => {
@@ -590,7 +610,7 @@ impl RemoteRelayInventoryProjectionStore {
         crate::local::provider_requests::sort_remote_machines(&mut state.remote_machines);
         drop(state);
         self.notify_inventory_changed();
-        approved
+        updated
     }
 
     /// A removed machine leaves every list; the caller holds the registry it was removed from.
@@ -617,6 +637,9 @@ impl RemoteRelayInventoryProjectionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.registry_revision += 1;
+        // Clear stale pre-undo directory reads so the next live pass cannot immediately re-forget
+        // the freshly restored machine before fresh post-undo directory reads arrive.
+        state.machine_directory_reads.clear();
         if state
             .remote_machines
             .iter()
@@ -631,6 +654,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.offline_machines.sort_by_key(|machine| {
             (
                 std::cmp::Reverse(machine.last_seen_ms),
+                machine.display_name.to_ascii_lowercase(),
                 machine.machine_id.clone(),
             )
         });

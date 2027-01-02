@@ -30,6 +30,8 @@ export const RemovedKernels = memo(function RemovedKernels({
   const awaitingBaseline = useRef(Boolean(listPendingKernelRemovals))
   const [toastEntry, setToastEntry] = useState<PendingKernelRemoval | null>(null)
   const [held, setHeld] = useState(false)
+  const activeRef = useRef(active)
+  activeRef.current = active
 
   useEffect(() => (active ? watchKernelRemovals?.call(navigator) : undefined), [active, navigator, watchKernelRemovals])
   const removed = useResource(pendingKernelRemovalsResource, null, undefined)
@@ -90,7 +92,11 @@ export const RemovedKernels = memo(function RemovedKernels({
 
   const undo = useKeyedAction("kernel.undo-remove", (entry: PendingKernelRemoval) => entry.targetId, async entry => {
     try { await undoKernelRemoval!.call(navigator, entry) }
-    catch (error) { notify(`Could not undo removal of ${entry.kernelName}. Try again.`); throw error }
+    catch (error) {
+      if (activeRef.current) setToastEntry(current => current ?? entry)
+      notify(`Could not undo removal of ${entry.kernelName}. Try again.`)
+      throw error
+    }
   })
 
   if (!undoKernelRemoval || !active || !toastEntry) return null

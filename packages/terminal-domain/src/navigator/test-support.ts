@@ -77,7 +77,7 @@ export class FakeLink implements KernelLink {
     // The kernel ends the subscription of a detached attachment with `session_unavailable`.
     if (detached !== undefined && this.subscriptions.delete(detached)) queueMicrotask(() => this.emit({ event: "session_unavailable", session_id: "r1", message: "The attachment ended." } as unknown as KernelEventRecord, { attachmentId: detached }))
     if (("ListKernelAccessGrants" in request || "RevokeKernelAccessGrant" in request) && !this.passkeyFeed) throw new Error("Kernel access is not available on this connection yet. Wait for the passkey feed after connecting.")
-    const result = ("ListRemoteMachines" in request || "ForgetRemoteMachine" in request ? this.machinesAnswer(request) : this.answer(request)) ?? ("ListKernelAccessGrants" in request ? this.accessReply : undefined)
+    const result = ("ListRemoteMachines" in request || "ForgetRemoteMachine" in request || "ApproveRemoteMachine" in request ? this.machinesAnswer(request) : this.answer(request)) ?? ("ListKernelAccessGrants" in request ? this.accessReply : undefined)
     if (result instanceof Error) throw result
     return result as TResponse
   }

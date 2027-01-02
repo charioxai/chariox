@@ -344,3 +344,242 @@ fn local_request_api_removing_a_machine_deletes_its_registry_entry_and_it_return
         "a removed machine that connects again is a new, pending machine"
     );
 }
+
+#[test]
+fn forgotten_offline_machine_survives_restart_within_24h_and_is_restored_by_approve_forgotten_only()
+{
+    crate::test_support::isolated_env_test!();
+    let now_ms = crate::session::unix_epoch_ms();
+    let two_hours_ago = now_ms.saturating_sub(2 * 60 * 60 * 1000);
+    let directory = "https://cloud.test/account/realm".to_string();
+    DaemonConfig::update_machine_registry(|registry| {
+        registry.push(crate::config::PersistedMachineRegistration {
+            machine_id: "machine-offline-undo".to_string(),
+            approved: true,
+            last_seen_ms: two_hours_ago,
+            display_name: Some("old-mac".to_string()),
+            directory: Some(directory.clone()),
+            public_key_thumbprint: Some("thumb-offline-1".to_string()),
+            paired_at_ms: Some(two_hours_ago),
+        });
+    })
+    .expect("persist offline machine");
+
+    // First kernel instance forgets the offline machine.
+    {
+        let harness = LocalRouterTestHarness::with_config(DaemonConfig::for_tests());
+        harness.with_app_mut(|app| {
+            app.remote_relay_inventory_projection_store()
+                .restore_offline_machine(crate::local::OfflineMachineRecord {
+                    machine_id: "machine-offline-undo".to_string(),
+                    display_name: "old-mac".to_string(),
+                    last_seen_ms: two_hours_ago,
+                    directory: Some(directory.clone()),
+                });
+        });
+        match harness
+            .dispatch(LocalDaemonRequest::ForgetRemoteMachine(
+                crate::local::ForgetRemoteMachineRequest {
+                    machine_ref: "machine-offline-undo".to_string(),
+                },
+            ))
+            .expect("forget offline machine should succeed")
+        {
+            LocalDaemonResponse::RemoteMachineForgotten { machine_id, .. } => {
+                assert_eq!(machine_id, "machine-offline-undo");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(DaemonConfig::worker_machine_revoked("machine-offline-undo"));
+        assert!(DaemonConfig::machine_registry_entries()
+            .iter()
+            .all(|entry| entry.machine_id != "machine-offline-undo"));
+    }
+
+    // Second kernel instance simulates a restart reading the forgotten entry solely from disk.
+    let restarted = LocalRouterTestHarness::with_config(DaemonConfig::for_tests());
+    // Seed two stale pre-undo directory reads without the machine to ensure restore clears them.
+    restarted.with_app_mut(|app| {
+        let store = app.remote_relay_inventory_projection_store();
+        store.record_directory_machines(&directory, Some(std::collections::BTreeSet::new()));
+        store.record_directory_machines(&directory, Some(std::collections::BTreeSet::new()));
+    });
+    match restarted
+        .dispatch(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "machine-offline-undo".to_string(),
+                forgotten_only: true,
+            },
+        ))
+        .expect("undo after kernel restart within 24h must succeed")
+    {
+        LocalDaemonResponse::RemoteMachineApproved { machine } => {
+            assert_eq!(machine.machine_id, "machine-offline-undo");
+            assert_eq!(machine.display_name, "old-mac");
+            assert_eq!(machine.directory.as_deref(), Some(directory.as_str()));
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    assert!(!DaemonConfig::worker_machine_revoked(
+        "machine-offline-undo"
+    ));
+    let restored = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|entry| entry.machine_id == "machine-offline-undo")
+        .expect("restored machine must be persisted in DaemonConfig.machines");
+    assert!(restored.approved);
+    assert_eq!(restored.last_seen_ms, two_hours_ago);
+    assert_eq!(restored.display_name.as_deref(), Some("old-mac"));
+    assert_eq!(restored.directory.as_deref(), Some(directory.as_str()));
+    assert_eq!(
+        restored.public_key_thumbprint.as_deref(),
+        Some("thumb-offline-1")
+    );
+
+    // ListRemoteMachines must include the restored offline machine immediately, and stale
+    // pre-undo directory reads must not mark it gone.
+    restarted.with_app_mut(|app| {
+        let store = app.remote_relay_inventory_projection_store();
+        let ids = [String::from("machine-offline-undo")];
+        assert!(
+            store.gone_machines(&directory, ids.iter()).is_empty(),
+            "stale pre-undo directory reads must be cleared on restore"
+        );
+    });
+    match restarted
+        .dispatch(LocalDaemonRequest::ListRemoteMachines(
+            ListRemoteMachinesRequest,
+        ))
+        .expect("list remote machines should succeed")
+    {
+        LocalDaemonResponse::RemoteMachinesListed {
+            offline_machines, ..
+        } => {
+            let entry = offline_machines
+                .iter()
+                .find(|machine| machine.machine_id == "machine-offline-undo")
+                .expect("restored machine must appear in offline_machines");
+            assert_eq!(entry.display_name, "old-mac");
+            assert_eq!(entry.last_seen_ms, two_hours_ago);
+            assert_eq!(entry.directory.as_deref(), Some(directory.as_str()));
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // A second forgotten_only approve for the same machine must be refused cleanly.
+    let err = restarted
+        .dispatch(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "machine-offline-undo".to_string(),
+                forgotten_only: true,
+            },
+        ))
+        .expect_err("already-restored machine must not restore twice");
+    assert!(
+        err.to_string().contains("was forgotten on this kernel"),
+        "unexpected error: {err}"
+    );
+
+    // A persisted forgotten entry older than 24 hours must be pruned and refused.
+    let expired_at = now_ms.saturating_sub(crate::config::FORGOTTEN_MACHINE_UNDO_WINDOW_MS + 1_000);
+    DaemonConfig::remember_forgotten_remote_machine(
+        crate::config::PersistedMachineRegistration {
+            machine_id: "machine-expired".to_string(),
+            approved: true,
+            last_seen_ms: expired_at,
+            display_name: Some("ancient-mac".to_string()),
+            directory: Some(directory),
+            ..Default::default()
+        },
+        expired_at,
+    )
+    .expect("persist expired forgotten entry");
+    let expired_err = restarted
+        .dispatch(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "machine-expired".to_string(),
+                forgotten_only: true,
+            },
+        ))
+        .expect_err("forgotten entry past 24h window must be refused");
+    assert!(
+        expired_err
+            .to_string()
+            .contains("was forgotten on this kernel"),
+        "unexpected error: {expired_err}"
+    );
+}
+
+#[test]
+fn forgotten_pending_machine_unlinked_by_directory_stays_pending_after_undo() {
+    crate::test_support::isolated_env_test!();
+    let now_ms = crate::session::unix_epoch_ms();
+    let two_hours_ago = now_ms.saturating_sub(2 * 60 * 60 * 1000);
+    let directory = "https://cloud.test/account/realm".to_string();
+    DaemonConfig::update_machine_registry(|registry| {
+        registry.push(crate::config::PersistedMachineRegistration {
+            machine_id: "machine-pending-unlinked".to_string(),
+            approved: false,
+            last_seen_ms: two_hours_ago,
+            display_name: Some("pending-mac".to_string()),
+            directory: Some(directory.clone()),
+            public_key_thumbprint: None,
+            paired_at_ms: None,
+        });
+    })
+    .expect("persist pending machine");
+
+    let harness = LocalRouterTestHarness::with_config(DaemonConfig::for_tests());
+    // Two directory reads without the machine mark it unlinked; forget_unlinked drops it and
+    // records it in the 24-hour forgotten_machines Undo list.
+    let unlinked = harness.with_app_mut(|app| {
+        let store = app.remote_relay_inventory_projection_store();
+        store.record_directory_machines(&directory, Some(std::collections::BTreeSet::new()));
+        store.record_directory_machines(&directory, Some(std::collections::BTreeSet::new()));
+        let ids = [String::from("machine-pending-unlinked")];
+        store.gone_machines(&directory, ids.iter())
+    });
+    assert!(unlinked.contains("machine-pending-unlinked"));
+    DaemonConfig::update_machine_presence(|registry, forgotten| {
+        let dropped =
+            crate::runtime::machine_presence::forget_unlinked(registry, &directory, &unlinked);
+        for entry in dropped {
+            crate::config::record_forgotten_machine_in(forgotten, entry, now_ms);
+        }
+        crate::config::prune_forgotten_machines_in(forgotten, registry, now_ms);
+    })
+    .expect("forget unlinked pending machine");
+    assert!(DaemonConfig::machine_registry_entries().is_empty());
+
+    // Undo (forgotten_only: true) must restore the machine with its original Pending state,
+    // never auto-approving a machine that was never approved.
+    match harness
+        .dispatch(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "machine-pending-unlinked".to_string(),
+                forgotten_only: true,
+            },
+        ))
+        .expect("undo of unlinked pending machine must succeed")
+    {
+        LocalDaemonResponse::RemoteMachineApproved { machine } => {
+            assert_eq!(machine.machine_id, "machine-pending-unlinked");
+            assert_eq!(
+                machine.trust_status,
+                crate::local::RemoteMachineTrustStatus::Pending
+            );
+            assert!(machine.pending);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let restored = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|entry| entry.machine_id == "machine-pending-unlinked")
+        .expect("restored pending machine must be persisted");
+    assert!(
+        !restored.approved,
+        "Undo must preserve approved=false for a machine that was never approved"
+    );
+}

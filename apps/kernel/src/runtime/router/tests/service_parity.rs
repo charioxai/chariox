@@ -1287,10 +1287,10 @@ async fn undo_forget_needs_an_unambiguous_forgotten_machine() {
         .into_iter()
         .any(|m| m.machine_id == "pending-1" && !m.approved));
 
+    let now_ms = crate::session::unix_epoch_ms();
     for id in ["twin-a", "twin-b"] {
-        f.router
-            .runtime_state()
-            .remember_forgotten_remote_machine(PersistedMachineRegistration {
+        DaemonConfig::remember_forgotten_remote_machine(
+            PersistedMachineRegistration {
                 machine_id: id.into(),
                 display_name: Some("Twin Laptop".into()),
                 approved: true,
@@ -1298,7 +1298,10 @@ async fn undo_forget_needs_an_unambiguous_forgotten_machine() {
                 directory: Some("cloud:realm-1".into()),
                 public_key_thumbprint: None,
                 paired_at_ms: None,
-            });
+            },
+            now_ms,
+        )
+        .unwrap();
     }
     let ambiguous = f
         .run(
@@ -1313,10 +1316,7 @@ async fn undo_forget_needs_an_unambiguous_forgotten_machine() {
     );
     for id in ["twin-a", "twin-b"] {
         assert_eq!(
-            f.router
-                .runtime_state()
-                .forgotten_remote_machine_id(id)
-                .as_deref(),
+            DaemonConfig::forgotten_remote_machine_id(id, now_ms).as_deref(),
             Ok(id),
             "a refused undo keeps both forgotten"
         );
@@ -1620,8 +1620,8 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
     use tokio_tungstenite::tungstenite::Message;
 
     let f = fixture("remote-undo-forget");
-    // Target kernel B has its own KernelRuntimeState (so its own forgotten_remote_machines map),
-    // completely separate from caller kernel A's forgotten_remote_machines.
+    // Target kernel B runs a separate DaemonApp/router from caller kernel A; the undo list lives
+    // in persisted DaemonConfig rather than per-instance in-memory state.
     let target_app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let target_router = Arc::new(CommandRouter::with_interactive_capacity(
         Arc::new(Mutex::new(target_app)),
@@ -1650,11 +1650,11 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
         });
     })
     .unwrap();
-    // Seed two ambiguous forgotten entries ONLY on target kernel B.
+    let now_ms = crate::session::unix_epoch_ms();
+    // Seed two ambiguous forgotten entries in kernel B's persisted Undo list.
     for id in ["twin-b1", "twin-b2"] {
-        target_router
-            .runtime_state()
-            .remember_forgotten_remote_machine(PersistedMachineRegistration {
+        DaemonConfig::remember_forgotten_remote_machine(
+            PersistedMachineRegistration {
                 machine_id: id.into(),
                 display_name: Some("Twin Remote".into()),
                 approved: true,
@@ -1662,7 +1662,10 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
                 directory: Some("cloud:realm-b".into()),
                 public_key_thumbprint: None,
                 paired_at_ms: None,
-            });
+            },
+            now_ms,
+        )
+        .unwrap();
     }
 
     // Minimal loopback Cloud API (/kernels/gateway-client + /relay/token) for kernel A's gateway.
@@ -1757,12 +1760,15 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
     let relay_target = Arc::clone(&target_router);
     let relay_priv = target_private_key.clone();
     let relay_pub = target_public_key.clone();
+    let forwarded_to_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let relay_forwarded = Arc::clone(&forwarded_to_b);
     let relay_task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = relay_listener.accept().await else {
                 break;
             };
             let target_router = Arc::clone(&relay_target);
+            let relay_forwarded = Arc::clone(&relay_forwarded);
             let priv_key = relay_priv.clone();
             let pub_key = relay_pub.clone();
             tokio::spawn(async move {
@@ -1805,6 +1811,7 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
                         serde_json::from_slice(&decrypted.plaintext).unwrap();
                     let req: LocalDaemonRequest =
                         serde_json::from_value(envelope["request"].clone()).unwrap();
+                    relay_forwarded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let caller = target_router
                         .local_command_caller(
                             KernelCommandSource::LocalCli,
@@ -1860,7 +1867,6 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
     });
 
     // Configure caller kernel A with the loopback Cloud API, relay, and kernel-b presence.
-    let state_a = f.router.runtime_state();
     let owner_id = f
         .router
         .app
@@ -1930,19 +1936,15 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
         .await
         .unwrap();
     assert!(forgot.ok, "{:?}", forgot.payload);
-    assert!(
-        state_a
-            .forgotten_remote_machine_id("offline-laptop-b")
-            .is_err(),
-        "forget on kernel-b must not populate kernel-a's forgotten map"
+    assert_eq!(
+        forwarded_to_b.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "forget must be forwarded over relay to kernel-b"
     );
     assert_eq!(
-        target_router
-            .runtime_state()
-            .forgotten_remote_machine_id("offline-laptop-b")
-            .as_deref(),
+        DaemonConfig::forgotten_remote_machine_id("offline-laptop-b", now_ms).as_deref(),
         Ok("offline-laptop-b"),
-        "kernel-b holds the forgotten registration"
+        "kernel-b persists the forgotten registration on disk"
     );
 
     // 2) `undo_forget` on kernel-b refuses a never-forgotten pending machine and leaves it unapproved.

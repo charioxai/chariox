@@ -61,7 +61,7 @@ import { agentStatusOnKernel } from "../agent-status.js"
 import { agentWorkingKey, applyVisibleWorkingAndOffline, shouldReleaseOnAssistantResult, shouldReleaseOnOpenRoomState, shouldReleaseOnRowDelta, shouldReleaseOnSnapshot, type AcceptedWorkingHold } from "./prompt-working-hold.js"
 import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachineNames, applyMachinePresence, applyObservedMachineName, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
 import { startMachinesReader, type MachinesReader } from "./machines-reader.js"
-import { applyMachines, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
+import { applyMachines, approveMachineRequest, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
 import { applySnapshot as applyRooms, forgetKernelRooms, markRoomListFailed, noRooms, pinnedOf, roomsOf, withPinned, type StarTarget, type RoomsState } from "./rooms-store.js"
 import { applyAccounts, forgetKernelAccounts, noAccountIdentities, type AccountIdentities } from "./account-identities.js"
 import type { DataStore } from "../data/store.js"
@@ -1574,8 +1574,49 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         return pending
       },
       async undoKernelRemoval(removal: PendingKernelRemoval) {
+        // Row 2325: removing an offline machine also asked connected kernels to forget it, so
+        // Undo restores only removal.machineId on connected kernels before completing the Cloud
+        // undo. Unexpected failures (e.g. locked kernel, timeout) surface with the machine name
+        // and leave the Cloud pending removal intact so Undo can be pressed again.
+        const machineId = typeof removal.machineId === "string" ? removal.machineId.trim() : ""
+        let restoredOnAny = false
+        if (machineId) {
+          const currentMachines = machines.get()
+          const online = onlineMachineIds(kernels.get())
+          const needsRestore = !online.has(machineId)
+            && !(currentMachines.phase === "known" && machineId in currentMachines.listed)
+          if (needsRestore) {
+            const knownKernels = kernels.get().byId
+            const readyConnections = [...connections.entries()].filter(([id, connection]) =>
+              connection.link.status().state === "ready"
+              && !machinesRefused.has(id)
+              && !knownKernels[id]?.shared)
+            if (readyConnections.length > 0) {
+              const request = approveMachineRequest(machineId, { forgottenOnly: true })
+              const notForgotten = (message: string, code?: string | null) =>
+                code === "local_transport_error" && message.includes("was forgotten on this kernel")
+              const results = await Promise.allSettled(readyConnections.map(([, { link }]) =>
+                link.send(request, { timeoutMs: answerWaitMs, expectedFailure: notForgotten })))
+              const unexpectedFailures: string[] = []
+              for (const result of results) {
+                if (result.status === "fulfilled") {
+                  restoredOnAny = true
+                } else {
+                  const reason = errorReason(result.reason)
+                  const code = (result.reason as { code?: string | null } | null)?.code ?? null
+                  if (!notForgotten(reason, code)) unexpectedFailures.push(reason)
+                }
+              }
+              if (unexpectedFailures.length > 0) {
+                const detail = unexpectedFailures[0]
+                throw new Error(detail ? `Could not restore ${removal.kernelName}. ${detail}` : `Could not restore ${removal.kernelName}. Try again.`)
+              }
+            }
+          }
+        }
         await deps.directory.undoRemoval!(removal)
         await Promise.all([syncDirectory(), syncKernelRemovals()])
+        if (restoredOnAny && machinesFrom !== null) await connections.get(machinesFrom)?.machines.refresh()
       },
     } : {}),
     // The kernel usually has the agent idle by the time it has taken a Stop, so the Room list is read at once rather than when the next announcement arrives.

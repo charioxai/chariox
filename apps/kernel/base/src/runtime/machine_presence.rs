@@ -208,16 +208,24 @@ pub fn record_directory_of_machines(
 }
 
 /// Forgets the remembered machines of Cloud directory `directory` that it no longer links
-/// (`unlinked`, two reads; see `gone_machines`). A record of another directory, of a private
-/// relay or of a pairing stays: no read of this directory speaks for it.
+/// (`unlinked`, two reads; see `gone_machines`) and returns the dropped entries so the caller can
+/// keep them in the 24-hour Undo window. A record of another directory, of a private relay or of a
+/// pairing stays: no read of this directory speaks for it.
 pub fn forget_unlinked(
     registry: &mut Vec<PersistedMachineRegistration>,
     directory: &str,
     unlinked: &std::collections::BTreeSet<String>,
-) {
+) -> Vec<PersistedMachineRegistration> {
+    let mut dropped = Vec::new();
     registry.retain(|entry| {
-        entry.directory.as_deref() != Some(directory) || !unlinked.contains(&entry.machine_id)
+        let remove =
+            entry.directory.as_deref() == Some(directory) && unlinked.contains(&entry.machine_id);
+        if remove {
+            dropped.push(entry.clone());
+        }
+        !remove
     });
+    dropped
 }
 
 #[cfg(test)]
@@ -586,5 +594,40 @@ mod tests {
             NOW + 30_000,
         );
         assert_eq!(registry[0].last_seen_ms, NOW + 30_000);
+    }
+
+    #[test]
+    fn forget_unlinked_returns_dropped_entries_and_restored_machine_returns_online_approved() {
+        let dir = "https://cloud.test/account/realm";
+        let mut entry_off = entry("m-off", NOW - FORGET_AFTER_MS / 2);
+        entry_off.directory = Some(dir.into());
+        let mut registry = vec![entry_off.clone()];
+        let unlinked = std::collections::BTreeSet::from(["m-off".to_string()]);
+        let dropped = forget_unlinked(&mut registry, dir, &unlinked);
+        assert!(registry.is_empty());
+        assert_eq!(dropped, vec![entry_off]);
+
+        // Undo restores the dropped entry into the registry; when the machine comes back online,
+        // reconcile transitions it cleanly from Offline to Online + Approved.
+        registry.extend(dropped);
+        let inventory = reconcile(
+            &mut registry,
+            vec![live("m-off")],
+            &Default::default(),
+            HOST,
+            NOW,
+        );
+        assert!(inventory.offline_machines.is_empty());
+        assert_eq!(inventory.machines.len(), 1);
+        assert_eq!(inventory.machines[0].machine_id, "m-off");
+        assert_eq!(
+            inventory.machines[0].presence,
+            RemoteMachinePresence::Online
+        );
+        assert_eq!(
+            inventory.machines[0].trust_status,
+            RemoteMachineTrustStatus::Approved
+        );
+        assert!(!inventory.machines[0].pending);
     }
 }

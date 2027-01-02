@@ -81,7 +81,14 @@ export const pendingKernelRemovalsResource = defineResource<readonly PendingKern
     if (!isRecord(entry) || !text(entry.targetId) || !text(entry.kernelName) ||
       typeof entry.removedAt !== "string" || !Number.isFinite(Date.parse(entry.removedAt)) ||
       typeof entry.undoUntil !== "string" || !Number.isFinite(Date.parse(entry.undoUntil))) return []
-    return [{ targetId: String(entry.targetId), kernelName: String(entry.kernelName), removedAt: entry.removedAt, undoUntil: entry.undoUntil }]
+    const machineId = typeof entry.machineId === "string" ? entry.machineId.trim() : ""
+    return [{
+      targetId: String(entry.targetId),
+      kernelName: String(entry.kernelName),
+      ...(machineId ? { machineId } : {}),
+      removedAt: entry.removedAt,
+      undoUntil: entry.undoUntil,
+    }]
   }) : undefined,
   merge: mergeById(entry => entry.targetId),
 })

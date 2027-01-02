@@ -123,6 +123,54 @@ test("Row 2388: removing a machine shows one floating Undo ds-toast, Undo restor
   assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null)
 })
 
+test("Row 2325: failed Undo notifies with the machine name and keeps the floating Undo toast so Undo can be pressed again", async t => {
+  const notices: string[] = []
+  let attempts = 0
+  let list: PendingKernelRemoval[] = []
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  data.put(pendingKernelRemovalsResource, null, undefined, list)
+  const navigator = {
+    watchKernelRemovals: () => () => {},
+    listPendingKernelRemovals: async () => [...list],
+    undoKernelRemoval: async (entry: PendingKernelRemoval) => {
+      attempts += 1
+      if (attempts === 1) throw new Error(`Could not restore ${entry.kernelName}. Device is locked.`)
+      list = list.filter(item => item.targetId !== entry.targetId)
+      data.put(pendingKernelRemovalsResource, null, undefined, list)
+    },
+  } as unknown as Navigator
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  const view = document.createElement("div")
+  view.className = "machines-view"
+  host.append(view)
+  document.body.append(host)
+  const root = createRoot(view)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(
+    <DataProvider store={data}>
+      <RemovedKernels navigator={navigator} notify={msg => notices.push(msg)} active containerRef={{ current: view }} undoWindowMs={5_000} />
+    </DataProvider>,
+  ))
+
+  const entry = removal(3)
+  list = [entry]
+  await act(async () => { data.put(pendingKernelRemovalsResource, null, undefined, list) })
+  const btn1 = host.querySelector<HTMLButtonElement>(".ds-toast[data-undo-delete='k-3'] [data-action='undo-remove-kernel']")
+  assert.ok(btn1, "floating Undo toast renders")
+  await act(async () => { btn1.click() })
+  assert.equal(attempts, 1)
+  assert.equal(notices.length, 1)
+  assert.match(notices[0]!, /u23/, "failure notice must name the machine")
+
+  // Undo toast must remain available so Undo can be pressed again after the failure clears.
+  const btn2 = host.querySelector<HTMLButtonElement>(".ds-toast[data-undo-delete='k-3'] [data-action='undo-remove-kernel']")
+  assert.ok(btn2, "floating Undo toast must stay pressable after a failed restore")
+  await act(async () => { btn2.click() })
+  assert.equal(attempts, 2)
+  assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null, "toast clears once Undo succeeds")
+})
+
 test("Row 2388: floating Undo toast disappears after its timeout or when Machines closes and does not return on reopen", async t => {
   // 1) Auto-dismisses after its timeout.
   const first = await mountRemoved([], t, { undoWindowMs: 40 })

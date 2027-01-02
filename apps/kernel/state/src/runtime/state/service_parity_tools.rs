@@ -379,56 +379,6 @@ pub struct ProcessArgs {
 }
 
 impl KernelRuntimeState {
-    pub fn remember_forgotten_remote_machine(
-        &self,
-        entry: crate::config::PersistedMachineRegistration,
-    ) {
-        self.owned
-            .forgotten_remote_machines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(entry.machine_id.clone(), entry);
-    }
-
-    pub fn take_forgotten_remote_machine(
-        &self,
-        machine_ref: &str,
-    ) -> Option<crate::config::PersistedMachineRegistration> {
-        self.take_forgotten_remote_machine_strict(machine_ref).ok()
-    }
-
-    /// Atomically resolves and removes a forgotten remote machine by id or unambiguous display
-    /// name; refuses unknown or ambiguous names without disturbing any entry.
-    pub fn take_forgotten_remote_machine_strict(
-        &self,
-        machine_ref: &str,
-    ) -> Result<crate::config::PersistedMachineRegistration, String> {
-        let mut map = self
-            .owned
-            .forgotten_remote_machines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = forgotten_key(&map, machine_ref)?;
-        map.remove(&key).ok_or_else(|| {
-            format!(
-                "no machine named `{}` was forgotten on this kernel",
-                machine_ref.trim()
-            )
-        })
-    }
-
-    /// The id of the machine `machine_ref` names among those forgotten on this kernel: its id, or
-    /// a display name no other forgotten machine shares.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn forgotten_remote_machine_id(&self, machine_ref: &str) -> Result<String, String> {
-        let map = self
-            .owned
-            .forgotten_remote_machines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        forgotten_key(&map, machine_ref)
-    }
-
     pub fn scrub_parity_error(&self, room: &str, error: DaemonError) -> DaemonError {
         self.owned
             .room_secret_observations
@@ -443,34 +393,5 @@ impl KernelRuntimeState {
         self.owned
             .room_secret_observations
             .scrub_runtime_result(room, result)
-    }
-}
-
-fn forgotten_key(
-    forgotten: &BTreeMap<String, crate::config::PersistedMachineRegistration>,
-    machine_ref: &str,
-) -> Result<String, String> {
-    let needle = machine_ref.trim();
-    if forgotten.contains_key(needle) {
-        return Ok(needle.to_owned());
-    }
-    let named: Vec<&String> = forgotten
-        .iter()
-        .filter(|(_, entry)| entry.display_name.as_deref() == Some(needle))
-        .map(|(id, _)| id)
-        .collect();
-    match named.as_slice() {
-        [id] => Ok((*id).clone()),
-        [] => Err(format!(
-            "no machine named `{needle}` was forgotten on this kernel"
-        )),
-        ids => Err(format!(
-            "{} forgotten machines are named `{needle}`; name one by its id: {}",
-            ids.len(),
-            ids.iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
     }
 }
