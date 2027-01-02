@@ -104,7 +104,10 @@ impl DaemonConfigProjectionStore {
 
     pub async fn wait_for_change_after(&self, sequence: u64) {
         loop {
-            let notified = self.notify.notified();
+            let mut notified = std::pin::pin!(self.notify.notified());
+            // Register before re-checking the sequence so a wake between the check and await
+            // cannot be missed.
+            notified.as_mut().enable();
             if self.change_sequence() != sequence {
                 return;
             }
@@ -588,5 +591,59 @@ mod tests {
         assert_eq!(after.relay_url.as_deref(), Some("ws://127.0.0.1:47000"));
         assert_eq!(after.relay_token.as_deref(), Some("private-token"));
         assert_eq!(after.cloud_relay, None);
+    }
+
+    #[tokio::test]
+    async fn row_3373_wait_for_change_after_does_not_miss_notify_before_await() {
+        let mut config = DaemonConfig::for_tests();
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "acct-1".into(),
+            realm_id: "realm-1".into(),
+            kernel_id: Some(config.daemon_id.clone()),
+            kernel_credential: Some("synthetic-grant".into()),
+            ..Default::default()
+        };
+        config.relay_url = Some(profile.relay_url.clone());
+        config.relay_token = Some("synthetic-token".into());
+        config.cloud_relay = Some(profile.clone());
+        let projection = DaemonConfigProjectionStore::new(config);
+
+        // Case 1: set_cloud_event_service fires before wait_for_change_after is polled.
+        let seq_before = projection.change_sequence();
+        projection.set_cloud_event_service(
+            &profile,
+            &crate::config::event_service::CloudEventServicePair {
+                delivery_url: "https://events-1.example.test/ws".into(),
+                registry_url: "https://registry-1.example.test".into(),
+            },
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            projection.wait_for_change_after(seq_before),
+        )
+        .await
+        .expect("wait_for_change_after must return immediately when sequence already advanced");
+
+        // Case 2: future is polled once (registering via enable()), then update fires before next poll.
+        use std::future::Future;
+        let seq_armed = projection.change_sequence();
+        let mut wait = Box::pin(projection.wait_for_change_after(seq_armed));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "wait should register and pend before update"
+        );
+        projection.set_cloud_event_service(
+            &profile,
+            &crate::config::event_service::CloudEventServicePair {
+                delivery_url: "https://events-2.example.test/ws".into(),
+                registry_url: "https://registry-2.example.test".into(),
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("wait_for_change_after must not miss wake fired while armed");
     }
 }

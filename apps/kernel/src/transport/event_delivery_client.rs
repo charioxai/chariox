@@ -268,11 +268,11 @@ async fn run_event_delivery_connector_with_queue(
                 );
             }
         }
+        let post_seq = config.config_projection.change_sequence();
         if current_delivery_url(&config).as_deref() != Some(url.as_str()) {
             retry = Duration::from_secs(1);
             continue;
         }
-        let post_seq = config.config_projection.change_sequence();
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = config.config_projection.wait_for_change_after(post_seq) => {
