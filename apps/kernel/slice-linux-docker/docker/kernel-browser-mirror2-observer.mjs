@@ -4397,6 +4397,18 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const step = frameStep(node); x = step.x + step.sx * x; y = step.y + step.sy * y;
       }
     };
+    const isViewportFixed = node => {
+      if (node.nodeType !== 1) return false;
+      let fixed = false;
+      for (let el = node, depth = 0; el && depth < DEPTH && el !== document.documentElement; depth++, el = flatAncestor(el)) {
+        const style = getComputedStyle(el);
+        if (style.display === 'contents') continue;
+        if (topLayer(el)) return true;
+        if (fixed && fixedContainingBlock(style)) fixed = false;
+        if (style.position === 'fixed') fixed = true;
+      }
+      return fixed;
+    };
     // A point inside the live element at the viewer's offset (clamped). A node that lost its box since the
     // viewer's frame is clicked at the centre of its nearest boxed ancestor. Like Chrome, the click goes to whatever
     // the native page has at that point (an overlay included); only a protected target is refused.
@@ -4409,6 +4421,23 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (ink) [bx, by, width, height] = ink;
       for (let up = 0; !(width > 0 && height > 0) && up < 32; up++) { const next = flatAncestor(node); if (!next) break; node = next; [bx, by, width, height] = box(node); moved = true; }
       if (!(width > 0 && height > 0)) throw new Error('mirror2 invisible node');
+      // Row 3060: on a pageWheel document the page owns root scroll (e.g. smooth-scroll libraries), so the
+      // viewer's wheel offset is relative to where the node sat at viewer_scroll. Reconstruct the pointer's
+      // viewport coordinate without clamping negative offsets into the moved element or its overflow ancestors,
+      // otherwise smooth-scrolling up drags the wheel downward onto fixed bottom overlays/iframes.
+      if (request.wheel === true && node.ownerDocument === document && !moved && Array.isArray(request.viewer_scroll)
+        && request.viewer_scroll.length >= 2 && Number.isFinite(request.viewer_scroll[0]) && Number.isFinite(request.viewer_scroll[1])
+        && Number.isFinite(request.x) && Number.isFinite(request.y)) {
+        if (!(innerWidth > 0 && innerHeight > 0)) throw new Error('mirror2 offscreen node');
+        let x = bx + (request.x - ix), y = by + (request.y - iy);
+        if (!isViewportFixed(node)) {
+          x -= request.viewer_scroll[0] - scrollX;
+          y -= request.viewer_scroll[1] - scrollY;
+        }
+        x = Math.min(Math.max(x, 0), innerWidth - 1);
+        y = Math.min(Math.max(y, 0), innerHeight - 1);
+        return { x: Math.floor(x), y: Math.floor(y), visible: document.visibilityState === 'visible' };
+      }
       const ox = !moved && Number.isFinite(request.x) ? Math.min(Math.max(request.x - ix, 0.5), width - 0.5) : width / 2;
       const oy = !moved && Number.isFinite(request.y) ? Math.min(Math.max(request.y - iy, 0.5), height - 0.5) : height / 2;
       let x = bx + ox, y = by + oy;
