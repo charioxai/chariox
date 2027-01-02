@@ -29,7 +29,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:hover:not(:disabled), .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row wrap; align-items: center; gap: var(--size-6); padding: calc(4 * var(--px)) calc(6 * var(--px)) calc(4 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: var(--size-6); padding: calc(4 * var(--px)) calc(6 * var(--px)) calc(4 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: var(--size-6); width: 100%; min-width: 0; }
 .terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus, .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
 .terminal-os .prompt-bar .prompt-unlocked-talk-lead { display: flex; align-items: center; gap: var(--size-8); flex: 1 1 auto; min-width: 0; min-height: var(--density-row); }
@@ -112,7 +112,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 6px 10px; border-radius: 16px; }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: 4px; width: 100%; }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-composer { min-height: calc(var(--prompt-composer-line-height) + 4px); padding: 2px 4px; white-space: pre-wrap; }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row wrap; align-items: center; gap: calc(4 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)) calc(3 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(4 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)) calc(3 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: calc(4 * var(--px)); width: 100%; min-width: 0; }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-unlocked-talk-lead { min-height: var(--touch-target); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-resize-handle { top: calc(-7 * var(--px)); height: calc(18 * var(--px)); }
