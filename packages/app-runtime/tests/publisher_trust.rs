@@ -699,18 +699,48 @@ mod personal_release {
         ));
     }
 
+    fn bind_here(machine: &mut Connection) {
+        let p = personal();
+        let mut registry = Registry::new(machine);
+        for _ in 0..2 {
+            registry
+                .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), 1)
+                .unwrap();
+        }
+        let trust = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        assert_eq!(trust.publisher().public_key, p.public_key);
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, publisher(3).public_key.to_bytes(), 2)
+            .is_err());
+    }
+
     #[test]
     fn another_owner_cannot_enroll_the_personal_publisher() {
         let mut machine = memory();
-        Registry::new(&mut machine)
-            .enroll("alice", &publisher(1), 0, &decision("regular"), 1)
-            .unwrap();
+        bind_here(&mut machine);
         assert_cannot_import(&mut machine, "bob");
     }
 
     #[test]
     fn another_machine_cannot_enroll_the_same_owners_personal_publisher() {
-        assert_cannot_import(&mut memory(), "alice");
+        let mut first = memory();
+        bind_here(&mut first);
+        let mut second = memory();
+        assert_cannot_import(&mut second, "alice");
+        let tx = second.transaction().unwrap();
+        assert!(matches!(
+            chariox_app_runtime::publisher_trust::enroll_in(
+                &tx,
+                "alice",
+                &personal(),
+                0,
+                &decision("external"),
+                1
+            ),
+            Err(Error::Invalid)
+        ));
     }
 
     fn signer() -> SignerPrincipal {

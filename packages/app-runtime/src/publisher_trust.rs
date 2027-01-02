@@ -181,7 +181,9 @@ impl<'a> PublisherTrustRegistry<'a> {
         now_ms: u64,
         check: impl FnMut() -> Result<()>,
     ) -> Result<TrustDecisionReceipt> {
-        if publisher.public_key.is_weak() {
+        if publisher.public_key.is_weak()
+            || publisher.publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID
+        {
             return Err(PublisherTrustError::Invalid);
         }
         self.decide(
@@ -193,6 +195,36 @@ impl<'a> PublisherTrustRegistry<'a> {
             decision,
             now_ms,
             check,
+        )
+    }
+
+    /// Only the kernel may supply this public half from the owner's local Vault.
+    /// Use the ordinary revision and receipt checks. A retry cannot rotate the
+    /// identity or undo a revocation.
+    pub fn bind_personal_identity(
+        &mut self,
+        owner: &str,
+        key_id: &str,
+        public_key: [u8; 32],
+        now_ms: u64,
+    ) -> Result<TrustDecisionReceipt> {
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
+            .map_err(|_| PublisherTrustError::Invalid)?;
+        if key.is_weak() {
+            return Err(PublisherTrustError::Invalid);
+        }
+        self.decide(
+            owner,
+            chariox_app_package::v2::PERSONAL_PUBLISHER_ID,
+            key_id,
+            Some(public_key),
+            0,
+            &TrustDecision {
+                decision_id: format!("personal-{key_id}"),
+                authority_ref: "kernel-local-app".into(),
+            },
+            now_ms,
+            || Ok(()),
         )
     }
 

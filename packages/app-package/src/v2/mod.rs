@@ -20,7 +20,7 @@ pub use agent_actions::{group_of, ActionDoes, ActionLabel, AgentActionGroup, VIE
 pub use display::{icon_data_url, MAX_DISPLAY_NAME_CHARS, MAX_ICON_BYTES, MAX_ICON_PIXELS};
 pub use identity::{
     registration_outcome, AppId, Namespace, RegistrationOutcome, RegistrationRefusal,
-    SignerPrincipal, DEV_PUBLISHER_ID,
+    SignerPrincipal, DEV_PUBLISHER_ID, PERSONAL_PUBLISHER_ID,
 };
 pub use manifest::{
     Build, ManifestV2, RequiredFeature, RuntimeEngineV2, RuntimeV2, BROKER_CONTRACT_1_0,
