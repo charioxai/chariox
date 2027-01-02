@@ -3,6 +3,7 @@
 // Settings > Archived Rooms (approved mock r9): every Room the person archived, on every machine, with Restore. Rows are the Removed
 // kernels rows: the Room's name, then machine · project · when it was archived.
 import { formatElapsed } from "@chariox/terminal-domain"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 
 import { ActionControl } from "./action-control.js"
 import type { ArchivedRoomRow, useArchivedRooms } from "./data/use-archived-rooms.js"
@@ -37,7 +38,7 @@ export function ArchivedRooms({ archived: { rows, loading, stale, holdReorder, r
           {rows.map(row => <div key={`${row.kernelId}/${row.room.id}`} className="settings-kernel settings-kernel-management-row" data-archived-room={row.room.id}>
             <span className="kernel-choice-name"><span>{row.room.alias ?? row.room.id}</span><small>{sub(row)}</small></span>
             <ActionControl action="room.restore">
-              <button type="button" className="workflow-settings-button" aria-label={`Restore ${(row.room.alias ?? row.room.id)}`} onClick={() => { void restore.run(row) }}>Restore</button>
+              <ToolbarButton className="workflow-settings-button" label={`Restore ${(row.room.alias ?? row.room.id)}`} onClick={() => { void restore.run(row) }}>Restore</ToolbarButton>
             </ActionControl>
           </div>)}
         </div>

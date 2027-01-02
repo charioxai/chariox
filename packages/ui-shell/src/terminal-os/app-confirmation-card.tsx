@@ -4,6 +4,7 @@
 // action does to the world, and the App's own rows for this call (or the call's input when it has none). The rest sits under
 // Technical details.
 import { memo, useState } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appConfirmationRows, type AppConfirmation } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -61,9 +62,9 @@ export const AppConfirmationDetail = memo(function AppConfirmationDetail({ confi
         : <pre className="app-confirm-input" data-app-input>{confirmation.input}</pre>}
       {truncated && onInspectFullInput && fullInput === null ? (
         <div className="work-editor-actions">
-          <ActionControl action="interaction.answer"><button type="button" data-action="inspect-full-input" disabled={loading} onClick={() => { void inspect() }}>
+          <ActionControl action="interaction.answer"><OpenArea data-action="inspect-full-input" disabled={loading} onClick={() => { void inspect() }}>
             {runtimeCardCopy.app_view_confirmation.inspect_full_input}
-          </button></ActionControl>
+          </OpenArea></ActionControl>
         </div>
       ) : null}
       {inspectError ? <p role="alert">{inspectError}</p> : null}

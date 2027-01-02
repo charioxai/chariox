@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, type ReactNode } from "react"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { pinKeypadTypeStyles } from "./phone-type-styles.js"
 
@@ -15,12 +16,12 @@ export const PinKeypad = memo(function PinKeypad({ disabled, press, left, right 
 }) {
   useHeadStyle("pin-keypad", pinPadStyles)
   const key = (digit: string, label: string) => (
-    <button key={digit} type="button" className="device-lock-key" aria-label={digit}
+    <ToolbarButton key={digit} className="device-lock-key" label={digit}
       data-lock-key={digit}
       disabled={disabled} onClick={() => press(digit)}>
       <span className="device-lock-key-digit">{digit}</span>
       <span className="device-lock-key-letters" aria-hidden="true">{label}</span>
-    </button>
+    </ToolbarButton>
   )
   return <div className="device-lock-keypad" role="group" aria-label="PIN keypad">
     {letters.map((label, index) => key(String(index + 1), label))}

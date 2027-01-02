@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmation popup when Stop ends waits as well as the running turn; loads on first ask (lazy-surfaces.tsx).
 import { Checkbox } from "../design-system/Checkbox.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo } from "react"
 import type { RoomStopTarget } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -25,8 +26,8 @@ export const StopConfirmationDialog = memo(function StopConfirmationDialog({ nam
         <p>{stopConfirmationText(name, ends)}</p>
         <label className="machines-launch-check"><Checkbox data-action="stop-without-asking" checked={dontAsk} onChange={event => onDontAskChange(event.target.checked)} /> Don't ask again</label>
         <div className="work-editor-actions">
-          <ActionControl action="agent.wait_cancel"><button type="button" data-autofocus data-action="cancel-stop" onClick={onCancel}>Cancel</button></ActionControl>
-          <ActionControl action="agent.wait_cancel"><button type="button" className="work-editor-save" data-action="confirm-stop" onClick={onConfirm}>Stop</button></ActionControl>
+          <ActionControl action="agent.wait_cancel"><OpenArea data-autofocus data-action="cancel-stop" onClick={onCancel}>Cancel</OpenArea></ActionControl>
+          <ActionControl action="agent.wait_cancel"><OpenArea className="work-editor-save" data-action="confirm-stop" onClick={onConfirm}>Stop</OpenArea></ActionControl>
         </div>
       </div>
     </Overlay>

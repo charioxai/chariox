@@ -5,6 +5,7 @@
 // the font list drawn in each font, every other value turns into a field in place. Each change is written to the person document at once
 // and shows live; every reset leaves the one last-change row. Loaded on the first click of Customize.
 import { NavRowButton } from "../../design-system/NavRowButton.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { TextField } from "../../design-system/TextField.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type MutableRefObject } from "react"
@@ -145,15 +146,15 @@ const TokenRow = memo(function TokenRow({ Chooser, look, record, painted, token,
   const text = shown.follows.length > 0 ? <small>{shown.follows.join(" + ")}</small> : <span>{token.type === "font" ? firstFamily(shown.value) : shown.value}</span>
   const value = open?.kind === "field"
     ? <TokenField token={token} label={label} initial={shown.value} submitRef={submitRef} onDone={value => value === null ? onOpen(null) : write(value)} />
-    : <ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-token-value aria-haspopup={token.type === "colour" ? "dialog" : token.type === "font" ? "menu" : undefined} aria-expanded={token.type === "colour" || token.type === "font" ? open !== null : undefined}
+    : <ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-token-value aria-haspopup={token.type === "colour" ? "dialog" : token.type === "font" ? "menu" : undefined} aria-expanded={token.type === "colour" || token.type === "font" ? open !== null : undefined}
       onClick={event => onOpen(open ? null : token.type === "colour" || token.type === "font" ? { name: token.name, kind: token.type, anchor: event.currentTarget } : { name: token.name, kind: "field" })}>
       {token.type === "colour" ? <span className="customize-swatch" style={{ background: shown.resolved }} /> : null}
       {token.type === "font" ? <span className="customize-font" style={{ "--ui-font": shown.value } as React.CSSProperties}>{text}</span> : text}
       {token.type === "font" ? <Icon name="down" /> : null}
-    </button></ActionControl>
+    </OpenArea></ActionControl>
   const trail = phone && open?.kind === "field"
-    ? <ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="save-token" onPointerDown={event => event.preventDefault()} onMouseDown={event => event.preventDefault()} onClick={() => submitRef.current?.()}>Save</button></ActionControl>
-    : shown.overridden ? <ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="reset-token" onClick={() => resetTokens(look, record, [token.name], `Reset ${label}`)}>Reset</button></ActionControl> : null
+    ? <ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-action="save-token" onPointerDown={event => event.preventDefault()} onMouseDown={event => event.preventDefault()} onClick={() => submitRef.current?.()}>Save</OpenArea></ActionControl>
+    : shown.overridden ? <ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-action="reset-token" onClick={() => resetTokens(look, record, [token.name], `Reset ${label}`)}>Reset</OpenArea></ActionControl> : null
   return <>
     <AppearanceRow data-token={token.name} name={label} sub={token.name} tooltip={tokenDescriptions[token.name]} value={value} trail={trail} />
     {open?.kind === "colour" ? <ColourPicker anchor={open.anchor} theme={painted} value={shown.resolved} phone={phone} PhoneBack={PhoneBack} onPick={value => void writeOverrides(look, { [token.name]: value })} onClose={() => onOpen(null)} /> : null}

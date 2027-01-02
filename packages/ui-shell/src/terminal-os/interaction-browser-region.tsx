@@ -3,6 +3,7 @@
 // /09/10/11 PCD-08: the popup shows a crop of the shared Tab display. The
 // kernel owns the crop; scroll/resize updates never resize that source Tab.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import type { KernelId, RoomBrowserRegion, RoomBrowserBinding } from "@chariox/terminal-domain"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { RoomBoundBrowserPage } from "../kernel-browser/RoomBoundBrowserPage.js"
@@ -354,7 +355,7 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
     envelope.detail = { tab_id: shownTab.tab_id, region: region.ref, opened_full_tab: true }
   })
   return <div ref={regionRoot} className="interaction-browser-region" data-browser-region={region.ref} data-browser-tab-id={shownTab.tab_id} data-region-frame={frame.wholePage ? "page" : "element"} onPointerDownCapture={claimCard} onKeyDownCapture={claimCard}>
-    <div className="interaction-browser-address"><span>{originLabel}</span><ActionControl action="browser.tab_show"><button type="button" disabled={!roomAvailable} onClick={openFullTab}>Open full tab</button></ActionControl></div>
+    <div className="interaction-browser-address"><span>{originLabel}</span><ActionControl action="browser.tab_show"><OpenArea disabled={!roomAvailable} onClick={openFullTab}>Open full tab</OpenArea></ActionControl></div>
     <div ref={host} className="interaction-region-crop" style={{ height: cropHeight, maxHeight: cropMax }}>
       {!client && !roomBinding || mode !== "mirror" && mode !== "video" ? <p className="interaction-region-status" role="status">{!client && !roomBinding || mode === null ? "Connecting to page…" : "The page is reconnecting. You can continue in the full tab."}</p> : null}
       {(view || roomBinding && browser.room) && width > 0 ? <div className="interaction-region-scroll" style={{ width: viewport.width * scale, height: viewport.height * scale }}>

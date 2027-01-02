@@ -3,6 +3,7 @@
 // The rows Appearance and Customize share: a Settings row with its value and trailing slots, and the one
 // last-change row with its Undo. Only React: Customize's chunk imports this without reaching the rest of the shell.
 import { memo, useSyncExternalStore } from "react"
+import { OpenArea } from "../../design-system/OpenArea.js"
 
 import { ActionControl } from "../action-control.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
@@ -29,6 +30,6 @@ export const LastChangeRow = memo(function LastChangeRow({ last, look }: { reado
   if (!last) return null
   const undo = () => void import("./appearance-resets.js").then(resets => resets.undoLast(look, last.undo))
   return <div className="settings-kernel-inventory" data-appearance-last>
-    <AppearanceRow name={last.title} sub={`${last.what} · ${last.at}`} trail={<ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="undo-appearance" onClick={undo}>Undo</button></ActionControl>} />
+    <AppearanceRow name={last.title} sub={`${last.what} · ${last.at}`} trail={<ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-action="undo-appearance" onClick={undo}>Undo</OpenArea></ActionControl>} />
   </div>
 })
