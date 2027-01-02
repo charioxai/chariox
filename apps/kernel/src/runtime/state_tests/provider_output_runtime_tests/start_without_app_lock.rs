@@ -3023,3 +3023,239 @@ async fn row2784_repeat_pre_start_timeout_keeps_clean_unsent_prompt_without_doub
     );
     assert_eq!(delivered.attachments(), std::slice::from_ref(&attachment));
 }
+
+/// Row 2784 regression: a kernel-dispatched continuation turn (`prompt.id() != task.task_id`) on
+/// a `/goal` task whose `blocked_revision` is still 0 (turn 1 succeeded cleanly, or native
+/// approval reset `blocked_revision` to 0) must NOT be saved into `agent_unsent_prompts` when it
+/// hits a pre-start timeout, and the subsequent Resume must not double `goal_continuation_context`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_goal_continuation_turn_with_zero_blocked_revision_does_not_save_unsent_prompt_or_double_goal_context(
+) {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+    let workspace = crate::test_support::TestWorktree::new("row2784-cont-zero-rev");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment_rec = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2784-cont-zero-rev",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment_rec.id().to_string();
+
+    let original_text = "R2784_CONT_ZERO_REV_GOAL";
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "row2784-cont-zero-rev-prompt",
+            &attachment_id,
+            &agent_id,
+            format!("/goal {original_text}"),
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submitted = runtime
+        .submit_prepared_prompt(prepared)
+        .await
+        .expect("initial goal prompt starts");
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected started outcome, got {:?}", submitted.outcome);
+    };
+    let old_run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &agent_id)
+        .expect("initial run exists");
+    // Settle turn 1 so the agent is idle, then answer a native approval on the /goal task
+    // (`goals::native_approval::answer`), which puts it back in Working with blocked_revision == 0.
+    runtime
+        .settle_owned_provider_prompt(&session_id, old_run.id(), false, false, true)
+        .await
+        .unwrap();
+    let blocked_after_t1 = runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("goal task exists after turn 1 settle");
+    assert_eq!(blocked_after_t1.state, ExecutionState::Blocked);
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::AnswerGoalApproval {
+            task: blocked_after_t1.task_id.clone(),
+            prompt: blocked_after_t1.prompt_id.clone(),
+            revision: blocked_after_t1.blocked_revision,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let crate::durable_state::agent_lifecycle::Outcome::Task(task) = runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::PrepareCatalogContinuation {
+            room: session_id.clone(),
+            agent: agent_id.clone(),
+            prompt: blocked_after_t1.prompt_id.clone(),
+            run: old_run.id().to_string(),
+            next_prompt: format!("task-catalog:{}", blocked_after_t1.prompt_id),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(task.state, ExecutionState::Working);
+    assert_eq!(task.blocked_revision, 0);
+    assert!(task.pending_prompt_id.is_some());
+    assert!(task.goal.is_some());
+
+    // Mark the run stale and hold its provider history flush so the continuation turn hits a
+    // pre-start timeout while task.blocked_revision is still 0.
+    {
+        let mut agents = runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(&agent_id).unwrap();
+        updated.set_model(Some("row2784-cont-zero-rev-model".into()));
+        agents.restore_agent(updated);
+    }
+    runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(old_run.id())
+        .unwrap();
+
+    let probe = runtime.observe_provider_history_write_for_test(old_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_probe = ReleaseWrite(Arc::clone(&probe.resume));
+    runtime
+        .apply_owned_structured_output_batch(
+            &session_id,
+            old_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-cont-zero-rev-hold".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("old run history write must reach hold probe");
+
+    let mut cont_text = runtime.owned.task_correction_text(&task).unwrap();
+    if let Some(goal) = runtime.owned.goal_continuation_context(&task).unwrap() {
+        cont_text.push('\n');
+        cont_text.push_str(&goal);
+    }
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    tokio::time::timeout(
+        PROMPT_ANSWER,
+        runtime.dispatch_task_continuation(&task, &attachment_id, cont_text),
+    )
+    .await
+    .expect("continuation turn pre-start timeout must return promptly")
+    .unwrap();
+    drop(timeout_guard);
+
+    let blocked = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&task.task_id)
+        .unwrap()
+        .expect("blocked goal task exists");
+    assert_eq!(blocked.state, ExecutionState::Blocked);
+    assert!(blocked.blocked_revision > 0);
+    assert_ne!(
+        blocked.prompt_id, blocked.task_id,
+        "continuation turn must have a distinct prompt_id from task_id"
+    );
+    assert!(
+        runtime
+            .owned
+            .durable_state_store
+            .unsent_task_prompt(&blocked.task_id, blocked.blocked_revision)
+            .unwrap()
+            .is_none(),
+        "continuation turn with blocked_revision == 0 must not save continuation text into agent_unsent_prompts"
+    );
+
+    // Clear the history hold and Resume: goal continuation context must appear once, not doubled.
+    probe.resume.notify_one();
+    runtime.flush_provider_history(old_run.id()).await.unwrap();
+    let agent_instance = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("resumed goal continuation becomes active", || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .is_some()
+    })
+    .await;
+    let delivered = {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .expect("delivered resumed prompt active")
+    };
+    assert_eq!(
+        delivered
+            .prompt()
+            .matches("Continue the owner's original goal")
+            .count(),
+        1,
+        "goal continuation context must appear once, not doubled: {:?}",
+        delivered.prompt()
+    );
+}

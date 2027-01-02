@@ -741,18 +741,21 @@ impl KernelRuntimeState {
                         else {
                             unreachable!()
                         };
-                        let unsent_prompt = if prev_blocked_revision == 0 {
-                            Some(crate::durable_state::agent_lifecycle::UnsentTaskPrompt {
-                                text: prompt.prompt().to_string(),
-                                attachments: prompt.attachments().to_vec(),
-                            })
-                        } else {
-                            // Carry forward the original unsent user prompt cleanly across repeat
-                            // pre-start timeouts without saving appended continuation context back.
-                            self.owned
-                                .durable_state_store
-                                .unsent_task_prompt(&blocked.task_id, prev_blocked_revision)?
-                        };
+                        let unsent_prompt =
+                            if prev_blocked_revision == 0 && prompt.id() == blocked.task_id {
+                                Some(crate::durable_state::agent_lifecycle::UnsentTaskPrompt {
+                                    text: prompt.prompt().to_string(),
+                                    attachments: prompt.attachments().to_vec(),
+                                })
+                            } else if prev_blocked_revision > 0 {
+                                // Carry forward the original unsent user prompt cleanly across repeat
+                                // pre-start timeouts without saving appended continuation context back.
+                                self.owned
+                                    .durable_state_store
+                                    .unsent_task_prompt(&blocked.task_id, prev_blocked_revision)?
+                            } else {
+                                None
+                            };
                         if let Some(unsent_prompt) = unsent_prompt {
                             self.owned.durable_state_store.agent_lifecycle(
                                 crate::durable_state::agent_lifecycle::Operation::RecordUnsentTaskPrompt {
