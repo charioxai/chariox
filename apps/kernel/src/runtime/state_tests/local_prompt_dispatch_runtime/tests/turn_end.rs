@@ -1082,6 +1082,9 @@ async fn row2885_idle_run_parked_between_admission_and_dispatch_takes_message_on
     let agent = KernelSessionService::new(&mut app)
         .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("model-a"))
         .unwrap();
+    let sibling = KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("model-a"))
+        .unwrap();
     let attachment = KernelSessionService::new(&mut app)
         .attach(AttachRequest::new(
             session.id(),
@@ -1091,6 +1094,7 @@ async fn row2885_idle_run_parked_between_admission_and_dispatch_takes_message_on
         .unwrap();
     let room = session.id().to_string();
     let target = agent.id().to_string();
+    let sibling_id = sibling.id().to_string();
     let attachment_id = attachment.id().to_string();
     let runtime = owned_runtime_state(&Arc::new(Mutex::new(app))).await;
     let owned = runtime.owned.clone();
@@ -1140,13 +1144,49 @@ async fn row2885_idle_run_parked_between_admission_and_dispatch_takes_message_on
         .expect("second prompt admitted");
     let dispatch = submission.dispatch.expect("dispatch returned");
 
-    // Idle sweep puts the run aside between admission and dispatch.
+    // Idle sweep puts the run aside between admission and dispatch, while a sibling agent's
+    // run is active in the same multi-agent Room.
+    let sibling_sub = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: room.clone(),
+            prompt: PromptQueueItem::new(
+                "sibling-seed",
+                &attachment_id,
+                &sibling_id,
+                "SIBLING_STAY_RUNNING",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("sibling turn admitted");
+    if let Some(sibling_dispatch) = sibling_sub.dispatch {
+        runtime
+            .enqueue_prompt_dispatch(&sibling_dispatch)
+            .await
+            .unwrap();
+    }
+    let sibling_run = owned
+        .provider_store
+        .get_run_for_agent(&room, &sibling_id)
+        .expect("sibling run live");
+    owned
+        .complete_local_prompt_without_advance(&room, &sibling_id, Some(sibling_run.id()))
+        .unwrap()
+        .expect("sibling turn ended");
+    assert_eq!(
+        owned
+            .provider_store
+            .get_run(sibling_run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Running
+    );
+
     let parked = owned
         .provider_store
         .park_run_provider_only(&room, initial_run.id())
-        .unwrap();
-    owned
-        .clear_active_provider_run_session_pointer(&room, initial_run.id())
         .unwrap();
     owned.provider_run_projection.update(parked.into_run());
 
@@ -1154,6 +1194,16 @@ async fn row2885_idle_run_parked_between_admission_and_dispatch_takes_message_on
         .enqueue_prompt_dispatch(&dispatch)
         .await
         .expect("dispatch must handle a run parked before dispatch");
+
+    assert_eq!(
+        owned
+            .provider_store
+            .get_run(sibling_run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Running,
+        "resuming a parked run for one agent must not park or terminate a sibling agent's run"
+    );
 
     assert_eq!(provider_inputs_containing(&runtime, text).len(), 1);
     let current_run = owned
@@ -1168,7 +1218,10 @@ async fn row2885_idle_run_parked_between_admission_and_dispatch_takes_message_on
     let (active, queue) = owned.prompt_state_owner.state_parts(&session, &target);
     assert!(active.is_none() && queue.is_empty());
     runtime
-        .remove_terminated_provider_processes(vec![current_run.id().into()])
+        .remove_terminated_provider_processes(vec![
+            current_run.id().into(),
+            sibling_run.id().into(),
+        ])
         .await;
 }
 
@@ -1298,6 +1351,14 @@ async fn row2885_run_ends_during_structured_dispatch_preparation_takes_message_o
     let session = owned.session_store.get_session(&fx.room).unwrap();
     let (active, queue) = owned.prompt_state_owner.state_parts(&session, &fx.target);
     assert!(active.is_none() && queue.is_empty());
+    assert!(
+        owned.active_turns.get("departing").is_none(),
+        "departing run must not leave a stale active_turns entry after preparation retry"
+    );
+    assert!(
+        !owned.prompt_activity.read().contains_key("departing"),
+        "departing run must not leave a stale prompt_activity entry after preparation retry"
+    );
     fx.runtime
         .remove_terminated_provider_processes(vec![fresh.id().into()])
         .await;

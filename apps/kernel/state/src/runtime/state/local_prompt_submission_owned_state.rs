@@ -266,9 +266,11 @@ impl KernelRuntimeOwnedState {
             if let Some(run_id) = provider_run_id.as_deref() {
                 let provider_run = self.ensure_provider_run_in_session(&session_id, run_id)?;
                 if provider_run.state() == crate::provider::ProviderRunState::Parked {
-                    match self.resume_provider_run_for_session(&session_id, run_id) {
-                        Ok(_)
-                        | Err(DaemonError::InvalidProviderRunState {
+                    match self.provider_store.resume_run_detached(run_id) {
+                        Ok(resumed) => {
+                            self.provider_run_projection.update(resumed);
+                        }
+                        Err(DaemonError::InvalidProviderRunState {
                             state: crate::provider::ProviderRunState::Running,
                             ..
                         }) => {}

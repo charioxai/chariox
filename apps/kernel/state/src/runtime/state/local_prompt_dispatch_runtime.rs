@@ -650,12 +650,12 @@ impl KernelRuntimeState {
             return Ok(None);
         };
         if run.state() == crate::provider::ProviderRunState::Parked {
-            match self
-                .owned
-                .resume_provider_run_for_session(&dispatch.session_id, run.id())
-            {
-                Ok(_)
-                | Err(DaemonError::InvalidProviderRunState {
+            match self.owned.provider_store.resume_run_detached(run.id()) {
+                Ok(resumed) => {
+                    self.owned.provider_run_projection.update(resumed);
+                    return Ok(None);
+                }
+                Err(DaemonError::InvalidProviderRunState {
                     state: crate::provider::ProviderRunState::Running,
                     ..
                 }) => return Ok(None),
@@ -866,6 +866,7 @@ impl KernelRuntimeState {
         const MAX_REROUTES: usize = 3;
         let mut current = dispatch.clone();
         let mut reroutes = 0usize;
+        let mut state_retries = 0usize;
         let (dispatch, internal_recovery, provider_run, hidden_system_context) = loop {
             loop {
                 self.authorize_current_external_command()?;
@@ -930,14 +931,14 @@ impl KernelRuntimeState {
                 .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
             if provider_run.state() != crate::provider::ProviderRunState::Running {
                 if !dispatch.steering
-                    && reroutes < MAX_REROUTES
+                    && state_retries < MAX_REROUTES
                     && matches!(
                         provider_run.state(),
                         crate::provider::ProviderRunState::Ended
                             | crate::provider::ProviderRunState::Parked
                     )
                 {
-                    reroutes += 1;
+                    state_retries += 1;
                     continue;
                 }
                 return Err(DaemonError::InvalidProviderRunState {
@@ -1062,10 +1063,13 @@ impl KernelRuntimeState {
                             crate::provider::ProviderRunState::Ended
                             | crate::provider::ProviderRunState::Parked,
                         ..
-                    }) if !dispatch.steering && reroutes < MAX_REROUTES => {
+                    }) if !dispatch.steering && state_retries < MAX_REROUTES => {
                         // Nothing reached the provider before the state check at the top of
-                        // `submit_structured_prompt_with_handoff`; reroute or resume once more.
-                        reroutes += 1;
+                        // `submit_structured_prompt_with_handoff`; clear the departing run's
+                        // prompt activity so it never strands `active_turns`, then reroute or
+                        // resume once more.
+                        owned.clear_prompt_activity(&dispatch.provider_run_id);
+                        state_retries += 1;
                         continue;
                     }
                     Err(error) => return Err(error),

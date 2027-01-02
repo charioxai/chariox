@@ -285,10 +285,13 @@ impl KernelRuntimeState {
                     if run.state() == crate::provider::ProviderRunState::Parked {
                         match self
                             .owned
-                            .resume_provider_run_for_session(session_id, &provider_run_id)
+                            .provider_store
+                            .resume_run_detached(&provider_run_id)
                         {
-                            Ok(_)
-                            | Err(DaemonError::InvalidProviderRunState {
+                            Ok(resumed) => {
+                                self.owned.provider_run_projection.update(resumed);
+                            }
+                            Err(DaemonError::InvalidProviderRunState {
                                 state: crate::provider::ProviderRunState::Running,
                                 ..
                             }) => {}
